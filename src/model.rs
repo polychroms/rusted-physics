@@ -246,11 +246,17 @@ pub struct Spring {
     pub color: [u8; 3],
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PulleyWaypoint {
     pub body_id: u64,
     /// +1.0 = CCW wrap around pulley, -1.0 = CW wrap around pulley.
     pub side: f64,
+    #[serde(skip, default = "default_true")]
+    pub wrapped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

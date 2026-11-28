@@ -21,5 +21,5 @@ Repository: [github.com/polychroms/rusted-physics](https://github.com/polychroms
 ```bash
 cargo test
 ./packaging/build-appimage.sh
-./dist/Rusted_Physics-0.2.1-x86_64.AppImage
+./dist/Rusted_Physics-0.2.2-x86_64.AppImage
 ```

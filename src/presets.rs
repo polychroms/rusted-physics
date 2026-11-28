@@ -108,18 +108,19 @@ fn inclined_plane_pulley() -> Scene {
     // Apex of flip=true ramp is at local (+base/3, +2*height/3).
     let ramp_ref = s.body(ramp_id).unwrap().clone();
     let apex = ramp_ref.local_to_world(Vec2::new(base / 3.0, 2.0 * height / 3.0));
+    let slope_dir = Vec2::new(angle.cos(), angle.sin());
+    let slope_normal = Vec2::new(-angle.sin(), angle.cos());
 
-    // Pulley mounted just above & past the apex.
-    let p_rad = 0.42;
-    let pulley_pos = apex + Vec2::new(0.32, 0.45);
+    // Pulley mounted at the apex so the top rim aligns with m1's center (0.40m above slope),
+    // keeping the cable parallel to the inclined plane just like a textbook diagram.
+    let p_rad = 0.38;
+    let pulley_pos = apex + slope_dir * 0.50 + slope_normal * 0.02;
     let pid = s.alloc_id();
     let pulley = Body::new(pid, "Pulley", Shape::Pulley { radius: p_rad }, pulley_pos);
     s.bodies.push(pulley);
 
     // Block m1 sitting flush on the inclined plane.
     // Slope goes from bottom-left (-2b/3, -h/3) to top-right (b/3, 2h/3).
-    let slope_dir = Vec2::new(angle.cos(), angle.sin());
-    let slope_normal = Vec2::new(-angle.sin(), angle.cos());
     let slope_mid = ramp_ref.local_to_world(Vec2::new(-base / 6.0, height / 6.0));
     let m1_h = 0.8;
     let m1_w = 1.2;
@@ -172,6 +173,7 @@ fn inclined_plane_pulley() -> Scene {
         pulleys: vec![PulleyWaypoint {
             body_id: pid,
             side: -1.0,
+            wrapped: true,
         }],
         length: 0.0,
         color: [60, 68, 82],
@@ -314,6 +316,7 @@ fn atwood_machine() -> Scene {
         pulleys: vec![PulleyWaypoint {
             body_id: pid,
             side: -1.0,
+            wrapped: true,
         }],
         length: 0.0,
         color: [60, 68, 82],
@@ -425,10 +428,12 @@ fn movable_pulley() -> Scene {
             PulleyWaypoint {
                 body_id: mp_id,
                 side: 1.0,
+                wrapped: true,
             },
             PulleyWaypoint {
                 body_id: fp_id,
                 side: -1.0,
+                wrapped: true,
             },
         ],
         length: 0.0,
@@ -718,6 +723,7 @@ fn table_spring_pulley() -> Scene {
         pulleys: vec![PulleyWaypoint {
             body_id: pid,
             side: -1.0,
+            wrapped: true,
         }],
         length: 0.0,
         color: [60, 68, 82],

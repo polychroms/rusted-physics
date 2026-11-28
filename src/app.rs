@@ -940,6 +940,7 @@ impl RustedPhysicsApp {
                                             ));
                                             if ui.button("Flip Wrap").clicked() {
                                                 pw.side = -pw.side;
+                                                pw.wrapped = true;
                                                 edited = true;
                                             }
                                         });
@@ -1378,6 +1379,7 @@ impl RustedPhysicsApp {
                             pulleys.push(PulleyWaypoint {
                                 body_id: pulley_body.id,
                                 side: -1.0,
+                                wrapped: true,
                             });
                             self.drag = DragState::CreateCable {
                                 start_anchor,
@@ -1617,6 +1619,11 @@ impl RustedPhysicsApp {
                         b.pos = target;
                         b.vel = Vec2::ZERO;
                         b.omega = 0.0;
+                    }
+                    for c in &mut self.scene.cables {
+                        for pw in &mut c.pulleys {
+                            pw.wrapped = true;
+                        }
                     }
                     self.commit_edit();
                 }
