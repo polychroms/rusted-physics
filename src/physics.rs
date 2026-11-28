@@ -107,8 +107,8 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
         }
         let idx = scene.body_index(pw.body_id)?;
         let b = &scene.bodies[idx];
-        let radius = match b.shape {
-            Shape::Pulley { radius } | Shape::Circle { radius } => radius,
+        let radius = match &b.shape {
+            Shape::Pulley { radius } | Shape::Circle { radius } => *radius,
             _ => b.shape.bounding_radius() * 0.5,
         };
         plist.push(PulleyInfo {
@@ -894,8 +894,8 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                         id_map.get(&scene.cables[ci].pulleys[0].body_id),
                     ) {
                         let p_body = &scene.bodies[p_idx];
-                        let p_rad = match p_body.shape {
-                            Shape::Pulley { radius } | Shape::Circle { radius } => radius,
+                        let p_rad = match &p_body.shape {
+                            Shape::Pulley { radius } | Shape::Circle { radius } => *radius,
                             _ => p_body.shape.bounding_radius() * 0.5,
                         }
                         .max(0.05);
@@ -1839,6 +1839,26 @@ mod tests {
         let hit = impact.expect("should hit ground y=0");
         assert!((apex.y - 2.5).abs() < 0.08, "apex y={}", apex.y);
         assert!((hit.x - 10.0).abs() < 0.15, "range x={}", hit.x);
+    }
+
+    #[test]
+    fn concave_static_polygon_bowl_catches_dynamic_ball_and_star() {
+        let mut scene = crate::presets::build_preset(crate::presets::PresetId::CustomPolygons);
+        run_for(&mut scene, 3.0);
+        // Dynamic star & hexagon must rest inside the concave static bowl floor (y between 0.5 and 3.0).
+        for label in ["Hexagon", "Pentagon", "Star"] {
+            let b = scene.bodies.iter().find(|x| x.label == label).unwrap();
+            assert!(
+                b.pos.y > 0.5 && b.pos.y < 3.5 && b.pos.x.abs() < 4.5,
+                "{label} escaped bowl: pos={:?}",
+                b.pos
+            );
+            assert!(
+                b.vel.length() < 1.5,
+                "{label} still unstable: vel={:?}",
+                b.vel
+            );
+        }
     }
 
     #[test]

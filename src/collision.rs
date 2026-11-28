@@ -1,5 +1,5 @@
 use crate::math::{closest_point_on_segment, Vec2};
-use crate::model::{Body, Shape};
+use crate::model::{Body, ConvexPart, Shape};
 
 /// A single rigid-body contact point.
 /// `normal` points from `body_a` toward `body_b`.
@@ -45,23 +45,23 @@ pub fn detect_contacts(bodies: &[Body]) -> Vec<Contact> {
 }
 
 fn collide_pair(idx_a: usize, a: &Body, idx_b: usize, b: &Body, out: &mut Vec<Contact>) {
-    match (a.shape, b.shape) {
+    let start_idx = out.len();
+    match (&a.shape, &b.shape) {
         (
             Shape::Circle { radius: ra } | Shape::Pulley { radius: ra },
             Shape::Circle { radius: rb } | Shape::Pulley { radius: rb },
         ) => {
-            circle_vs_circle(idx_a, a, ra, idx_b, b, rb, out);
+            circle_vs_circle(idx_a, a, *ra, idx_b, b, *rb, out);
         }
         (Shape::Circle { radius: ra } | Shape::Pulley { radius: ra }, _) => {
-            if let Some(poly_b) = b.world_polygon() {
-                circle_vs_poly(idx_a, a, ra, idx_b, b, &poly_b, out);
+            for part_b in b.world_convex_parts() {
+                circle_vs_poly(idx_a, a, *ra, idx_b, b, &part_b, out);
             }
         }
         (_, Shape::Circle { radius: rb } | Shape::Pulley { radius: rb }) => {
-            if let Some(poly_a) = a.world_polygon() {
+            for part_a in a.world_convex_parts() {
                 let start = out.len();
-                circle_vs_poly(idx_b, b, rb, idx_a, a, &poly_a, out);
-                // Flip contacts back to (idx_a, idx_b) ordering for consistency.
+                circle_vs_poly(idx_b, b, *rb, idx_a, a, &part_a, out);
                 for c in &mut out[start..] {
                     std::mem::swap(&mut c.body_a, &mut c.body_b);
                     std::mem::swap(&mut c.local_a, &mut c.local_b);
@@ -70,11 +70,56 @@ fn collide_pair(idx_a: usize, a: &Body, idx_b: usize, b: &Body, out: &mut Vec<Co
             }
         }
         _ => {
-            if let (Some(poly_a), Some(poly_b)) = (a.world_polygon(), b.world_polygon()) {
-                poly_vs_poly(idx_a, a, &poly_a, idx_b, b, &poly_b, out);
+            let parts_a = a.world_convex_parts();
+            let parts_b = b.world_convex_parts();
+            for pa in &parts_a {
+                let (min_a, max_a) = poly_aabb(&pa.vertices);
+                for pb in &parts_b {
+                    if parts_a.len() > 1 || parts_b.len() > 1 {
+                        let (min_b, max_b) = poly_aabb(&pb.vertices);
+                        if max_a.x < min_b.x - 1e-4
+                            || min_a.x > max_b.x + 1e-4
+                            || max_a.y < min_b.y - 1e-4
+                            || min_a.y > max_b.y + 1e-4
+                        {
+                            continue;
+                        }
+                    }
+                    poly_vs_poly(idx_a, a, pa, idx_b, b, pb, out);
+                }
             }
         }
     }
+
+    // Deduplicate near-identical seam contacts from convex sub-parts on the same body pair.
+    if out.len() > start_idx + 1 {
+        let mut keep = start_idx;
+        for idx in start_idx..out.len() {
+            let cand_pt_a = a.local_to_world(out[idx].local_a);
+            let cand_n = out[idx].normal;
+            let dup = out[start_idx..keep].iter().any(|existing| {
+                a.local_to_world(existing.local_a).distance(cand_pt_a) < 1e-3
+                    && existing.normal.dot(cand_n) > 0.995
+            });
+            if !dup {
+                out.swap(keep, idx);
+                keep += 1;
+            }
+        }
+        out.truncate(keep);
+    }
+}
+
+fn poly_aabb(verts: &[Vec2]) -> (Vec2, Vec2) {
+    let mut min_p = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut max_p = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &v in verts {
+        min_p.x = min_p.x.min(v.x);
+        min_p.y = min_p.y.min(v.y);
+        max_p.x = max_p.x.max(v.x);
+        max_p.y = max_p.y.max(v.y);
+    }
+    (min_p, max_p)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -135,49 +180,65 @@ fn circle_vs_poly(
     radius: f64,
     idx_p: usize,
     poly_body: &Body,
-    verts: &[Vec2],
+    part: &ConvexPart,
     out: &mut Vec<Contact>,
 ) {
+    let verts = &part.vertices;
     let n = verts.len();
     let c = circle.pos;
 
-    // Check if circle center is inside polygon by finding max signed edge distance.
-    let mut best_sep = f64::NEG_INFINITY;
+    // Check separation across all edges (so internal seams still cull non-overlapping shapes).
+    let mut max_sep_all = f64::NEG_INFINITY;
+    let mut best_sep_outer = f64::NEG_INFINITY;
     let mut best_normal = Vec2::Y;
+    let mut any_outer = false;
+    let mut fallback_normal = Vec2::Y;
     for i in 0..n {
         let v1 = verts[i];
         let v2 = verts[(i + 1) % n];
         let edge = v2 - v1;
-        // Outward normal for CCW polygon is (edge.y, -edge.x).
         let outward = Vec2::new(edge.y, -edge.x).normalized_or_zero();
         let sep = (c - v1).dot(outward);
-        if sep > best_sep {
-            best_sep = sep;
-            best_normal = outward;
+        if sep > max_sep_all {
+            max_sep_all = sep;
+            fallback_normal = outward;
+        }
+        if part.is_outer[i] {
+            any_outer = true;
+            if sep > best_sep_outer {
+                best_sep_outer = sep;
+                best_normal = outward;
+            }
         }
     }
 
-    if best_sep <= 0.0 {
-        // Circle center is inside polygon: push out along shallowest edge normal.
-        // Normal from circle -> poly is -best_normal.
-        let normal = -best_normal;
-        let pen = radius - best_sep;
+    if max_sep_all >= radius {
+        return;
+    }
+
+    if max_sep_all <= 0.0 {
+        let (use_sep, use_norm) = if any_outer {
+            (best_sep_outer, best_normal)
+        } else {
+            (max_sep_all, fallback_normal)
+        };
+        let normal = -use_norm;
+        let pen = radius - use_sep;
         let point_c = c + normal * radius;
-        let point_p = c - best_normal * best_sep;
+        let point_p = c - use_norm * use_sep;
         out.push(make_contact(
             idx_c, circle, idx_p, poly_body, point_c, point_p, normal, pen,
         ));
         return;
     }
 
-    if best_sep >= radius {
-        return;
-    }
-
-    // Circle center is outside polygon: find closest point on polygon perimeter.
+    // Circle center is outside convex part: closest point on outer boundary edges.
     let mut closest = verts[0];
     let mut min_dist_sq = f64::INFINITY;
     for i in 0..n {
+        if any_outer && !part.is_outer[i] {
+            continue;
+        }
         let q = closest_point_on_segment(c, verts[i], verts[(i + 1) % n]);
         let d_sq = (q - c).length_sq();
         if d_sq < min_dist_sq {
@@ -204,17 +265,29 @@ fn circle_vs_poly(
 }
 
 struct SatAxis {
+    separated: bool,
+    has_outer: bool,
     separation: f64,
     edge_idx: usize,
     normal: Vec2,
 }
 
-fn find_axis_least_penetration(poly_a: &[Vec2], poly_b: &[Vec2]) -> SatAxis {
-    let mut best = SatAxis {
+fn find_axis_least_penetration(part_a: &ConvexPart, poly_b: &[Vec2]) -> SatAxis {
+    let mut best_outer = SatAxis {
+        separated: false,
+        has_outer: false,
         separation: f64::NEG_INFINITY,
         edge_idx: 0,
         normal: Vec2::X,
     };
+    let mut best_any = SatAxis {
+        separated: false,
+        has_outer: true,
+        separation: f64::NEG_INFINITY,
+        edge_idx: 0,
+        normal: Vec2::X,
+    };
+    let poly_a = &part_a.vertices;
     let na = poly_a.len();
     for i in 0..na {
         let v1 = poly_a[i];
@@ -222,7 +295,6 @@ fn find_axis_least_penetration(poly_a: &[Vec2], poly_b: &[Vec2]) -> SatAxis {
         let edge = v2 - v1;
         let normal = Vec2::new(edge.y, -edge.x).normalized_or_zero();
 
-        // Support point of B in direction -normal.
         let mut min_proj = f64::INFINITY;
         for &vb in poly_b {
             let proj = (vb - v1).dot(normal);
@@ -230,15 +302,39 @@ fn find_axis_least_penetration(poly_a: &[Vec2], poly_b: &[Vec2]) -> SatAxis {
                 min_proj = proj;
             }
         }
-        if min_proj > best.separation {
-            best = SatAxis {
+        if min_proj >= 0.0 {
+            return SatAxis {
+                separated: true,
+                has_outer: false,
+                separation: min_proj,
+                edge_idx: i,
+                normal,
+            };
+        }
+        if min_proj > best_any.separation {
+            best_any = SatAxis {
+                separated: false,
+                has_outer: true,
+                separation: min_proj,
+                edge_idx: i,
+                normal,
+            };
+        }
+        if part_a.is_outer[i] && min_proj > best_outer.separation {
+            best_outer = SatAxis {
+                separated: false,
+                has_outer: true,
                 separation: min_proj,
                 edge_idx: i,
                 normal,
             };
         }
     }
-    best
+    if best_outer.has_outer {
+        best_outer
+    } else {
+        best_any
+    }
 }
 
 fn find_incident_edge(poly: &[Vec2], ref_normal: Vec2) -> (Vec2, Vec2) {
@@ -278,23 +374,30 @@ fn clip_segment_to_line(seg: [Vec2; 2], n: Vec2, offset: f64) -> Vec<Vec2> {
 fn poly_vs_poly(
     idx_a: usize,
     a: &Body,
-    poly_a: &[Vec2],
+    part_a: &ConvexPart,
     idx_b: usize,
     b: &Body,
-    poly_b: &[Vec2],
+    part_b: &ConvexPart,
     out: &mut Vec<Contact>,
 ) {
-    let axis_a = find_axis_least_penetration(poly_a, poly_b);
-    if axis_a.separation >= 0.0 {
+    let poly_a = &part_a.vertices;
+    let poly_b = &part_b.vertices;
+    let axis_a = find_axis_least_penetration(part_a, poly_b);
+    if axis_a.separated {
         return;
     }
-    let axis_b = find_axis_least_penetration(poly_b, poly_a);
-    if axis_b.separation >= 0.0 {
+    let axis_b = find_axis_least_penetration(part_b, poly_a);
+    if axis_b.separated {
         return;
     }
 
-    // Small bias avoids face flipping on near-ties.
-    let ref_is_a = axis_a.separation >= axis_b.separation - 1e-6;
+    let ref_is_a = if axis_a.has_outer && !axis_b.has_outer {
+        true
+    } else if !axis_a.has_outer && axis_b.has_outer {
+        false
+    } else {
+        axis_a.separation >= axis_b.separation - 1e-6
+    };
     let (ref_poly, inc_poly, ref_edge_idx, ref_normal) = if ref_is_a {
         (poly_a, poly_b, axis_a.edge_idx, axis_a.normal)
     } else {

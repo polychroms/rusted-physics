@@ -131,6 +131,7 @@ pub enum ToolIconKind {
     Circle,
     Ramp,
     Wall,
+    Polygon,
     Pulley,
     Spring,
     Cable,
@@ -170,6 +171,17 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, kind: ToolIconKind, color:
                 Pos2::new(r.left(), r.bottom() - 1.0),
             ];
             painter.add(egui::Shape::line(pts, s));
+        }
+        ToolIconKind::Polygon => {
+            let rad = r.width().min(r.height()) * 0.48;
+            let pts: Vec<Pos2> = (0..5)
+                .map(|k| {
+                    let a = -std::f32::consts::FRAC_PI_2
+                        + (k as f32) * std::f32::consts::TAU / 5.0;
+                    Pos2::new(c.x + rad * a.cos(), c.y + rad * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(pts, s));
         }
         ToolIconKind::Wall => {
             let wr = Rect::from_center_size(c, EguiVec2::new(r.width(), r.height() * 0.42));

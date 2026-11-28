@@ -236,25 +236,46 @@ pub fn resolve_anchor(
                     b.pos,
                 );
             }
-            if let Shape::Box { width, height } = b.shape {
-                let candidates = [
-                    Vec2::new(0.0, height * 0.5),
-                    Vec2::new(0.0, -height * 0.5),
-                    Vec2::new(width * 0.5, 0.0),
-                    Vec2::new(-width * 0.5, 0.0),
-                ];
-                for local in candidates {
-                    let wp = b.local_to_world(local);
-                    if world_pos.distance(wp) <= snap_world * 1.15 {
-                        return (
-                            Anchor::Body {
-                                body_id: b.id,
-                                local,
-                            },
-                            wp,
-                        );
+            match &b.shape {
+                Shape::Box { width, height } => {
+                    let candidates = [
+                        Vec2::new(0.0, height * 0.5),
+                        Vec2::new(0.0, -height * 0.5),
+                        Vec2::new(width * 0.5, 0.0),
+                        Vec2::new(-width * 0.5, 0.0),
+                    ];
+                    for local in candidates {
+                        let wp = b.local_to_world(local);
+                        if world_pos.distance(wp) <= snap_world * 1.15 {
+                            return (
+                                Anchor::Body {
+                                    body_id: b.id,
+                                    local,
+                                },
+                                wp,
+                            );
+                        }
                     }
                 }
+                Shape::Polygon { vertices } => {
+                    for i in 0..vertices.len() {
+                        let v0 = vertices[i];
+                        let v1 = vertices[(i + 1) % vertices.len()];
+                        for local in [v0, (v0 + v1) * 0.5] {
+                            let wp = b.local_to_world(local);
+                            if world_pos.distance(wp) <= snap_world * 1.15 {
+                                return (
+                                    Anchor::Body {
+                                        body_id: b.id,
+                                        local,
+                                    },
+                                    wp,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             let local = b.world_to_local(world_pos);
             return (
@@ -508,6 +529,18 @@ pub fn draw_selection_handles(
             pal.bg,
             Stroke::new(2.0_f32, pal.selection),
         );
+    }
+
+    if let Shape::Polygon { vertices } = &body.shape {
+        for &lv in vertices {
+            let sv = cam.world_to_screen(body.local_to_world(lv), rect);
+            painter.circle(
+                sv,
+                4.2_f32,
+                pal.bg,
+                Stroke::new(1.8_f32, Color32::from_rgb(56, 189, 248)),
+            );
+        }
     }
 
     if let Some(vel_w) = body_velocity_handle_world(body) {
@@ -892,14 +925,14 @@ fn draw_body(
         if selected { pal.selection } else { pal.ink },
     );
 
-    match body.shape {
+    match &body.shape {
         Shape::Box { width, height } => {
             if let Some(wverts) = body.world_polygon() {
                 let sverts: Vec<Pos2> = wverts.iter().map(|&v| cam.world_to_screen(v, rect)).collect();
                 painter.add(egui::Shape::convex_polygon(sverts, fill, border));
 
                 if body.is_static {
-                    draw_box_hatching(painter, rect, body, width, height, cam, pal.hatch);
+                    draw_box_hatching(painter, rect, body, *width, *height, cam, pal.hatch);
                 } else {
                     let center = cam.world_to_screen(body.pos, rect);
                     let px_w = (width * cam.ppm) as f32;
@@ -922,12 +955,13 @@ fn draw_body(
             }
         }
         Shape::Ramp { base, height, flip } => {
+            let (base, height, flip) = (*base, *height, *flip);
             if let Some(wverts) = body.world_polygon() {
                 let sverts: Vec<Pos2> = wverts.iter().map(|&v| cam.world_to_screen(v, rect)).collect();
                 painter.add(egui::Shape::convex_polygon(sverts, fill, border));
 
                 if body.is_static {
-                    draw_ramp_hatching(painter, rect, body, base, height, flip, cam, pal.hatch);
+                    draw_poly_hatching(painter, rect, body, base.min(height), cam, pal.hatch);
                 }
 
                 let alpha = height.atan2(base);
@@ -967,7 +1001,53 @@ fn draw_body(
                 );
             }
         }
+        Shape::Polygon { vertices } => {
+            for part in body.world_convex_parts() {
+                let pverts: Vec<Pos2> = part
+                    .vertices
+                    .iter()
+                    .map(|&v| cam.world_to_screen(v, rect))
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(pverts, fill, Stroke::NONE));
+            }
+            if let Some(wverts) = body.world_polygon() {
+                let sverts: Vec<Pos2> = wverts.iter().map(|&v| cam.world_to_screen(v, rect)).collect();
+                painter.add(egui::Shape::closed_line(sverts, border));
+            }
+            if body.is_static {
+                draw_poly_hatching(
+                    painter,
+                    rect,
+                    body,
+                    body.shape.bounding_radius(),
+                    cam,
+                    pal.hatch,
+                );
+            } else {
+                let r_px = (body.shape.bounding_radius() * cam.ppm) as f32;
+                if r_px > 24.0 && !vertices.is_empty() {
+                    let txt = if r_px > 42.0 {
+                        format!("{}\n{:.1} kg", body.label, body.mass)
+                    } else {
+                        body.label.clone()
+                    };
+                    let center = cam.world_to_screen(body.pos, rect);
+                    if body.contains_world_point(body.pos) {
+                        painter.text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            txt,
+                            FontId::proportional(11.0),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        draw_badge(painter, center, &txt, pal.ink, pal);
+                    }
+                }
+            }
+        }
         Shape::Circle { radius } => {
+            let radius = *radius;
             let center = cam.world_to_screen(body.pos, rect);
             let r_px = (radius * cam.ppm) as f32;
             painter.circle(center, r_px, fill, border);
@@ -990,6 +1070,7 @@ fn draw_body(
             }
         }
         Shape::Pulley { radius } => {
+            let radius = *radius;
             let center = cam.world_to_screen(body.pos, rect);
             let r_px = (radius * cam.ppm) as f32;
             let rim_fill = if body.is_static {
@@ -1053,53 +1134,60 @@ fn draw_box_hatching(
     }
 }
 
-fn draw_ramp_hatching(
+fn draw_poly_hatching(
     painter: &Painter,
     rect: Rect,
     body: &Body,
-    base: f64,
-    height: f64,
-    flip: bool,
+    min_dim: f64,
     cam: &Camera,
     col: Color32,
 ) {
     let Some(lverts) = body.shape.local_polygon() else {
         return;
     };
+    let n = lverts.len();
+    if n < 3 {
+        return;
+    }
     let step = (16.0 / cam.ppm).clamp(0.22, 0.9);
     let stroke = Stroke::new(
         1.0_f32,
         Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95),
     );
-    let _ = flip;
     let min_c = lverts.iter().map(|v| v.x - v.y).fold(f64::INFINITY, f64::min);
     let max_c = lverts.iter().map(|v| v.x - v.y).fold(f64::NEG_INFINITY, f64::max);
     let mut c = min_c + step;
     while c < max_c {
-        let mut hits = Vec::with_capacity(2);
-        for i in 0..3 {
+        let mut hits = Vec::with_capacity(6);
+        for i in 0..n {
             let a = lverts[i];
-            let b = lverts[(i + 1) % 3];
+            let b = lverts[(i + 1) % n];
             let da = a.x - a.y - c;
             let db = b.x - b.y - c;
-            if (da <= 0.0 && db >= 0.0) || (da >= 0.0 && db <= 0.0) {
+            // Half-open rule avoids double-counting exact vertices!
+            if (da <= 0.0 && db > 0.0) || (db <= 0.0 && da > 0.0) {
                 let denom = da - db;
-                if denom.abs() > 1e-9 {
-                    let t = da / denom;
-                    if (0.0..=1.0).contains(&t) {
-                        hits.push(a + (b - a) * t);
-                    }
+                if denom.abs() > 1e-12 {
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    hits.push(a + (b - a) * t);
                 }
             }
         }
-        if hits.len() >= 2 && hits[0].distance(hits[1]) > 0.02 * base.min(height).min(1.0) {
-            painter.line_segment(
-                [
-                    cam.world_to_screen(body.local_to_world(hits[0]), rect),
-                    cam.world_to_screen(body.local_to_world(hits[1]), rect),
-                ],
-                stroke,
-            );
+        hits.sort_by(|p, q| {
+            (p.x + p.y)
+                .partial_cmp(&(q.x + q.y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for pair in hits.as_chunks::<2>().0 {
+            if pair[0].distance(pair[1]) > 0.02 * min_dim.min(1.0) {
+                painter.line_segment(
+                    [
+                        cam.world_to_screen(body.local_to_world(pair[0]), rect),
+                        cam.world_to_screen(body.local_to_world(pair[1]), rect),
+                    ],
+                    stroke,
+                );
+            }
         }
         c += step;
     }

@@ -7,6 +7,8 @@ use crate::canvas::{
 use crate::export::{export_scene_svg, export_telemetry_csv};
 use crate::math::Vec2;
 use crate::model::{
+    l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid, polygon_is_convex,
+    polygon_self_intersects, polygon_signed_area, regular_polygon_vertices, star_polygon_vertices,
     Anchor, AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod,
     Scene, Shape, SimTelemetry, Spring,
 };
@@ -40,6 +42,36 @@ impl Default for AppLaunchOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolyDrawMode {
+    FreeDraw,
+    Regular(usize),
+    Star,
+    LBracket,
+}
+
+impl PolyDrawMode {
+    fn vertices_around(self, center: Vec2, edge_pt: Vec2) -> Vec<Vec2> {
+        let diff = edge_pt - center;
+        let rad = diff.length().max(0.35);
+        let ang = if diff.length() > 1e-4 {
+            diff.angle()
+        } else {
+            0.0
+        };
+        let local = match self {
+            PolyDrawMode::Regular(n) => regular_polygon_vertices(n, rad, ang),
+            PolyDrawMode::Star => star_polygon_vertices(5, rad, rad * 0.44, ang),
+            PolyDrawMode::LBracket => l_shape_polygon_vertices(rad * 1.8, rad * 1.6, rad * 0.52)
+                .into_iter()
+                .map(|v| v.rotate(ang))
+                .collect(),
+            PolyDrawMode::FreeDraw => regular_polygon_vertices(5, rad, ang),
+        };
+        local.into_iter().map(|v| center + v).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Select,
     Measure,
@@ -47,6 +79,7 @@ enum Tool {
     Circle,
     Ramp,
     Wall,
+    Polygon,
     Pulley,
     Fluid,
     Spring,
@@ -65,6 +98,7 @@ impl Tool {
         (Tool::Circle, "Ball", "C", ToolIconKind::Circle),
         (Tool::Ramp, "Ramp", "R", ToolIconKind::Ramp),
         (Tool::Wall, "Wall", "W", ToolIconKind::Wall),
+        (Tool::Polygon, "Polygon", "O", ToolIconKind::Polygon),
         (Tool::Pulley, "Pulley", "P", ToolIconKind::Pulley),
         (Tool::Fluid, "Water", "U", ToolIconKind::Fluid),
         (Tool::Spring, "Spring", "S", ToolIconKind::Spring),
@@ -77,12 +111,13 @@ impl Tool {
 
     fn hint(self) -> &'static str {
         match self {
-            Tool::Select => "Click to select · Drag bodies or handles (Shift snaps angle 15°) · Right-click body for materials · Scroll to zoom",
+            Tool::Select => "Click to select · Drag bodies, polygon vertices, or handles (Shift snaps angle 15°) · Right-click body for materials",
             Tool::Measure => "Click and drag between two points to measure distance d, Δx, Δy, and angle θ (Esc clears)",
             Tool::Box => "Click and drag to draw a dynamic rectangular block",
             Tool::Circle => "Click center and drag outward to draw a dynamic sphere/cylinder",
             Tool::Ramp => "Click and drag to draw an inclined plane (drag left or right to flip slope)",
             Tool::Wall => "Click and drag to draw a fixed static wall, shelf, or platform",
+            Tool::Polygon => "Click vertices then click start / double-click / Enter to close (or pick N-gon/Star/L-Bar + Dynamic/Static in HUD)",
             Tool::Pulley => "Click to place a pulley wheel (toggle Fixed/Movable in Inspector)",
             Tool::Fluid => "Click and drag to create a liquid buoyancy tank (Archimedes FA = ρVg)",
             Tool::Spring => "Click anchor A and drag to anchor B to attach a Hookean spring (resort)",
@@ -150,6 +185,18 @@ enum DragState {
         local_point: Vec2,
         start_world: Vec2,
     },
+    MovePolygonVertex {
+        body_id: u64,
+        vertex_idx: usize,
+        pushed_undo: bool,
+    },
+    DrawPolygon {
+        vertices: Vec<Vec2>,
+    },
+    CreatePolyShape {
+        center: Vec2,
+        mode: PolyDrawMode,
+    },
     CreateMeasure {
         start_world: Vec2,
     },
@@ -184,6 +231,8 @@ pub struct RustedPhysicsApp {
     accumulator: f64,
 
     tool: Tool,
+    poly_mode: PolyDrawMode,
+    poly_static: bool,
     drag: DragState,
     selection: Option<Selection>,
     measurement: Option<(Vec2, Vec2)>,
@@ -248,6 +297,8 @@ impl RustedPhysicsApp {
             time_scale: 1.0,
             accumulator: 0.0,
             tool: Tool::Select,
+            poly_mode: PolyDrawMode::FreeDraw,
+            poly_static: false,
             drag: DragState::None,
             selection: None,
             measurement: None,
@@ -448,6 +499,30 @@ impl RustedPhysicsApp {
                 }
                 self.tool = Tool::Select;
             }
+            if matches!(self.drag, DragState::DrawPolygon { .. }) {
+                if i.key_pressed(Key::Enter) {
+                    let finish_pts = match &self.drag {
+                        DragState::DrawPolygon { vertices } if vertices.len() >= 3 => {
+                            Some(vertices.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(pts) = finish_pts {
+                        self.drag = DragState::None;
+                        self.commit_custom_polygon(&pts, self.poly_static);
+                    }
+                    return;
+                }
+                if i.key_pressed(Key::Backspace) || (!i.modifiers.ctrl && i.key_pressed(Key::Z)) {
+                    if let DragState::DrawPolygon { ref mut vertices } = self.drag {
+                        vertices.pop();
+                        if vertices.is_empty() {
+                            self.drag = DragState::None;
+                        }
+                    }
+                    return;
+                }
+            }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                 self.delete_selected();
             }
@@ -504,6 +579,9 @@ impl RustedPhysicsApp {
                 if i.key_pressed(Key::W) {
                     set_tool(Tool::Wall, &mut self.tool, &mut self.drag);
                 }
+                if i.key_pressed(Key::O) {
+                    set_tool(Tool::Polygon, &mut self.tool, &mut self.drag);
+                }
                 if i.key_pressed(Key::P) {
                     set_tool(Tool::Pulley, &mut self.tool, &mut self.drag);
                 }
@@ -535,6 +613,44 @@ impl RustedPhysicsApp {
         }
         if open_load {
             self.load_dialog();
+        }
+    }
+
+    fn commit_custom_polygon(&mut self, world_verts: &[Vec2], is_static: bool) {
+        let Some((local_ccw, centroid, area)) = normalize_polygon_ccw_and_centroid(world_verts)
+        else {
+            self.set_status("Polygon needs ≥ 3 non-collinear points with non-zero area");
+            return;
+        };
+        let self_x = polygon_self_intersects(&local_ccw);
+        self.push_undo();
+        let id = self.scene.alloc_id();
+        let label = if is_static {
+            format!("PolyStatic {}", self.scene.bodies.len() + 1)
+        } else {
+            format!("Poly {}", self.scene.bodies.len() + 1)
+        };
+        let mut body = Body::new(
+            id,
+            label,
+            Shape::Polygon {
+                vertices: local_ccw,
+            },
+            centroid,
+        );
+        body.is_static = is_static;
+        if is_static {
+            body.restitution = 0.05;
+            body.color = [100, 116, 139];
+        } else {
+            body.mass = (area * 1.5).clamp(0.4, 25.0);
+            body.color = [168, 85, 247];
+        }
+        self.scene.bodies.push(body);
+        self.selection = Some(Selection::Body(id));
+        self.commit_edit();
+        if self_x {
+            self.set_status("Self-intersecting polygon will collide as its convex hull");
         }
     }
 
@@ -850,7 +966,7 @@ impl RustedPhysicsApp {
                         let is_dark = self.view.theme.is_dark();
 
                         for (idx, &(tool, label, key, icon)) in Tool::ALL.iter().enumerate() {
-                            if idx == 2 || idx == 8 {
+                            if idx == 2 || idx == 9 {
                                 ui.separator();
                             }
                             let active = self.tool == tool;
@@ -1173,8 +1289,128 @@ impl RustedPhysicsApp {
                                     edited |= ui.checkbox(flip, "").changed();
                                     ui.end_row();
                                 }
+                                Shape::Polygon { .. } => {
+                                    ui.label("Area (m²)");
+                                    ui.monospace(format!("{:.3}", b.shape.area()));
+                                    ui.end_row();
+                                }
                             }
                         });
+
+                    if matches!(b.shape, Shape::Box { .. } | Shape::Ramp { .. })
+                        && ui
+                            .small_button("✎ Convert to Custom Polygon")
+                            .on_hover_text("Turn this shape into an editable custom polygon")
+                            .clicked()
+                    {
+                        if let Some(local) = b.shape.local_polygon() {
+                            b.shape = Shape::Polygon { vertices: local };
+                            edited = true;
+                        }
+                    }
+
+                    if let Shape::Polygon { vertices } = &mut b.shape {
+                        ui.separator();
+                        let parts = crate::model::decompose_convex_ccw(vertices);
+                        let is_conv = polygon_is_convex(vertices);
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("Polygon ({} pts)", vertices.len()));
+                            ui.label(
+                                RichText::new(if is_conv {
+                                    "Convex".to_string()
+                                } else {
+                                    format!("Concave · {} parts", parts.len())
+                                })
+                                .weak()
+                                .size(11.0),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Scale -10%").clicked() {
+                                for v in vertices.iter_mut() {
+                                    *v = *v * 0.9;
+                                }
+                                edited = true;
+                            }
+                            if ui.small_button("Scale +10%").clicked() {
+                                for v in vertices.iter_mut() {
+                                    *v = *v * 1.1;
+                                }
+                                edited = true;
+                            }
+                            if ui
+                                .small_button("+ Split Edge")
+                                .on_hover_text("Insert midpoint vertex along longest edge")
+                                .clicked()
+                                && vertices.len() < 48
+                            {
+                                let n = vertices.len();
+                                let mut best_i = 0;
+                                let mut best_d = -1.0;
+                                for i in 0..n {
+                                    let d = vertices[i].distance(vertices[(i + 1) % n]);
+                                    if d > best_d {
+                                        best_d = d;
+                                        best_i = i;
+                                    }
+                                }
+                                let mid = (vertices[best_i] + vertices[(best_i + 1) % n]) * 0.5;
+                                vertices.insert(best_i + 1, mid);
+                                edited = true;
+                            }
+                            if ui
+                                .small_button("Re-center CoM")
+                                .on_hover_text("Normalize CCW winding and align origin with Center of Mass")
+                                .clicked()
+                            {
+                                let world_v: Vec<Vec2> = vertices
+                                    .iter()
+                                    .map(|&v| b.pos + v.rotate(b.angle))
+                                    .collect();
+                                if let Some((local_ccw, centroid, _)) =
+                                    normalize_polygon_ccw_and_centroid(&world_v)
+                                {
+                                    b.pos = centroid;
+                                    *vertices = local_ccw
+                                        .into_iter()
+                                        .map(|v| v.rotate_inv(b.angle))
+                                        .collect();
+                                    edited = true;
+                                }
+                            }
+                        });
+                        let mut del_idx = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("poly_verts_scroll")
+                            .max_height(135.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("poly_verts_grid")
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        let can_del = vertices.len() > 3;
+                                        for (vi, v) in vertices.iter_mut().enumerate() {
+                                            ui.monospace(format!("v{vi}"));
+                                            edited |= ui
+                                                .add(egui::DragValue::new(&mut v.x).speed(0.05))
+                                                .changed();
+                                            edited |= ui
+                                                .add(egui::DragValue::new(&mut v.y).speed(0.05))
+                                                .changed();
+                                            if can_del && ui.small_button("✕").clicked() {
+                                                del_idx = Some(vi);
+                                            } else {
+                                                ui.label("");
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        if let Some(di) = del_idx {
+                            vertices.remove(di);
+                            edited = true;
+                        }
+                    }
 
                     ui.horizontal(|ui| {
                         ui.label("Color");
@@ -2449,6 +2685,77 @@ impl RustedPhysicsApp {
                             }
                         });
                     });
+
+                // Sub-bar when Polygon tool is active: pick Free Draw vs N-gon / Star / L-Bar & Dynamic vs Static Rigid!
+                if matches!(self.tool, Tool::Polygon) {
+                    ui.add_space(5.0);
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                        ))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new("Body:").weak().size(11.0));
+                                ui.selectable_value(&mut self.poly_static, false, "● Dynamic")
+                                    .on_hover_text("Create moving/falling/rotating custom polygon body");
+                                ui.selectable_value(&mut self.poly_static, true, "⚓ Static (Rigid)")
+                                    .on_hover_text("Create fixed static rigid obstacle, ramp, or bowl");
+                                ui.separator();
+                                ui.label(RichText::new("Shape:").weak().size(11.0));
+                                for (mode, lbl) in [
+                                    (PolyDrawMode::FreeDraw, "Free Draw"),
+                                    (PolyDrawMode::Regular(3), "3-gon"),
+                                    (PolyDrawMode::Regular(5), "5-gon"),
+                                    (PolyDrawMode::Regular(6), "6-gon"),
+                                    (PolyDrawMode::Regular(8), "8-gon"),
+                                    (PolyDrawMode::Star, "Star"),
+                                    (PolyDrawMode::LBracket, "L-Bar"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.poly_mode == mode, lbl)
+                                        .clicked()
+                                    {
+                                        self.poly_mode = mode;
+                                        self.drag = DragState::None;
+                                    }
+                                }
+
+                                let pt_count = match &self.drag {
+                                    DragState::DrawPolygon { vertices } => vertices.len(),
+                                    _ => 0,
+                                };
+                                if pt_count > 0 {
+                                    ui.separator();
+                                    ui.monospace(format!("{pt_count} pts"));
+                                    if pt_count >= 3 && ui.small_button("✓ Finish").clicked() {
+                                        if let DragState::DrawPolygon { vertices } =
+                                            std::mem::replace(&mut self.drag, DragState::None)
+                                        {
+                                            self.commit_custom_polygon(&vertices, self.poly_static);
+                                        }
+                                    }
+                                    if ui.small_button("↶ Undo").clicked() {
+                                        if let DragState::DrawPolygon { ref mut vertices } =
+                                            self.drag
+                                        {
+                                            vertices.pop();
+                                            if vertices.is_empty() {
+                                                self.drag = DragState::None;
+                                            }
+                                        }
+                                    }
+                                    if ui.small_button("✕").clicked() {
+                                        self.drag = DragState::None;
+                                    }
+                                }
+                            });
+                        });
+                }
             });
     }
 
@@ -2560,8 +2867,9 @@ impl RustedPhysicsApp {
                             ("G", "Toggle telemetry & phase-space drawer"),
                             ("0 / Home", "Auto-fit camera to scene"),
                             ("V / M", "Select & Handles / Ruler & Protractor"),
-                            ("B / C / R / W / P / U", "Block / Ball / Ramp / Wall / Pulley / Water"),
+                            ("B / C / R / W / O / P / U", "Block / Ball / Ramp / Wall / Polygon / Pulley / Water"),
                             ("S / L / D / H / F / I", "Spring / Cable / Rod / Pin / Force / Launch v0"),
+                            ("Enter / Backspace (Poly)", "Finish / Undo point while drawing custom polygon"),
                             ("Right-Click Body", "Quick material & body context menu"),
                             ("Middle / Right-Drag", "Pan camera · Scroll wheel to zoom"),
                         ];
@@ -2871,6 +3179,31 @@ impl RustedPhysicsApp {
             return;
         }
 
+        // Multi-step custom polygon drawing.
+        if let DragState::DrawPolygon { mut vertices } = self.drag.clone() {
+            if primary_down && response.hovered() {
+                let double_clicked =
+                    ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+                let pt = self.snap_point(world_pos);
+                let close_tol = 14.0 / self.camera.ppm;
+                let clicked_start = vertices.len() >= 3
+                    && world_pos.distance(vertices[0]) <= close_tol;
+
+                if clicked_start || (double_clicked && vertices.len() >= 3) {
+                    self.drag = DragState::None;
+                    self.commit_custom_polygon(&vertices, self.poly_static);
+                    return;
+                }
+                if vertices.last().is_none_or(|&prev| prev.distance(pt) > 0.05) {
+                    vertices.push(pt);
+                }
+                self.drag = DragState::DrawPolygon { vertices };
+                return;
+            }
+            self.drag = DragState::DrawPolygon { vertices };
+            return;
+        }
+
         if primary_down && response.hovered() && self.context_menu.is_none() {
             match self.tool {
                 Tool::Select => {
@@ -2879,6 +3212,18 @@ impl RustedPhysicsApp {
                         if let Some(Selection::Body(sel_id)) = self.selection {
                             if let Some(b) = self.scene.body(sel_id) {
                                 let handle_tol = 11.0 / self.camera.ppm;
+                                if let Shape::Polygon { vertices } = &b.shape {
+                                    for (vi, &lv) in vertices.iter().enumerate() {
+                                        if world_pos.distance(b.local_to_world(lv)) <= handle_tol {
+                                            self.drag = DragState::MovePolygonVertex {
+                                                body_id: sel_id,
+                                                vertex_idx: vi,
+                                                pushed_undo: false,
+                                            };
+                                            return;
+                                        }
+                                    }
+                                }
                                 if !matches!(b.shape, Shape::Pulley { .. })
                                     && world_pos.distance(body_rotation_handle_world(b, &self.camera))
                                         <= handle_tol
@@ -2962,6 +3307,19 @@ impl RustedPhysicsApp {
                         start: self.snap_point(world_pos),
                     };
                 }
+                Tool::Polygon => match self.poly_mode {
+                    PolyDrawMode::FreeDraw => {
+                        self.drag = DragState::DrawPolygon {
+                            vertices: vec![self.snap_point(world_pos)],
+                        };
+                    }
+                    mode => {
+                        self.drag = DragState::CreatePolyShape {
+                            center: self.snap_point(world_pos),
+                            mode,
+                        };
+                    }
+                },
                 Tool::Pulley => {
                     self.push_undo();
                     let id = self.scene.alloc_id();
@@ -3213,6 +3571,71 @@ impl RustedPhysicsApp {
                 }
                 return;
             }
+            DragState::MovePolygonVertex {
+                body_id,
+                vertex_idx,
+                pushed_undo,
+            } => {
+                if ui.input(|i| i.pointer.primary_down()) {
+                    let target = self.snap_point(world_pos);
+                    if let Some(b) = self.scene.body(body_id) {
+                        if let Shape::Polygon { vertices } = &b.shape {
+                            if vertex_idx < vertices.len() {
+                                let cur_w = b.local_to_world(vertices[vertex_idx]);
+                                if cur_w.distance(target) > 1e-4 {
+                                    let mut world_v: Vec<Vec2> =
+                                        vertices.iter().map(|&v| b.local_to_world(v)).collect();
+                                    world_v[vertex_idx] = target;
+                                    let area2 = polygon_signed_area(&world_v) * 2.0;
+                                    if area2.abs() > 1e-3 {
+                                        if !pushed_undo {
+                                            self.push_undo();
+                                            self.drag = DragState::MovePolygonVertex {
+                                                body_id,
+                                                vertex_idx,
+                                                pushed_undo: true,
+                                            };
+                                        }
+                                        let mut cx = 0.0;
+                                        let mut cy = 0.0;
+                                        for i in 0..world_v.len() {
+                                            let p = world_v[i];
+                                            let q = world_v[(i + 1) % world_v.len()];
+                                            let cr = p.cross(q);
+                                            cx += (p.x + q.x) * cr;
+                                            cy += (p.y + q.y) * cr;
+                                        }
+                                        let new_pos = Vec2::new(cx / (3.0 * area2), cy / (3.0 * area2));
+                                        if let Some(bm) = self.scene.body_mut(body_id) {
+                                            bm.pos = new_pos;
+                                            bm.vel = Vec2::ZERO;
+                                            bm.omega = 0.0;
+                                            if let Shape::Polygon { vertices: ref mut lv } = bm.shape {
+                                                *lv = world_v
+                                                    .into_iter()
+                                                    .map(|w| (w - new_pos).rotate_inv(bm.angle))
+                                                    .collect();
+                                            }
+                                        }
+                                        self.commit_edit();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(bm) = self.scene.body_mut(body_id) {
+                        if let Shape::Polygon { vertices: ref mut lv } = bm.shape {
+                            if polygon_signed_area(lv) < 0.0 {
+                                lv.reverse();
+                            }
+                        }
+                    }
+                    self.commit_edit();
+                    self.drag = DragState::None;
+                }
+                return;
+            }
             DragState::CreateMeasure { start_world } => {
                 let (_, end_w) =
                     resolve_anchor(&self.scene, world_pos, &self.camera, &self.view, true);
@@ -3323,6 +3746,11 @@ impl RustedPhysicsApp {
                     self.scene.bodies.push(ramp);
                     self.selection = Some(Selection::Body(id));
                     self.commit_edit();
+                }
+                DragState::CreatePolyShape { center, mode } => {
+                    let end = self.snap_point(world_pos);
+                    let wverts = mode.vertices_around(center, end);
+                    self.commit_custom_polygon(&wverts, self.poly_static);
                 }
                 DragState::CreateLink {
                     start_anchor,
@@ -3531,6 +3959,144 @@ impl RustedPhysicsApp {
                 draw_badge(
                     painter,
                     hover_screen + EguiVec2::new(14.0, -16.0),
+                    &txt,
+                    pal.selection,
+                    &pal,
+                );
+            }
+            DragState::DrawPolygon { vertices } => {
+                if !vertices.is_empty() {
+                    let next_w = self.snap_point(world_pos);
+                    let close_tol = 14.0 / self.camera.ppm;
+                    let can_close = vertices.len() >= 3;
+                    let near_start = can_close && world_pos.distance(vertices[0]) <= close_tol;
+                    let target_w = if near_start { vertices[0] } else { next_w };
+
+                    let mut poly_w = vertices.clone();
+                    if !near_start {
+                        poly_w.push(target_w);
+                    }
+                    let screen_pts: Vec<Pos2> = poly_w
+                        .iter()
+                        .map(|&v| self.camera.world_to_screen(v, rect))
+                        .collect();
+
+                    // Preview convex/decomposed fill if >= 3 points.
+                    if poly_w.len() >= 3 {
+                        if let Some((local_ccw, centroid, _)) =
+                            normalize_polygon_ccw_and_centroid(&poly_w)
+                        {
+                            let preview_col = if self.poly_static {
+                                Color32::from_rgba_unmultiplied(100, 116, 139, 70)
+                            } else {
+                                Color32::from_rgba_unmultiplied(168, 85, 247, 85)
+                            };
+                            for part in crate::model::decompose_convex_ccw(&local_ccw) {
+                                let pverts: Vec<Pos2> = part
+                                    .vertices
+                                    .iter()
+                                    .map(|&v| self.camera.world_to_screen(centroid + v, rect))
+                                    .collect();
+                                painter.add(egui::Shape::convex_polygon(
+                                    pverts,
+                                    preview_col,
+                                    Stroke::NONE,
+                                ));
+                            }
+                        }
+                    }
+
+                    painter.add(egui::Shape::line(
+                        screen_pts.clone(),
+                        Stroke::new(2.2_f32, pal.selection),
+                    ));
+                    if can_close && !near_start {
+                        painter.line_segment(
+                            [*screen_pts.last().unwrap(), screen_pts[0]],
+                            Stroke::new(
+                                1.4_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    pal.selection.r(),
+                                    pal.selection.g(),
+                                    pal.selection.b(),
+                                    110,
+                                ),
+                            ),
+                        );
+                    }
+                    for (idx, &sp) in screen_pts.iter().enumerate() {
+                        if idx == 0 && can_close {
+                            let c_col = if near_start {
+                                Color32::from_rgb(34, 197, 94)
+                            } else {
+                                pal.selection
+                            };
+                            painter.circle(
+                                sp,
+                                if near_start { 8.0_f32 } else { 5.5_f32 },
+                                pal.bg,
+                                Stroke::new(2.2_f32, c_col),
+                            );
+                        } else {
+                            painter.circle_filled(sp, 4.0_f32, pal.selection);
+                        }
+                    }
+                    let last_w = *vertices.last().unwrap();
+                    let seg_len = last_w.distance(target_w);
+                    let msg = if near_start {
+                        format!("Click to Close ({} pts)", vertices.len())
+                    } else if can_close {
+                        format!(
+                            "L = {seg_len:.2} m · {} pts (Double-click / Enter)",
+                            vertices.len() + 1
+                        )
+                    } else {
+                        format!("L = {seg_len:.2} m · {} pts", vertices.len() + 1)
+                    };
+                    draw_badge(
+                        painter,
+                        hover_screen + EguiVec2::new(16.0, -18.0),
+                        &msg,
+                        pal.selection,
+                        &pal,
+                    );
+                }
+            }
+            DragState::CreatePolyShape { center, mode } => {
+                let end = self.snap_point(world_pos);
+                let wverts = mode.vertices_around(*center, end);
+                let sverts: Vec<Pos2> = wverts
+                    .iter()
+                    .map(|&v| self.camera.world_to_screen(v, rect))
+                    .collect();
+                let preview_col = if self.poly_static {
+                    Color32::from_rgba_unmultiplied(100, 116, 139, 75)
+                } else {
+                    Color32::from_rgba_unmultiplied(168, 85, 247, 95)
+                };
+                if let Some((local_ccw, centroid, _)) = normalize_polygon_ccw_and_centroid(&wverts) {
+                    for part in crate::model::decompose_convex_ccw(&local_ccw) {
+                        let pverts: Vec<Pos2> = part
+                            .vertices
+                            .iter()
+                            .map(|&v| self.camera.world_to_screen(centroid + v, rect))
+                            .collect();
+                        painter.add(egui::Shape::convex_polygon(
+                            pverts,
+                            preview_col,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+                painter.add(egui::Shape::closed_line(
+                    sverts,
+                    Stroke::new(2.0_f32, pal.selection),
+                ));
+                let rad = center.distance(end).max(0.35);
+                let txt = format!("r = {rad:.2} m");
+                draw_badge(
+                    painter,
+                    hover_screen + EguiVec2::new(14.0, -14.0),
                     &txt,
                     pal.selection,
                     &pal,

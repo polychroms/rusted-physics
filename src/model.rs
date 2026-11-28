@@ -85,7 +85,7 @@ impl Default for WorldSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
     Box { width: f64, height: f64 },
     Circle { radius: f64 },
@@ -95,12 +95,425 @@ pub enum Shape {
     Ramp { base: f64, height: f64, flip: bool },
     /// Pulley wheel over which cables can be routed.
     Pulley { radius: f64 },
+    /// Custom simple polygon in body-local coordinates (CCW around centroid `(0, 0)`).
+    Polygon { vertices: Vec<Vec2> },
+}
+
+/// Convex sub-polygon with per-edge outer-boundary flags for exact concave collision.
+#[derive(Debug, Clone)]
+pub struct ConvexPart {
+    pub vertices: Vec<Vec2>,
+    pub is_outer: Vec<bool>,
+}
+
+/// Signed shoelace area (positive for counter-clockwise winding).
+pub fn polygon_signed_area(verts: &[Vec2]) -> f64 {
+    if verts.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..verts.len() {
+        let a = verts[i];
+        let b = verts[(i + 1) % verts.len()];
+        sum += a.cross(b);
+    }
+    0.5 * sum
+}
+
+/// Returns `true` if `verts` has at least 3 vertices and strictly/weakly CCW convex turns.
+pub fn polygon_is_convex(verts: &[Vec2]) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        let c = verts[(i + 2) % n];
+        let e1 = b - a;
+        let e2 = c - b;
+        let tol = 1e-7 * e1.length() * e2.length();
+        if e1.cross(e2) < -tol {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact uniform-density polygon moment of inertia around `(0, 0)`.
+pub fn polygon_inertia(verts: &[Vec2], mass: f64) -> f64 {
+    if verts.len() < 3 {
+        return 0.2 * mass;
+    }
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..verts.len() {
+        let p = verts[i];
+        let q = verts[(i + 1) % verts.len()];
+        let cross = p.cross(q).abs();
+        den += cross;
+        num += cross * (p.length_sq() + p.dot(q) + q.length_sq());
+    }
+    if den > 1e-12 {
+        (mass * num / (6.0 * den)).max(1e-4 * mass)
+    } else {
+        0.2 * mass
+    }
+}
+
+/// Exact even-odd ray-cast point-in-polygon check (works for both convex and concave polygons).
+pub fn polygon_contains_point(verts: &[Vec2], p: Vec2) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let vi = verts[i];
+        let vj = verts[j];
+        let crosses_y = (vi.y > p.y) != (vj.y > p.y);
+        if crosses_y {
+            let dy = vj.y - vi.y;
+            let x_int = vi.x + (p.y - vi.y) * (vj.x - vi.x) / dy;
+            if p.x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Cleans duplicate/collinear vertices, ensures CCW orientation, shifts centroid to `(0, 0)`.
+/// Returns `(local_ccw_vertices, world_centroid, area)`.
+pub fn normalize_polygon_ccw_and_centroid(raw: &[Vec2]) -> Option<(Vec<Vec2>, Vec2, f64)> {
+    let mut pts: Vec<Vec2> = Vec::with_capacity(raw.len());
+    for &p in raw {
+        if pts.last().is_none_or(|&prev| prev.distance(p) > 1e-4) {
+            pts.push(p);
+        }
+    }
+    while pts.len() >= 2 && pts.first().unwrap().distance(*pts.last().unwrap()) <= 1e-4 {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+
+    // Remove nearly collinear vertices iteratively.
+    loop {
+        if pts.len() < 3 {
+            return None;
+        }
+        let n = pts.len();
+        let mut removed = false;
+        for i in 0..n {
+            let a = pts[(i + n - 1) % n];
+            let b = pts[i];
+            let c = pts[(i + 1) % n];
+            let ab = b - a;
+            let bc = c - b;
+            let la = ab.length();
+            let lc = bc.length();
+            if la < 1e-6 || lc < 1e-6 || (ab.cross(bc).abs() < 1e-5 * la * lc && ab.dot(bc) >= 0.0)
+            {
+                pts.remove(i);
+                removed = true;
+                break;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+
+    if pts.len() < 3 {
+        return None;
+    }
+
+    let mut signed = polygon_signed_area(&pts);
+    if signed.abs() < 1e-4 {
+        return None;
+    }
+    if signed < 0.0 {
+        pts.reverse();
+        signed = -signed;
+    }
+
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let c = a.cross(b);
+        cx += (a.x + b.x) * c;
+        cy += (a.y + b.y) * c;
+    }
+    let centroid = Vec2::new(cx / (6.0 * signed), cy / (6.0 * signed));
+    let local: Vec<Vec2> = pts.into_iter().map(|p| p - centroid).collect();
+    Some((local, centroid, signed))
+}
+
+fn segments_properly_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> bool {
+    let d1 = (b2 - b1).cross(a1 - b1);
+    let d2 = (b2 - b1).cross(a2 - b1);
+    let d3 = (a2 - a1).cross(b1 - a1);
+    let d4 = (a2 - a1).cross(b2 - a1);
+    let eps = 1e-8;
+    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+        && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+}
+
+/// Returns true if closing `pts` would introduce self-intersecting edges.
+pub fn polygon_self_intersects(pts: &[Vec2]) -> bool {
+    let n = pts.len();
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let a1 = pts[i];
+        let a2 = pts[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if segments_properly_intersect(a1, a2, pts[j], pts[(j + 1) % n]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Andrew's monotone chain 2D convex hull (CCW), used as fallback if a drawn polygon is tangled.
+fn convex_hull_ccw(pts: &[Vec2]) -> Vec<Vec2> {
+    let mut sorted: Vec<Vec2> = pts.to_vec();
+    sorted.sort_by(|a, b| {
+        a.x.partial_cmp(&b.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut lower: Vec<Vec2> = Vec::new();
+    for p in &sorted {
+        while lower.len() >= 2 {
+            let l = lower.len();
+            if (lower[l - 1] - lower[l - 2]).cross(*p - lower[l - 1]) <= 1e-9 {
+                lower.pop();
+            } else {
+                break;
+            }
+        }
+        lower.push(*p);
+    }
+    let mut upper: Vec<Vec2> = Vec::new();
+    for p in sorted.iter().rev() {
+        while upper.len() >= 2 {
+            let l = upper.len();
+            if (upper[l - 1] - upper[l - 2]).cross(*p - upper[l - 1]) <= 1e-9 {
+                upper.pop();
+            } else {
+                break;
+            }
+        }
+        upper.push(*p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let c1 = (b - a).cross(p - a);
+    let c2 = (c - b).cross(p - b);
+    let c3 = (a - c).cross(p - c);
+    c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
+}
+
+/// Decomposes any CCW simple polygon (convex or concave) into CCW convex sub-polygons
+/// via ear-clipping triangulation + greedy Hertel-Mehlhorn convex diagonal merging.
+pub fn decompose_convex_ccw(verts: &[Vec2]) -> Vec<ConvexPart> {
+    let n = verts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 || polygon_is_convex(verts) {
+        return vec![ConvexPart {
+            vertices: verts.to_vec(),
+            is_outer: vec![true; n],
+        }];
+    }
+
+    // If user drew a self-intersecting bow-tie, fall back cleanly to its convex hull.
+    if polygon_self_intersects(verts) {
+        let hull = convex_hull_ccw(verts);
+        let hn = hull.len();
+        return if hn >= 3 {
+            vec![ConvexPart {
+                vertices: hull,
+                is_outer: vec![true; hn],
+            }]
+        } else {
+            Vec::new()
+        };
+    }
+
+    // Ear-clipping triangulation preserving original CCW indices 0..n.
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut rings: Vec<Vec<usize>> = Vec::with_capacity(n.saturating_sub(2));
+    let mut guard = 0usize;
+    let max_iters = n * n + 8;
+
+    while rem.len() > 3 && guard < max_iters {
+        guard += 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let i_prev = rem[(i + m - 1) % m];
+            let i_curr = rem[i];
+            let i_next = rem[(i + 1) % m];
+            let a = verts[i_prev];
+            let b = verts[i_curr];
+            let c = verts[i_next];
+            if (b - a).cross(c - b) <= 1e-10 {
+                continue;
+            }
+            let any_inside = rem.iter().any(|&k| {
+                k != i_prev
+                    && k != i_curr
+                    && k != i_next
+                    && point_in_triangle(verts[k], a, b, c)
+            });
+            if !any_inside {
+                rings.push(vec![i_prev, i_curr, i_next]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        rings.push(rem);
+    } else if rem.len() > 3 {
+        let hull = convex_hull_ccw(verts);
+        let hn = hull.len();
+        return if hn >= 3 {
+            vec![ConvexPart {
+                vertices: hull,
+                is_outer: vec![true; hn],
+            }]
+        } else {
+            Vec::new()
+        };
+    }
+
+    // Greedy Hertel-Mehlhorn convex merge along shared diagonals `(u, v)` <-> `(v, u)`.
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..rings.len() {
+            for j in (i + 1)..rings.len() {
+                let li = rings[i].len();
+                let lj = rings[j].len();
+                for ei in 0..li {
+                    let u = rings[i][ei];
+                    let v = rings[i][(ei + 1) % li];
+                    for ej in 0..lj {
+                        if rings[j][ej] == v && rings[j][(ej + 1) % lj] == u {
+                            // Candidate merged ring splicing out shared diagonal (u, v).
+                            let mut cand = Vec::with_capacity(li + lj - 2);
+                            for k in 1..li {
+                                cand.push(rings[i][(ei + k) % li]);
+                            }
+                            for k in 1..lj {
+                                cand.push(rings[j][(ej + k) % lj]);
+                            }
+                            let cand_pts: Vec<Vec2> = cand.iter().map(|&idx| verts[idx]).collect();
+                            if polygon_is_convex(&cand_pts) {
+                                rings[i] = cand;
+                                rings.remove(j);
+                                merged = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+
+    rings
+        .into_iter()
+        .map(|ring| {
+            let rn = ring.len();
+            let vertices = ring.iter().map(|&idx| verts[idx]).collect();
+            let is_outer = (0..rn)
+                .map(|m| ring[(m + 1) % rn] == (ring[m] + 1) % n)
+                .collect();
+            ConvexPart { vertices, is_outer }
+        })
+        .collect()
+}
+
+pub fn regular_polygon_vertices(sides: usize, radius: f64, angle_offset: f64) -> Vec<Vec2> {
+    let s = sides.max(3);
+    let r = radius.max(0.15);
+    (0..s)
+        .map(|i| {
+            let a = angle_offset + (i as f64) * std::f64::consts::TAU / (s as f64);
+            Vec2::from_angle(a) * r
+        })
+        .collect()
+}
+
+pub fn star_polygon_vertices(
+    points: usize,
+    outer_r: f64,
+    inner_r: f64,
+    angle_offset: f64,
+) -> Vec<Vec2> {
+    let p = points.max(4);
+    let total = p * 2;
+    (0..total)
+        .map(|i| {
+            let a = angle_offset + (i as f64) * std::f64::consts::TAU / (total as f64);
+            let r = if i % 2 == 0 {
+                outer_r.max(0.2)
+            } else {
+                inner_r.max(0.1)
+            };
+            Vec2::from_angle(a) * r
+        })
+        .collect()
+}
+
+pub fn l_shape_polygon_vertices(w: f64, h: f64, thickness: f64) -> Vec<Vec2> {
+    let w = w.max(0.5);
+    let h = h.max(0.5);
+    let t = thickness.clamp(0.15, w.min(h) * 0.6);
+    let raw = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(w, 0.0),
+        Vec2::new(w, t),
+        Vec2::new(t, t),
+        Vec2::new(t, h),
+        Vec2::new(0.0, h),
+    ];
+    normalize_polygon_ccw_and_centroid(&raw)
+        .map(|(v, _, _)| v)
+        .unwrap_or(raw)
 }
 
 impl Shape {
-    /// Counter-clockwise local polygon vertices for Box and Ramp; None for Circle/Pulley.
+    /// Counter-clockwise local polygon vertices for Box, Ramp, and Polygon; None for Circle/Pulley.
     pub fn local_polygon(&self) -> Option<Vec<Vec2>> {
-        match *self {
+        match self {
             Shape::Box { width, height } => {
                 let hw = width * 0.5;
                 let hh = height * 0.5;
@@ -128,47 +541,75 @@ impl Shape {
                     ])
                 }
             }
+            Shape::Polygon { vertices } => Some(vertices.clone()),
             Shape::Circle { .. } | Shape::Pulley { .. } => None,
         }
     }
 
+    pub fn local_convex_parts(&self) -> Vec<ConvexPart> {
+        match self {
+            Shape::Polygon { vertices } => decompose_convex_ccw(vertices),
+            _ => match self.local_polygon() {
+                Some(verts) => {
+                    let n = verts.len();
+                    vec![ConvexPart {
+                        vertices: verts,
+                        is_outer: vec![true; n],
+                    }]
+                }
+                None => Vec::new(),
+            },
+        }
+    }
+
     pub fn area(&self) -> f64 {
-        match *self {
+        match self {
             Shape::Box { width, height } => width * height,
             Shape::Circle { radius } | Shape::Pulley { radius } => {
                 std::f64::consts::PI * radius * radius
             }
             Shape::Ramp { base, height, .. } => 0.5 * base * height,
+            Shape::Polygon { vertices } => polygon_signed_area(vertices).abs(),
         }
     }
 
     pub fn bounding_radius(&self) -> f64 {
-        match *self {
+        match self {
             Shape::Box { width, height } => 0.5 * (width * width + height * height).sqrt(),
-            Shape::Circle { radius } | Shape::Pulley { radius } => radius,
+            Shape::Circle { radius } | Shape::Pulley { radius } => *radius,
             Shape::Ramp { base, height, .. } => {
                 let b = (2.0 / 3.0) * base;
                 let h = (2.0 / 3.0) * height;
                 (b * b + h * h).sqrt()
             }
+            Shape::Polygon { vertices } => vertices
+                .iter()
+                .map(|v| v.length())
+                .fold(0.2_f64, f64::max),
         }
     }
 
     /// Exact moment of inertia around centroid for uniform mass `m`.
     pub fn inertia(&self, mass: f64) -> f64 {
-        match *self {
+        match self {
             Shape::Box { width, height } => mass * (width * width + height * height) / 12.0,
             Shape::Circle { radius } | Shape::Pulley { radius } => 0.5 * mass * radius * radius,
             Shape::Ramp { base, height, .. } => mass * (base * base + height * height) / 18.0,
+            Shape::Polygon { vertices } => polygon_inertia(vertices, mass),
         }
     }
 
     /// Distance from centroid down to bottom edge at angle = 0.
     pub fn bottom_offset(&self) -> f64 {
-        match *self {
+        match self {
             Shape::Box { height, .. } => height * 0.5,
-            Shape::Circle { radius } | Shape::Pulley { radius } => radius,
+            Shape::Circle { radius } | Shape::Pulley { radius } => *radius,
             Shape::Ramp { height, .. } => height / 3.0,
+            Shape::Polygon { vertices } => -vertices
+                .iter()
+                .map(|v| v.y)
+                .fold(0.0_f64, f64::min)
+                .min(0.0),
         }
     }
 
@@ -213,12 +654,14 @@ pub struct Body {
 
 impl Body {
     pub fn new(id: u64, label: impl Into<String>, shape: Shape, pos: Vec2) -> Self {
-        let (is_static, collidable, color, restitution) = match shape {
+        let (is_static, collidable, color, restitution) = match &shape {
             Shape::Box { .. } => (false, true, [56, 152, 208], 0.10),
             Shape::Circle { .. } => (false, true, [234, 112, 52], 0.65),
             Shape::Ramp { .. } => (true, true, [100, 116, 139], 0.05),
             Shape::Pulley { .. } => (true, true, [82, 95, 112], 0.0),
+            Shape::Polygon { .. } => (false, true, [168, 85, 247], 0.15),
         };
+        let lock_rotation = matches!(&shape, Shape::Pulley { .. });
         Self {
             id,
             label: label.into(),
@@ -229,7 +672,7 @@ impl Body {
             omega: 0.0,
             mass: 2.0,
             is_static,
-            lock_rotation: matches!(shape, Shape::Pulley { .. }),
+            lock_rotation,
             mu_s: 0.30,
             mu_k: 0.25,
             restitution,
@@ -288,6 +731,19 @@ impl Body {
             .map(|verts| verts.into_iter().map(|v| self.local_to_world(v)).collect())
     }
 
+    pub fn world_convex_parts(&self) -> Vec<ConvexPart> {
+        self.shape
+            .local_convex_parts()
+            .into_iter()
+            .map(|mut cp| {
+                for v in &mut cp.vertices {
+                    *v = self.local_to_world(*v);
+                }
+                cp
+            })
+            .collect()
+    }
+
     pub fn world_aabb(&self) -> (Vec2, Vec2) {
         if let Some(verts) = self.world_polygon() {
             let mut min_p = Vec2::new(f64::INFINITY, f64::INFINITY);
@@ -310,28 +766,17 @@ impl Body {
 
     pub fn contains_world_point(&self, p: Vec2) -> bool {
         let local = self.world_to_local(p);
-        match self.shape {
+        match &self.shape {
             Shape::Box { width, height } => {
                 local.x.abs() <= width * 0.5 && local.y.abs() <= height * 0.5
             }
             Shape::Circle { radius } | Shape::Pulley { radius } => {
                 local.length_sq() <= radius * radius
             }
-            Shape::Ramp { .. } => {
-                if let Some(verts) = self.shape.local_polygon() {
-                    let n = verts.len();
-                    for i in 0..n {
-                        let a = verts[i];
-                        let b = verts[(i + 1) % n];
-                        if (b - a).cross(local - a) < -1e-9 {
-                            return false;
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
+            Shape::Ramp { .. } | Shape::Polygon { .. } => self
+                .shape
+                .local_polygon()
+                .is_some_and(|verts| polygon_contains_point(&verts, local)),
         }
     }
 }
@@ -514,7 +959,7 @@ impl FluidZone {
             return (0.0, body.pos);
         }
 
-        match body.shape {
+        match &body.shape {
             Shape::Circle { radius } | Shape::Pulley { radius } => {
                 // Exact circular segment area for horizontal surface y = f_max.y when horizontally inside.
                 let h_frac = ((ox1 - ox0) / (2.0 * radius).max(1e-9)).clamp(0.0, 1.0);
@@ -536,14 +981,87 @@ impl FluidZone {
                 (area, Vec2::new(0.5 * (ox0 + ox1), cy))
             }
             _ => {
-                let aabb_area = ((b_max.x - b_min.x) * (b_max.y - b_min.y)).max(1e-9);
-                let overlap_area = (ox1 - ox0) * (oy1 - oy0);
-                let frac = (overlap_area / aabb_area).clamp(0.0, 1.0);
-                let area = body.shape.area() * frac;
-                (area, Vec2::new(0.5 * (ox0 + ox1), 0.5 * (oy0 + oy1)))
+                // Exact Sutherland-Hodgman rectangle clip across convex parts!
+                let mut total_area = 0.0;
+                let mut weighted_c = Vec2::ZERO;
+                for part in body.world_convex_parts() {
+                    let clipped = clip_poly_to_rect(&part.vertices, f_min, f_max);
+                    if clipped.len() >= 3 {
+                        let a = polygon_signed_area(&clipped).abs();
+                        if a > 1e-9 {
+                            let mut cx = 0.0;
+                            let mut cy = 0.0;
+                            let mut s2 = 0.0;
+                            for i in 0..clipped.len() {
+                                let p = clipped[i];
+                                let q = clipped[(i + 1) % clipped.len()];
+                                let cr = p.cross(q);
+                                s2 += cr;
+                                cx += (p.x + q.x) * cr;
+                                cy += (p.y + q.y) * cr;
+                            }
+                            let c = if s2.abs() > 1e-12 {
+                                Vec2::new(cx / (3.0 * s2), cy / (3.0 * s2))
+                            } else {
+                                part.vertices[0]
+                            };
+                            total_area += a;
+                            weighted_c += c * a;
+                        }
+                    }
+                }
+                if total_area > 1e-9 {
+                    (total_area, weighted_c / total_area)
+                } else {
+                    (0.0, body.pos)
+                }
             }
         }
     }
+}
+
+fn clip_poly_to_rect(poly: &[Vec2], min_p: Vec2, max_p: Vec2) -> Vec<Vec2> {
+    let mut cur = poly.to_vec();
+    for edge in 0..4 {
+        if cur.is_empty() {
+            break;
+        }
+        let mut next = Vec::with_capacity(cur.len() + 1);
+        let inside = |p: Vec2| -> bool {
+            match edge {
+                0 => p.x >= min_p.x,
+                1 => p.x <= max_p.x,
+                2 => p.y >= min_p.y,
+                _ => p.y <= max_p.y,
+            }
+        };
+        let intersect = |a: Vec2, b: Vec2| -> Vec2 {
+            let d = b - a;
+            let t = match edge {
+                0 => (min_p.x - a.x) / d.x,
+                1 => (max_p.x - a.x) / d.x,
+                2 => (min_p.y - a.y) / d.y,
+                _ => (max_p.y - a.y) / d.y,
+            };
+            a + d * t.clamp(0.0, 1.0)
+        };
+        for i in 0..cur.len() {
+            let a = cur[i];
+            let b = cur[(i + 1) % cur.len()];
+            let ia = inside(a);
+            let ib = inside(b);
+            if ia && ib {
+                next.push(b);
+            } else if ia && !ib {
+                next.push(intersect(a, b));
+            } else if !ia && ib {
+                next.push(intersect(a, b));
+                next.push(b);
+            }
+        }
+        cur = next;
+    }
+    cur
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -789,5 +1307,46 @@ impl SimTelemetry {
             }
             hist.push_back((self.sim_time, st.force_mag));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polygon_normalization_inertia_and_concave_decomposition() {
+        // Clockwise rectangle shifted to (5, 7) with redundant midpoint on bottom edge.
+        let cw_rect = vec![
+            Vec2::new(3.0, 6.0),
+            Vec2::new(3.0, 8.0),
+            Vec2::new(7.0, 8.0),
+            Vec2::new(7.0, 6.0),
+            Vec2::new(5.0, 6.0),
+        ];
+        let (local, centroid, area) = normalize_polygon_ccw_and_centroid(&cw_rect).unwrap();
+        assert!((centroid.x - 5.0).abs() < 1e-9 && (centroid.y - 7.0).abs() < 1e-9);
+        assert!((area - 8.0).abs() < 1e-9);
+        assert_eq!(local.len(), 4);
+        assert!(polygon_is_convex(&local));
+        // Inertia of 4x2 rectangle of mass 6 kg: m*(w^2 + h^2)/12 = 6*(16+4)/12 = 10.0 kg*m^2.
+        let inertia = polygon_inertia(&local, 6.0);
+        assert!((inertia - 10.0).abs() < 1e-7, "inertia={inertia}");
+
+        // Concave L-shape must decompose into exactly 2 convex pieces whose areas sum cleanly.
+        let l_verts = l_shape_polygon_vertices(2.0, 2.0, 0.5);
+        assert!(!polygon_is_convex(&l_verts));
+        let parts = decompose_convex_ccw(&l_verts);
+        assert!(parts.len() >= 2 && parts.len() <= 3, "parts={}", parts.len());
+        let sum_area: f64 = parts
+            .iter()
+            .map(|p| polygon_signed_area(&p.vertices).abs())
+            .sum();
+        assert!(
+            (sum_area - (2.0 * 2.0 - 1.5 * 1.5)).abs() < 1e-6,
+            "sum_area={sum_area}"
+        );
+        assert!(polygon_contains_point(&l_verts, Vec2::new(-0.4, -0.4)));
+        assert!(!polygon_contains_point(&l_verts, Vec2::new(0.4, 0.4)));
     }
 }

@@ -218,8 +218,8 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
     // Bodies.
     for b in &scene.bodies {
         let rgb = format!("rgb({},{},{})", b.color[0], b.color[1], b.color[2]);
-        match b.shape {
-            Shape::Box { .. } | Shape::Ramp { .. } => {
+        match &b.shape {
+            Shape::Box { .. } | Shape::Ramp { .. } | Shape::Polygon { .. } => {
                 if let Some(verts) = b.world_polygon() {
                     let pts: String = verts
                         .iter()

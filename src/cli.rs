@@ -15,7 +15,7 @@ EXAMPLES:
   rusted-physics                                    Launch modern studio GUI
   rusted-physics problem.json                       Open saved scene in GUI
   rusted-physics -p projectiles --play              Launch GUI and auto-play preset
-  rusted-physics presets                            List all 15 built-in school presets
+  rusted-physics presets                            List all 16 built-in school presets
   rusted-physics run -p atwood -t 2.0 --csv out.csv Run headless simulation & export CSV
   rusted-physics export-svg -p archimedes -o fbd.svg Export publication-grade textbook SVG
   rusted-physics bench                              Benchmark XPBD solver speed & accuracy
@@ -99,7 +99,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// List all 15 built-in school physics presets and their CLI slugs
+    /// List all 16 built-in school physics presets and their CLI slugs
     Presets,
 
     /// Run a scene or preset headlessly and print/export scientific telemetry

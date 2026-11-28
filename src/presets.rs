@@ -2,8 +2,9 @@
 
 use crate::math::Vec2;
 use crate::model::{
-    Anchor, AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod,
-    Scene, Shape, Spring,
+    l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid, regular_polygon_vertices,
+    star_polygon_vertices, Anchor, AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint,
+    PulleyWaypoint, Rod, Scene, Shape, Spring,
 };
 use crate::physics::compute_cable_geometry;
 
@@ -23,6 +24,7 @@ pub enum PresetId {
     ArchimedesBuoyancy,
     MotorizedCart,
     BilliardCollision,
+    CustomPolygons,
     BlankCanvas,
 }
 
@@ -42,6 +44,7 @@ impl PresetId {
         PresetId::ArchimedesBuoyancy,
         PresetId::MotorizedCart,
         PresetId::BilliardCollision,
+        PresetId::CustomPolygons,
         PresetId::BlankCanvas,
     ];
 
@@ -61,6 +64,7 @@ impl PresetId {
             Self::ArchimedesBuoyancy => "archimedes",
             Self::MotorizedCart => "motor-cart",
             Self::BilliardCollision => "billiards",
+            Self::CustomPolygons => "polygons",
             Self::BlankCanvas => "blank",
         }
     }
@@ -80,6 +84,7 @@ impl PresetId {
                 "projectile" | "cannon" => Some(Self::ProjectileAngles),
                 "buoyancy" | "water" | "fluid" => Some(Self::ArchimedesBuoyancy),
                 "car" | "cart" | "motor" => Some(Self::MotorizedCart),
+                "polygon" | "poly" | "shapes" => Some(Self::CustomPolygons),
                 "empty" => Some(Self::BlankCanvas),
                 _ => None,
             })
@@ -101,6 +106,7 @@ impl PresetId {
             Self::ArchimedesBuoyancy => "Archimedes Buoyancy & Dynamometer",
             Self::MotorizedCart => "Motorized Cart Climbing Ramp",
             Self::BilliardCollision => "2D Elastic Billiard Collision",
+            Self::CustomPolygons => "Custom Polygons (Bowl & Tumblers)",
             Self::BlankCanvas => "Blank Canvas (Ground Only)",
         }
     }
@@ -121,6 +127,7 @@ impl PresetId {
             Self::ArchimedesBuoyancy => "Floating wood block and spring-suspended iron block in water tank (FA = ρVg)",
             Self::MotorizedCart => "Rear- and front-driven wheeled vehicle climbing a 20° inclined plane",
             Self::BilliardCollision => "Zero-gravity oblique elastic collision demonstrating 90° equal-mass scattering",
+            Self::CustomPolygons => "Concave fixed catch-bowl and custom dynamic convex & concave polygons",
             Self::BlankCanvas => "Clean horizontal ground floor ready for custom problem drawing",
         }
     }
@@ -160,6 +167,7 @@ pub fn build_preset(preset: PresetId) -> Scene {
         PresetId::ArchimedesBuoyancy => archimedes_buoyancy(),
         PresetId::MotorizedCart => motorized_cart(),
         PresetId::BilliardCollision => billiard_collision(),
+        PresetId::CustomPolygons => custom_polygons(),
         PresetId::BlankCanvas => blank_canvas(),
     }
 }
@@ -1388,6 +1396,91 @@ fn billiard_collision() -> Scene {
         ball.color = col;
         s.bodies.push(ball);
     }
+
+    s
+}
+
+fn custom_polygons() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::CustomPolygons.title().into();
+    add_ground(&mut s, 0.0, 22.0);
+
+    // Concave fixed (static) parabolic/trapezoidal U-bowl resting on the floor!
+    let bowl_raw = vec![
+        Vec2::new(-5.0, 2.8),
+        Vec2::new(-4.3, 2.8),
+        Vec2::new(-2.8, 0.55),
+        Vec2::new(2.8, 0.55),
+        Vec2::new(4.3, 2.8),
+        Vec2::new(5.0, 2.8),
+        Vec2::new(3.2, 0.0),
+        Vec2::new(-3.2, 0.0),
+    ];
+    if let Some((verts, centroid, _)) = normalize_polygon_ccw_and_centroid(&bowl_raw) {
+        let bid = s.alloc_id();
+        let mut bowl = Body::new(bid, "Static Bowl", Shape::Polygon { vertices: verts }, centroid);
+        bowl.is_static = true;
+        bowl.mu_s = 0.25;
+        bowl.mu_k = 0.20;
+        bowl.color = [100, 116, 139];
+        s.bodies.push(bowl);
+    }
+
+    // Dynamic convex hexagon.
+    let hex_id = s.alloc_id();
+    let mut hex = Body::new(
+        hex_id,
+        "Hexagon",
+        Shape::Polygon {
+            vertices: regular_polygon_vertices(6, 0.72, 0.2),
+        },
+        Vec2::new(-2.4, 4.2),
+    );
+    hex.mass = 2.0;
+    hex.color = [56, 152, 208];
+    s.bodies.push(hex);
+
+    // Dynamic convex pentagon.
+    let pent_id = s.alloc_id();
+    let mut pent = Body::new(
+        pent_id,
+        "Pentagon",
+        Shape::Polygon {
+            vertices: regular_polygon_vertices(5, 0.65, -0.3),
+        },
+        Vec2::new(0.0, 4.8),
+    );
+    pent.mass = 1.8;
+    pent.color = [34, 197, 94];
+    s.bodies.push(pent);
+
+    // Dynamic concave 5-pointed star.
+    let star_id = s.alloc_id();
+    let mut star = Body::new(
+        star_id,
+        "Star",
+        Shape::Polygon {
+            vertices: star_polygon_vertices(5, 0.85, 0.38, 0.1),
+        },
+        Vec2::new(2.3, 4.3),
+    );
+    star.mass = 1.6;
+    star.color = [245, 158, 11];
+    s.bodies.push(star);
+
+    // Dynamic concave L-bracket.
+    let l_id = s.alloc_id();
+    let mut l_bar = Body::new(
+        l_id,
+        "L-Bracket",
+        Shape::Polygon {
+            vertices: l_shape_polygon_vertices(1.5, 1.4, 0.45),
+        },
+        Vec2::new(-0.2, 6.4),
+    );
+    l_bar.mass = 2.2;
+    l_bar.color = [168, 85, 247];
+    s.bodies.push(l_bar);
 
     s
 }
