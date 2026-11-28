@@ -2,7 +2,7 @@
 Type=Application
 Name=Rusted Physics
 GenericName=2D School Physics Simulator
-Comment=Draw and simulate 2D school physics problems with bodies, forces, springs, cables, pulleys, and inclined planes
+Comment=Modern 2D physics simulation studio and CLI with bodies, forces, springs, cables, pulleys, motors, and buoyancy
 Exec=rusted-physics %F
 TryExec=rusted-physics
 Icon=rusted-physics
@@ -10,5 +10,5 @@ Terminal=false
 StartupNotify=true
 StartupWMClass=rusted-physics
 Categories=Science;Physics;
-Keywords=physics;simulation;mechanics;forces;springs;resorts;cables;pulleys;school;rusted-physics;
-X-AppImage-Version=0.2.2
+Keywords=physics;simulation;mechanics;forces;springs;resorts;cables;pulleys;buoyancy;school;rusted-physics;
+X-AppImage-Version=0.3.0

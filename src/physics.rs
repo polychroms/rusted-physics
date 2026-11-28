@@ -23,6 +23,57 @@ pub struct CableGeometry {
     pub path_points: Vec<Vec2>,
 }
 
+/// Computes analytical projectile preview points `(points, apex, range_impact)` for a body
+/// at `t = 0` under gravity `g` and linear air drag `drag`.
+pub fn compute_projectile_preview(
+    pos0: Vec2,
+    vel0: Vec2,
+    g: f64,
+    drag: f64,
+    ground_y: f64,
+) -> (Vec<Vec2>, Vec2, Option<Vec2>) {
+    let mut pts = Vec::with_capacity(96);
+    pts.push(pos0);
+    if vel0.length_sq() < 1e-4 || g <= 1e-6 {
+        return (pts, pos0, None);
+    }
+    let dt = 0.025;
+    let mut p = pos0;
+    let mut v = vel0;
+    let mut apex = pos0;
+    let mut impact = None;
+    let d_coeff = drag.max(0.0);
+    for _ in 0..320 {
+        let prev_p = p;
+        let prev_v = v;
+        let a0 = Vec2::new(0.0, -g) - prev_v * d_coeff;
+        let v_mid = prev_v + a0 * (0.5 * dt);
+        let a_mid = Vec2::new(0.0, -g) - v_mid * d_coeff;
+        v = prev_v + a_mid * dt;
+        p = prev_p + (prev_v + v) * (0.5 * dt);
+
+        if prev_v.y > 0.0 && v.y <= 0.0 {
+            let sub = (prev_v.y / (prev_v.y - v.y).max(1e-9)).clamp(0.0, 1.0) * dt;
+            let p_apex = prev_p + prev_v * sub + a0 * (0.5 * sub * sub);
+            if p_apex.y > apex.y {
+                apex = p_apex;
+            }
+        }
+        if p.y > apex.y {
+            apex = p;
+        }
+        if p.y <= ground_y && prev_p.y > ground_y {
+            let frac = ((prev_p.y - ground_y) / (prev_p.y - p.y).max(1e-9)).clamp(0.0, 1.0);
+            let hit = prev_p + (p - prev_p) * frac;
+            pts.push(hit);
+            impact = Some(hit);
+            break;
+        }
+        pts.push(p);
+    }
+    (pts, apex, impact)
+}
+
 /// Computes exact tangent-arc-tangent length, path polyline, and analytical XPBD gradients
 /// for a cable from `a` through `pulleys` to `b`.
 pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeometry> {
@@ -49,7 +100,6 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
         side: f64,
     }
 
-    // Active wrapped pulleys (bypass any pulley whose cable lifted off cleanly).
     let mut plist = Vec::with_capacity(cable.pulleys.len());
     for pw in &cable.pulleys {
         if !pw.wrapped {
@@ -139,14 +189,12 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
         }
         let e_hat = diff / d;
         if p1.side * p2.side > 0.0 {
-            // Same wrap orientation -> external tangent.
             let cos_a = ((p1.radius - p2.radius) / d).clamp(-1.0, 1.0);
             let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
             let rad_dir = e_hat * cos_a - e_hat.perp() * (p1.side * sin_a);
             r_out[k] = rad_dir;
             r_in[k + 1] = rad_dir;
         } else {
-            // Opposite wrap orientation -> internal crossed tangent.
             let cos_a = ((p1.radius + p2.radius) / d).clamp(-1.0, 1.0);
             let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
             let rad_dir = e_hat * cos_a - e_hat.perp() * (p1.side * sin_a);
@@ -159,9 +207,6 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
     let mut path_points = Vec::with_capacity(2 + m * 14);
     path_points.push(p_a);
 
-    // Segment directions pointing along the rope from start toward end.
-    // Use smooth unit tangent fallback when anchor touches/enters the pulley so XPBD never pulls
-    // the anchor radially into the pulley center.
     let da_center = (p_a - plist[0].center).length();
     let db_center = (p_b - plist[m - 1].center).length();
     let t0_in = plist[0].center + r_in[0] * plist[0].radius;
@@ -174,7 +219,6 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
         -(r_in[0].perp() * plist[0].side)
     };
 
-    // Outward rope directions on each pulley (in_dir points toward incoming rope, out_dir toward outgoing).
     let mut pulley_in_dir = vec![Vec2::ZERO; m];
     let mut pulley_out_dir = vec![Vec2::ZERO; m];
     pulley_in_dir[0] = grad_a;
@@ -261,10 +305,10 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
     })
 }
 
-/// Computes static preview telemetry (gravity, spring force, applied force, cable paths, energy)
-/// when the simulation is paused or after editing.
+/// Computes static preview telemetry when paused or after editing.
 pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     let g = scene.settings.gravity;
+    let sim_t = telemetry.sim_time;
     telemetry.bodies.clear();
     telemetry.springs.clear();
     telemetry.cables.clear();
@@ -275,12 +319,34 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     let mut total_ep_grav = 0.0;
     let mut total_ep_elastic = 0.0;
 
+    let contacts = detect_contacts(&scene.bodies);
+    let mut contact_dirs: HashMap<u64, Vec2> = HashMap::new();
+    for c in &contacts {
+        let id_a = scene.bodies[c.body_a].id;
+        let id_b = scene.bodies[c.body_b].id;
+        if !scene.bodies[c.body_a].is_static {
+            contact_dirs.entry(id_a).or_insert(-c.normal);
+        }
+        if !scene.bodies[c.body_b].is_static {
+            contact_dirs.entry(id_b).or_insert(c.normal);
+        }
+    }
+
     for b in &scene.bodies {
         let grav = if b.is_static {
             Vec2::ZERO
         } else {
             Vec2::new(0.0, -b.mass * g)
         };
+        let mut buoy = Vec2::ZERO;
+        if !b.is_static {
+            for fz in &scene.fluids {
+                let (sub_area, _) = fz.submerged_area_and_center(b);
+                if sub_area > 1e-6 {
+                    buoy.y += fz.density * sub_area * g;
+                }
+            }
+        }
         let ek = if b.is_static {
             0.0
         } else {
@@ -293,6 +359,8 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
             b.id,
             BodyTelemetry {
                 gravity: grav,
+                buoyancy: buoy,
+                contact_normal_dir: contact_dirs.get(&b.id).copied(),
                 kinetic_energy: ek,
                 potential_energy: ep,
                 ..Default::default()
@@ -302,7 +370,7 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
 
     for f in &scene.forces {
         if let Some(b) = scene.body(f.body_id) {
-            let fv = f.world_vector(b);
+            let fv = f.world_vector_at(b, sim_t);
             if let Some(bt) = telemetry.bodies.get_mut(&f.body_id) {
                 bt.applied += fv;
             }
@@ -374,7 +442,14 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
 
     for b in &scene.bodies {
         if let Some(bt) = telemetry.bodies.get_mut(&b.id) {
-            bt.net = bt.gravity + bt.normal + bt.friction + bt.tension + bt.elastic + bt.applied + bt.reaction;
+            bt.net = bt.gravity
+                + bt.normal
+                + bt.friction
+                + bt.tension
+                + bt.elastic
+                + bt.applied
+                + bt.buoyancy
+                + bt.reaction;
             bt.accel = if b.is_static {
                 Vec2::ZERO
             } else {
@@ -386,6 +461,9 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     telemetry.total_ek = total_ek;
     telemetry.total_ep_grav = total_ep_grav;
     telemetry.total_ep_elastic = total_ep_elastic;
+    if telemetry.sim_time == 0.0 {
+        telemetry.initial_total_energy = Some(telemetry.total_energy());
+    }
 }
 
 #[inline]
@@ -419,7 +497,11 @@ fn apply_vel_impulse(body: &mut Body, world_point: Vec2, impulse: Vec2) {
 }
 
 #[inline]
-fn anchor_world_and_idx(bodies: &[Body], id_map: &HashMap<u64, usize>, anchor: Anchor) -> Option<(Option<usize>, Vec2)> {
+fn anchor_world_and_idx(
+    bodies: &[Body],
+    id_map: &HashMap<u64, usize>,
+    anchor: Anchor,
+) -> Option<(Option<usize>, Vec2)> {
     match anchor {
         Anchor::World(p) => Some((None, p)),
         Anchor::Body { body_id, local } => {
@@ -491,6 +573,10 @@ fn apply_cable_pos_correction(
 
 /// Advances the physics scene by `frame_dt` seconds using sub-stepped XPBD.
 pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64) {
+    if telemetry.initial_total_energy.is_none() {
+        compute_static_telemetry(scene, telemetry);
+    }
+
     let substeps = scene.settings.substeps.clamp(4, 128);
     let solver_iters = scene.settings.solver_iters.clamp(1, 20);
     let h = frame_dt / substeps as f64;
@@ -498,6 +584,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     let inv_h2 = inv_h * inv_h;
     let g = scene.settings.gravity;
     let drag = scene.settings.air_drag.max(0.0);
+    let base_time = telemetry.sim_time;
 
     let n_bodies = scene.bodies.len();
     let id_map: HashMap<u64, usize> = scene
@@ -507,18 +594,20 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         .map(|(i, b)| (b.id, i))
         .collect();
 
-    // Frame-averaged force accumulators per body index.
     let mut sum_grav = vec![Vec2::ZERO; n_bodies];
     let mut sum_normal = vec![Vec2::ZERO; n_bodies];
     let mut sum_friction = vec![Vec2::ZERO; n_bodies];
     let mut sum_tension = vec![Vec2::ZERO; n_bodies];
     let mut sum_elastic = vec![Vec2::ZERO; n_bodies];
     let mut sum_applied = vec![Vec2::ZERO; n_bodies];
+    let mut sum_buoyancy = vec![Vec2::ZERO; n_bodies];
     let mut sum_reaction = vec![Vec2::ZERO; n_bodies];
+    let mut last_contact_normal: Vec<Option<Vec2>> = vec![None; n_bodies];
 
     let mut sum_cable_tension = vec![0.0f64; scene.cables.len()];
     let mut sum_rod_force = vec![0.0f64; scene.rods.len()];
     let mut sum_pin_reaction = vec![Vec2::ZERO; scene.pins.len()];
+    let mut sum_pin_motor_torque = vec![0.0f64; scene.pins.len()];
     let mut sum_spring_force = vec![0.0f64; scene.springs.len()];
 
     let mut prev_pos = vec![Vec2::ZERO; n_bodies];
@@ -530,12 +619,12 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
 
     let start_vels: Vec<Vec2> = scene.bodies.iter().map(|b| b.vel).collect();
 
-    for _sub in 0..substeps {
-        // Split-impulse pre-stretch relief for cables: if bodies start with excess cable stretch
-        // > 4 mm before this substep (e.g., user dragged a block), relax positions cleanly before
-        // saving `prev_pos` and hold remaining `cable_slop` out of velocity derivation.
+    for sub in 0..substeps {
+        let sub_time = base_time + (sub as f64) * h;
+
+        // Split-impulse pre-stretch relief for cables.
         let mut cable_slop = vec![0.0f64; scene.cables.len()];
-        for ci in 0..scene.cables.len() {
+        for (ci, slop_out) in cable_slop.iter_mut().enumerate() {
             if let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) {
                 let excess = geom.length - scene.cables[ci].length - 0.004;
                 if excess > 0.0 {
@@ -548,7 +637,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                         excess * 0.35,
                     );
                     if let Some(after) = compute_cable_geometry(scene, &scene.cables[ci]) {
-                        cable_slop[ci] = (after.length - scene.cables[ci].length - 0.004).max(0.0);
+                        *slop_out = (after.length - scene.cables[ci].length - 0.004).max(0.0);
                     }
                 }
             }
@@ -557,7 +646,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         forces.fill(Vec2::ZERO);
         torques.fill(0.0);
 
-        // 1. Explicit forces: gravity, air drag, user applied forces, springs.
+        // 1. Explicit forces: gravity, air drag, fluid buoyancy & drag, applied forces, springs.
         for (i, b) in scene.bodies.iter().enumerate() {
             if b.is_static {
                 continue;
@@ -567,8 +656,25 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             sum_grav[i] += fg;
 
             if drag > 0.0 {
-                let fd = -b.vel * (drag * b.mass);
-                forces[i] += fd;
+                forces[i] += -b.vel * (drag * b.mass);
+            }
+
+            // Archimedes buoyancy + hydrodynamic drag from overlapping fluid zones.
+            for fz in &scene.fluids {
+                let (sub_area, buoy_center) = fz.submerged_area_and_center(b);
+                if sub_area > 1e-6 {
+                    let fa = Vec2::new(0.0, fz.density * sub_area * g);
+                    forces[i] += fa;
+                    torques[i] += (buoy_center - b.pos).cross(fa);
+                    sum_buoyancy[i] += fa;
+
+                    let frac = (sub_area / b.shape.area().max(1e-6)).clamp(0.0, 1.0);
+                    if fz.drag > 0.0 {
+                        let f_drag = -b.vel * (fz.drag * fz.density * sub_area);
+                        forces[i] += f_drag;
+                        torques[i] += -b.omega * (fz.drag * frac * b.inertia());
+                    }
+                }
             }
         }
 
@@ -581,7 +687,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 if b.is_static {
                     continue;
                 }
-                let fv = af.world_vector(b);
+                let fv = af.world_vector_at(b, sub_time);
                 let wp = b.local_to_world(af.local_point);
                 forces[idx] += fv;
                 torques[idx] += (wp - b.pos).cross(fv);
@@ -646,9 +752,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         // 3. Collision detection at predicted poses.
         let mut contacts: Vec<Contact> = detect_contacts(&scene.bodies);
 
-        // Split-impulse pre-overlap separation: if bodies already overlapped by > 2 mm BEFORE
-        // this substep (e.g., user dragged a block onto a pulley/wall), separate them cleanly
-        // without injecting artificial `overlap / h` explosive velocity.
+        // Split-impulse pre-overlap separation (> 2 mm before substep).
         for c in &mut contacts {
             let ia = c.body_a;
             let ib = c.body_b;
@@ -692,7 +796,6 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             }
         }
 
-        // Per-substep constraint accumulators for telemetry.
         let mut sub_cable_lambda = vec![0.0f64; scene.cables.len()];
         let mut sub_rod_lambda = vec![0.0f64; scene.rods.len()];
         let mut sub_pin_imp = vec![Vec2::ZERO; scene.pins.len()];
@@ -784,8 +887,6 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 let anchor_b = scene.cables[ci].b;
 
                 // Smooth C^1 liftoff / re-engagement state update for single-pulley cables.
-                // Never snaps back across large unwrapped gaps (only re-wraps when segment p_a->p_b
-                // touches the pulley rim).
                 if scene.cables[ci].pulleys.len() == 1 {
                     if let (Some((_, pa)), Some((_, pb)), Some(&p_idx)) = (
                         anchor_world_and_idx(&scene.bodies, &id_map, anchor_a),
@@ -854,8 +955,13 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                     continue;
                 }
                 let cable_snap = scene.cables[ci].clone();
-                let dlambda =
-                    apply_cable_pos_correction(&mut scene.bodies, &id_map, &cable_snap, &geom, c_val);
+                let dlambda = apply_cable_pos_correction(
+                    &mut scene.bodies,
+                    &id_map,
+                    &cable_snap,
+                    &geom,
+                    c_val,
+                );
                 if dlambda > 0.0 {
                     if let Anchor::Body { body_id, .. } = anchor_a {
                         if let Some(&ia) = id_map.get(&body_id) {
@@ -897,10 +1003,12 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                         apply_pos_impulse(&mut scene.bodies[ib], pb, imp);
                         sum_normal[ia] -= imp * inv_h2;
                         sum_normal[ib] += imp * inv_h2;
+                        last_contact_normal[ia] = Some(-c.normal);
+                        last_contact_normal[ib] = Some(c.normal);
                     }
                 }
 
-                // Static friction check (Müller et al. 2020 XPBD rigid bodies).
+                // Static friction check.
                 if c.lambda_n > 0.0 {
                     let pa = scene.bodies[ia].local_to_world(c.local_a);
                     let pb = scene.bodies[ib].local_to_world(c.local_b);
@@ -946,7 +1054,56 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             }
         }
 
-        // 6. XPBD Velocity Pass: restitution + Coulomb kinetic friction on active contacts.
+        // 6. XPBD Velocity Pass: pin angular motors, restitution, and Coulomb kinetic friction.
+        for (pi, pin) in scene.pins.iter().enumerate() {
+            if !pin.motor_enabled || pin.max_motor_torque <= 0.0 {
+                continue;
+            }
+            let idx_a = match pin.a {
+                Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
+                Anchor::World(_) => None,
+            };
+            let idx_b = match pin.b {
+                Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
+                Anchor::World(_) => None,
+            };
+            let inv_ia = idx_a.map(|i| scene.bodies[i].inv_inertia()).unwrap_or(0.0);
+            let inv_ib = idx_b.map(|i| scene.bodies[i].inv_inertia()).unwrap_or(0.0);
+            let inv_i_sum = inv_ia + inv_ib;
+            if inv_i_sum < 1e-12 {
+                continue;
+            }
+            let wa = idx_a.map(|i| scene.bodies[i].omega).unwrap_or(0.0);
+            let wb = idx_b.map(|i| scene.bodies[i].omega).unwrap_or(0.0);
+            // Relative angular speed of driven body (prefer dynamic body against world/chassis).
+            let rel_err = if idx_a.is_none() || inv_ia == 0.0 {
+                pin.motor_speed - wb
+            } else if idx_b.is_none() || inv_ib == 0.0 {
+                pin.motor_speed - wa
+            } else {
+                pin.motor_speed - (wb - wa)
+            };
+            let max_ang_imp = pin.max_motor_torque * h;
+            let ang_imp = (rel_err / inv_i_sum).clamp(-max_ang_imp, max_ang_imp);
+            if idx_a.is_none() || inv_ia == 0.0 {
+                if let Some(ib) = idx_b {
+                    scene.bodies[ib].omega += ang_imp * inv_ib;
+                }
+            } else if idx_b.is_none() || inv_ib == 0.0 {
+                if let Some(ia) = idx_a {
+                    scene.bodies[ia].omega += ang_imp * inv_ia;
+                }
+            } else {
+                if let Some(ia) = idx_a {
+                    scene.bodies[ia].omega -= ang_imp * inv_ia;
+                }
+                if let Some(ib) = idx_b {
+                    scene.bodies[ib].omega += ang_imp * inv_ib;
+                }
+            }
+            sum_pin_motor_torque[pi] += ang_imp * inv_h;
+        }
+
         for c in &contacts {
             if c.lambda_n <= 0.0 {
                 continue;
@@ -962,7 +1119,6 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             let vb = scene.bodies[ib].vel + cross_scalar_vec(scene.bodies[ib].omega, rb);
             let v_rel = va - vb;
 
-            // Restitution (only above low-velocity threshold to avoid resting micro-bounce).
             let pre_va = prev_vel[ia] + cross_scalar_vec(prev_omega[ia], ra);
             let pre_vb = prev_vel[ib] + cross_scalar_vec(prev_omega[ib], rb);
             let pre_vn = (pre_va - pre_vb).dot(c.normal);
@@ -984,7 +1140,6 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 }
             }
 
-            // Kinetic friction (applied when sliding, i.e., not statically locked).
             if !c.static_locked {
                 let va = scene.bodies[ia].vel + cross_scalar_vec(scene.bodies[ia].omega, ra);
                 let vb = scene.bodies[ib].vel + cross_scalar_vec(scene.bodies[ib].omega, rb);
@@ -1022,9 +1177,10 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 if geom.pulley_grads.is_empty() {
                     continue;
                 }
-                if let Some((idx_a, pa)) = anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].a) {
+                if let Some((idx_a, pa)) =
+                    anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].a)
+                {
                     let va = anchor_vel(&scene.bodies, idx_a, pa);
-                    // Rope entering pulley 0 has velocity projected onto -grad_a (toward pulley).
                     let first_pulley_vel = scene.bodies[geom.pulley_grads[0].body_idx].vel;
                     let rope_speed = (va - first_pulley_vel).dot(-geom.grad_a);
                     for pg in &geom.pulley_grads {
@@ -1046,7 +1202,6 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         }
     }
 
-    // Populate frame-averaged telemetry.
     let inv_sub = 1.0 / substeps as f64;
     telemetry.sim_time += frame_dt;
     telemetry.bodies.clear();
@@ -1066,8 +1221,9 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         let tension = sum_tension[i] * inv_sub;
         let elastic = sum_elastic[i] * inv_sub;
         let applied = sum_applied[i] * inv_sub;
+        let buoyancy = sum_buoyancy[i] * inv_sub;
         let reaction = sum_reaction[i] * inv_sub;
-        let net = grav + normal + friction + tension + elastic + applied + reaction;
+        let net = grav + normal + friction + tension + elastic + applied + buoyancy + reaction;
         let accel = if b.is_static {
             Vec2::ZERO
         } else {
@@ -1090,9 +1246,11 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 tension,
                 elastic,
                 applied,
+                buoyancy,
                 reaction,
                 net,
                 accel,
+                contact_normal_dir: last_contact_normal[i],
                 kinetic_energy: ek,
                 potential_energy: ep,
             },
@@ -1149,6 +1307,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             p.id,
             PinTelemetry {
                 reaction: sum_pin_reaction[pi] * inv_sub,
+                motor_torque: sum_pin_motor_torque[pi] * inv_sub,
             },
         );
     }
@@ -1162,7 +1321,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Cable, PulleyWaypoint, Rod, Spring};
+    use crate::model::{AppliedForce, Cable, FluidZone, PinJoint, PulleyWaypoint, Rod, Spring};
 
     fn run_for(scene: &mut Scene, seconds: f64) -> SimTelemetry {
         let mut tel = SimTelemetry::default();
@@ -1179,13 +1338,20 @@ mod tests {
         let mut scene = Scene::default();
         scene.settings.gravity = 10.0;
         let id = scene.alloc_id();
-        let mut b = Body::new(id, "m", Shape::Box { width: 1.0, height: 1.0 }, Vec2::new(0.0, 20.0));
+        let mut b = Body::new(
+            id,
+            "m",
+            Shape::Box {
+                width: 1.0,
+                height: 1.0,
+            },
+            Vec2::new(0.0, 20.0),
+        );
         b.mass = 3.0;
         scene.bodies.push(b);
 
         run_for(&mut scene, 1.0);
         let b = scene.body(id).unwrap();
-        // y(1) = 20 - 0.5 * 10 * 1^2 = 15.0, vy(1) = -10.0
         assert!((b.vel.y - (-10.0)).abs() < 0.05, "vy={}", b.vel.y);
         assert!((b.pos.y - 15.0).abs() < 0.05, "y={}", b.pos.y);
     }
@@ -1195,26 +1361,37 @@ mod tests {
         let mut scene = Scene::default();
         scene.settings.gravity = 0.0;
         let id = scene.alloc_id();
-        let mut b = Body::new(id, "m", Shape::Box { width: 0.6, height: 0.6 }, Vec2::new(3.0, 0.0));
+        let mut b = Body::new(
+            id,
+            "m",
+            Shape::Box {
+                width: 0.6,
+                height: 0.6,
+            },
+            Vec2::new(3.0, 0.0),
+        );
         b.mass = 1.0;
         scene.bodies.push(b);
 
         let sid = scene.alloc_id();
-        let k = 4.0 * std::f64::consts::PI * std::f64::consts::PI; // T = 2*pi*sqrt(1/k) = 1.0 s!
+        let k = 4.0 * std::f64::consts::PI * std::f64::consts::PI;
         scene.springs.push(Spring {
             id: sid,
             label: "k".into(),
             a: Anchor::World(Vec2::ZERO),
-            b: Anchor::Body { body_id: id, local: Vec2::ZERO },
+            b: Anchor::Body {
+                body_id: id,
+                local: Vec2::ZERO,
+            },
             k,
-            rest_length: 2.0, // initial stretch dx = +1.0 m
+            rest_length: 2.0,
             damping: 0.0,
             tension_only: false,
             color: [220, 120, 30],
         });
 
         let initial_e = 0.5 * k * 1.0 * 1.0;
-        let tel = run_for(&mut scene, 1.0); // one full period -> back to x = 3.0!
+        let tel = run_for(&mut scene, 1.0);
         let b = scene.body(id).unwrap();
         assert!((b.pos.x - 3.0).abs() < 0.03, "after 1 period x={}", b.pos.x);
         let final_e = tel.total_ek + tel.total_ep_elastic;
@@ -1226,21 +1403,27 @@ mod tests {
 
     #[test]
     fn inclined_plane_frictionless_and_with_friction() {
-        // 30-degree ramp: sin(30)=0.5, cos(30)=0.866025, tan(30)=0.57735
         let angle = 30.0_f64.to_radians();
         let base = 10.0;
         let height = base * angle.tan();
 
-        // Case A: static friction holds block dead still (mu_s = 0.70 > tan(30)=0.577)
         let mut s_static = Scene::default();
         s_static.settings.gravity = 10.0;
         let rid = s_static.alloc_id();
-        let mut ramp = Body::new(rid, "Ramp", Shape::Ramp { base, height, flip: false }, Vec2::new(0.0, height / 3.0));
+        let mut ramp = Body::new(
+            rid,
+            "Ramp",
+            Shape::Ramp {
+                base,
+                height,
+                flip: false,
+            },
+            Vec2::new(0.0, height / 3.0),
+        );
         ramp.mu_s = 0.70;
         ramp.mu_k = 0.60;
         s_static.bodies.push(ramp);
 
-        // Place block flush on the hypotenuse (from (-b/3, 2h/3) to (2b/3, -h/3), midpoint (b/6, h/6) in local).
         let ramp_ref = &s_static.bodies[0];
         let slope_mid = ramp_ref.local_to_world(Vec2::new(base / 6.0, height / 6.0));
         let slope_normal = Vec2::new(angle.sin(), angle.cos());
@@ -1248,7 +1431,10 @@ mod tests {
         let mut blk = Body::new(
             bid,
             "m",
-            Shape::Box { width: 1.0, height: 0.6 },
+            Shape::Box {
+                width: 1.0,
+                height: 0.6,
+            },
             slope_mid + slope_normal * 0.30,
         );
         blk.angle = -angle;
@@ -1266,7 +1452,6 @@ mod tests {
             end_b.pos.distance(start_pos)
         );
 
-        // Case B: sliding with kinetic friction mu_k = 0.20 -> a = g*(sin30 - 0.2*cos30) = 3.26795 m/s^2
         let mut s_slide = s_static.clone();
         for b in &mut s_slide.bodies {
             b.mu_s = 0.25;
@@ -1300,13 +1485,29 @@ mod tests {
         scene.bodies.push(pulley);
 
         let m1_id = scene.alloc_id();
-        let mut m1 = Body::new(m1_id, "m1", Shape::Box { width: 0.8, height: 0.8 }, Vec2::new(-0.5, 3.0));
+        let mut m1 = Body::new(
+            m1_id,
+            "m1",
+            Shape::Box {
+                width: 0.8,
+                height: 0.8,
+            },
+            Vec2::new(-0.5, 3.0),
+        );
         m1.mass = 2.0;
         m1.lock_rotation = true;
         scene.bodies.push(m1);
 
         let m2_id = scene.alloc_id();
-        let mut m2 = Body::new(m2_id, "m2", Shape::Box { width: 0.8, height: 0.8 }, Vec2::new(0.5, 3.0));
+        let mut m2 = Body::new(
+            m2_id,
+            "m2",
+            Shape::Box {
+                width: 0.8,
+                height: 0.8,
+            },
+            Vec2::new(0.5, 3.0),
+        );
         m2.mass = 3.0;
         m2.lock_rotation = true;
         scene.bodies.push(m2);
@@ -1315,9 +1516,19 @@ mod tests {
         let mut cable = Cable {
             id: cid,
             label: "T".into(),
-            a: Anchor::Body { body_id: m1_id, local: Vec2::new(0.0, 0.4) },
-            b: Anchor::Body { body_id: m2_id, local: Vec2::new(0.0, 0.4) },
-            pulleys: vec![PulleyWaypoint { body_id: pid, side: -1.0, wrapped: true }],
+            a: Anchor::Body {
+                body_id: m1_id,
+                local: Vec2::new(0.0, 0.4),
+            },
+            b: Anchor::Body {
+                body_id: m2_id,
+                local: Vec2::new(0.0, 0.4),
+            },
+            pulleys: vec![PulleyWaypoint {
+                body_id: pid,
+                side: -1.0,
+                wrapped: true,
+            }],
             length: 0.0,
             color: [70, 70, 75],
         };
@@ -1325,8 +1536,6 @@ mod tests {
         scene.cables.push(cable);
 
         let tel = run_for(&mut scene, 0.5);
-        // Analytical: a = g*(m2-m1)/(m1+m2) = 10*(1/5) = 2.0 m/s^2
-        // T = 2*m1*m2*g/(m1+m2) = 24.0 N
         let v1 = scene.body(m1_id).unwrap().vel.y;
         let v2 = scene.body(m2_id).unwrap().vel.y;
         let tension = tel.cables.get(&cid).unwrap().tension;
@@ -1340,20 +1549,37 @@ mod tests {
         let mut scene = Scene::default();
         scene.settings.gravity = 10.0;
 
-        // Movable pulley (mass 4 kg) at (0, 2), fixed pulley at (1, 6), counterweight (mass 1 kg) at (1.5, 3).
         let mp_id = scene.alloc_id();
-        let mut mp = Body::new(mp_id, "Pm", Shape::Pulley { radius: 0.5 }, Vec2::new(0.0, 2.0));
+        let mut mp = Body::new(
+            mp_id,
+            "Pm",
+            Shape::Pulley { radius: 0.5 },
+            Vec2::new(0.0, 2.0),
+        );
         mp.is_static = false;
         mp.mass = 4.0;
         mp.lock_rotation = true;
         scene.bodies.push(mp);
 
         let fp_id = scene.alloc_id();
-        let fp = Body::new(fp_id, "Pf", Shape::Pulley { radius: 0.5 }, Vec2::new(1.0, 6.0));
+        let fp = Body::new(
+            fp_id,
+            "Pf",
+            Shape::Pulley { radius: 0.5 },
+            Vec2::new(1.0, 6.0),
+        );
         scene.bodies.push(fp);
 
         let cw_id = scene.alloc_id();
-        let mut cw = Body::new(cw_id, "m", Shape::Box { width: 0.6, height: 0.6 }, Vec2::new(1.5, 3.0));
+        let mut cw = Body::new(
+            cw_id,
+            "m",
+            Shape::Box {
+                width: 0.6,
+                height: 0.6,
+            },
+            Vec2::new(1.5, 3.0),
+        );
         cw.mass = 1.0;
         cw.lock_rotation = true;
         scene.bodies.push(cw);
@@ -1363,10 +1589,21 @@ mod tests {
             id: cid,
             label: "T".into(),
             a: Anchor::World(Vec2::new(-0.5, 6.0)),
-            b: Anchor::Body { body_id: cw_id, local: Vec2::new(0.0, 0.3) },
+            b: Anchor::Body {
+                body_id: cw_id,
+                local: Vec2::new(0.0, 0.3),
+            },
             pulleys: vec![
-                PulleyWaypoint { body_id: mp_id, side: 1.0, wrapped: true },
-                PulleyWaypoint { body_id: fp_id, side: -1.0, wrapped: true },
+                PulleyWaypoint {
+                    body_id: mp_id,
+                    side: 1.0,
+                    wrapped: true,
+                },
+                PulleyWaypoint {
+                    body_id: fp_id,
+                    side: -1.0,
+                    wrapped: true,
+                },
             ],
             length: 0.0,
             color: [70, 70, 75],
@@ -1375,8 +1612,6 @@ mod tests {
         scene.cables.push(cable);
 
         let tel = run_for(&mut scene, 0.4);
-        // Analytical: a_p = g*(mp - 2*m)/(mp + 4*m) = 10*(4-2)/(4+4) = 2.5 m/s^2 down
-        // a_cw = 2*a_p = 5.0 m/s^2 up; T = m*(g + a_cw) = 15.0 N
         let vp = scene.body(mp_id).unwrap().vel.y;
         let vcw = scene.body(cw_id).unwrap().vel.y;
         let tension = tel.cables.get(&cid).unwrap().tension;
@@ -1391,7 +1626,12 @@ mod tests {
         scene.settings.gravity = 0.0;
 
         let a_id = scene.alloc_id();
-        let mut a = Body::new(a_id, "A", Shape::Circle { radius: 0.5 }, Vec2::new(-2.0, 0.0));
+        let mut a = Body::new(
+            a_id,
+            "A",
+            Shape::Circle { radius: 0.5 },
+            Vec2::new(-2.0, 0.0),
+        );
         a.mass = 1.0;
         a.vel = Vec2::new(4.0, 0.0);
         a.restitution = 1.0;
@@ -1400,7 +1640,12 @@ mod tests {
         scene.bodies.push(a);
 
         let b_id = scene.alloc_id();
-        let mut b = Body::new(b_id, "B", Shape::Circle { radius: 0.5 }, Vec2::new(0.0, 0.0));
+        let mut b = Body::new(
+            b_id,
+            "B",
+            Shape::Circle { radius: 0.5 },
+            Vec2::new(0.0, 0.0),
+        );
         b.mass = 1.0;
         b.restitution = 1.0;
         b.mu_s = 0.0;
@@ -1435,12 +1680,14 @@ mod tests {
             id: rid,
             label: "L".into(),
             a: Anchor::World(Vec2::ZERO),
-            b: Anchor::Body { body_id: bid, local: Vec2::ZERO },
+            b: Anchor::Body {
+                body_id: bid,
+                local: Vec2::ZERO,
+            },
             length,
             color: [60, 60, 70],
         });
 
-        // Half-period T/2 = pi * sqrt(L/g) = 1.4188 s -> bob reaches -x side.
         let half_t = std::f64::consts::PI * (length / 9.81_f64).sqrt();
         run_for(&mut scene, half_t);
         let pos = scene.body(bid).unwrap().pos;
@@ -1453,13 +1700,149 @@ mod tests {
     }
 
     #[test]
+    fn archimedes_buoyancy_equilibrium_and_apparent_weight() {
+        let mut scene = Scene::default();
+        scene.settings.gravity = 10.0;
+
+        // Water zone: surface at y = 4.0 (center y=2.0, height=4.0), density = 2.0 kg/m^2.
+        let fid = scene.alloc_id();
+        let mut water = FluidZone::new(fid, "Water", Vec2::new(0.0, 2.0), 10.0, 4.0);
+        water.density = 2.0;
+        water.drag = 4.0;
+        scene.fluids.push(water);
+
+        // 1x1m block of mass 1.0 kg -> floats at 50% submerged (center at y = 4.0)!
+        let bid = scene.alloc_id();
+        let mut blk = Body::new(
+            bid,
+            "Wood",
+            Shape::Box {
+                width: 1.0,
+                height: 1.0,
+            },
+            Vec2::new(0.0, 3.7),
+        );
+        blk.mass = 1.0;
+        blk.lock_rotation = true;
+        scene.bodies.push(blk);
+
+        let tel = run_for(&mut scene, 4.0);
+        let b = scene.body(bid).unwrap();
+        let bt = tel.bodies.get(&bid).unwrap();
+        assert!(
+            (b.pos.y - 4.0).abs() < 0.05,
+            "floating equilibrium y={}, expected=4.0",
+            b.pos.y
+        );
+        assert!(
+            (bt.buoyancy.y - 10.0).abs() < 0.3,
+            "buoyancy={}, expected=10.0 N",
+            bt.buoyancy.y
+        );
+    }
+
+    #[test]
+    fn motorized_pin_joint_reaches_target_angular_speed() {
+        let mut scene = Scene::default();
+        scene.settings.gravity = 0.0;
+        let wid = scene.alloc_id();
+        let mut wheel = Body::new(wid, "Wheel", Shape::Circle { radius: 0.5 }, Vec2::ZERO);
+        wheel.mass = 2.0;
+        scene.bodies.push(wheel);
+
+        let pid = scene.alloc_id();
+        let mut pin = PinJoint::new(
+            pid,
+            "Motor",
+            Anchor::World(Vec2::ZERO),
+            Anchor::Body {
+                body_id: wid,
+                local: Vec2::ZERO,
+            },
+        );
+        pin.motor_enabled = true;
+        pin.motor_speed = 6.0;
+        pin.max_motor_torque = 25.0;
+        scene.pins.push(pin);
+
+        run_for(&mut scene, 0.5);
+        let omega = scene.body(wid).unwrap().omega;
+        assert!((omega - 6.0).abs() < 0.05, "omega={omega}, expected=6.0");
+    }
+
+    #[test]
+    fn harmonic_force_drives_resonance_amplitude_growth() {
+        let mut scene = Scene::default();
+        scene.settings.gravity = 0.0;
+        let bid = scene.alloc_id();
+        let mut b = Body::new(
+            bid,
+            "m",
+            Shape::Box {
+                width: 0.5,
+                height: 0.5,
+            },
+            Vec2::new(2.0, 0.0),
+        );
+        b.mass = 1.0;
+        scene.bodies.push(b);
+
+        // Natural frequency f0 = 1.0 Hz -> k = (2*pi)^2.
+        let k = 4.0 * std::f64::consts::PI * std::f64::consts::PI;
+        let sid = scene.alloc_id();
+        scene.springs.push(Spring {
+            id: sid,
+            label: "k".into(),
+            a: Anchor::World(Vec2::ZERO),
+            b: Anchor::Body {
+                body_id: bid,
+                local: Vec2::ZERO,
+            },
+            k,
+            rest_length: 2.0,
+            damping: 0.05,
+            tension_only: false,
+            color: [220, 120, 30],
+        });
+
+        let fid = scene.alloc_id();
+        scene.forces.push(AppliedForce {
+            id: fid,
+            label: "F(t)".into(),
+            body_id: bid,
+            local_point: Vec2::ZERO,
+            magnitude: 4.0,
+            angle_deg: 0.0,
+            local_frame: false,
+            enabled: true,
+            frequency_hz: 1.0,
+            phase_deg: 0.0,
+            color: [220, 50, 50],
+        });
+
+        let tel = run_for(&mut scene, 3.0);
+        let max_disp = tel
+            .body_history
+            .get(&bid)
+            .unwrap()
+            .iter()
+            .map(|s| (s.x - 2.0).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_disp > 0.6, "resonant amplitude grew to {max_disp}");
+    }
+
+    #[test]
+    fn projectile_preview_matches_analytical_range() {
+        // v0 = 10 m/s at 45 deg, g = 10 -> R = v0^2 * sin(90)/g = 10.0 m, h_max = 2.5 m!
+        let v0 = Vec2::from_angle(45.0_f64.to_radians()) * 10.0;
+        let (_, apex, impact) = compute_projectile_preview(Vec2::ZERO, v0, 10.0, 0.0, 0.0);
+        let hit = impact.expect("should hit ground y=0");
+        assert!((apex.y - 2.5).abs() < 0.08, "apex y={}", apex.y);
+        assert!((hit.x - 10.0).abs() < 0.15, "range x={}", hit.x);
+    }
+
+    #[test]
     fn cable_over_pulley_does_not_explode_when_block_touches_pulley() {
-        // Test all pulley impact scenarios:
-        // 1) Default InclinedPlanePulley for 20s
-        // 2) m1 pulled all the way up into the pulley wheel (heavy m2)
-        // 3) m2 pulled straight up into the bottom of the pulley wheel (light m2)
-        // 4) m1 manually moved into/touching the pulley wheel and simulated
-        // 5) AtwoodMachine & MovablePulley running long enough for weights to hit pulleys
         for (case_name, m2_mass, m1_shift) in [
             ("default_20s", 2.5, 0.0),
             ("m1_slams_into_pulley", 15.0, 2.5),
@@ -1467,7 +1850,8 @@ mod tests {
             ("m1_overlaps_pulley", 2.5, 4.40),
             ("m2_slams_into_pulley", 0.1, 0.0),
         ] {
-            let mut scene = crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
+            let mut scene =
+                crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
             let ground_idx = scene.bodies.iter().position(|b| b.label == "Ground").unwrap();
             let m1_idx = scene.bodies.iter().position(|b| b.label == "m1").unwrap();
             let m2_idx = scene.bodies.iter().position(|b| b.label == "m2").unwrap();
@@ -1503,9 +1887,9 @@ mod tests {
             }
         }
 
-        // Also test pulling m2 straight up to overlap the pulley wheel, and dragging m2 down (pre-stretched cable).
         {
-            let mut scene = crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
+            let mut scene =
+                crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
             let pulley_pos = scene.bodies.iter().find(|b| b.label == "Pulley").unwrap().pos;
             let m2_idx = scene.bodies.iter().position(|b| b.label == "m2").unwrap();
             scene.bodies[m2_idx].pos = pulley_pos + Vec2::new(0.25, -0.35);
@@ -1520,7 +1904,8 @@ mod tests {
             }
         }
         {
-            let mut scene = crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
+            let mut scene =
+                crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
             let m2_idx = scene.bodies.iter().position(|b| b.label == "m2").unwrap();
             scene.bodies[m2_idx].pos.y -= 1.0;
             let mut tel = SimTelemetry::default();
@@ -1561,7 +1946,6 @@ mod tests {
             }
         }
 
-        // Also test geometry continuity when an anchor crosses inside the pulley radius directly.
         let mut gscene = Scene::default();
         let pid = gscene.alloc_id();
         let pulley = Body::new(pid, "P", Shape::Pulley { radius: 0.5 }, Vec2::new(0.0, 5.0));
@@ -1574,7 +1958,11 @@ mod tests {
                 label: "T".into(),
                 a: Anchor::World(Vec2::new(x, 4.9)),
                 b: Anchor::World(Vec2::new(0.5, 2.0)),
-                pulleys: vec![PulleyWaypoint { body_id: pid, side: -1.0, wrapped: true }],
+                pulleys: vec![PulleyWaypoint {
+                    body_id: pid,
+                    side: -1.0,
+                    wrapped: true,
+                }],
                 length: 6.0,
                 color: [0, 0, 0],
             };

@@ -1,6 +1,12 @@
+#![allow(clippy::too_many_arguments)]
+
 use crate::math::{dist_to_segment, Vec2};
-use crate::model::{Anchor, Body, Cable, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring};
-use crate::physics::compute_cable_geometry;
+use crate::model::{
+    Anchor, Body, Cable, FluidZone, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry,
+    Spring,
+};
+use crate::physics::{compute_cable_geometry, compute_projectile_preview};
+use crate::theme::StudioTheme;
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,31 +17,36 @@ pub enum Selection {
     Rod(u64),
     Pin(u64),
     Force(u64),
+    Fluid(u64),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ViewOptions {
-    pub dark_theme: bool,
+    pub theme: StudioTheme,
     pub show_grid: bool,
     pub snap_to_grid: bool,
     pub grid_step: f64,
     pub show_fbd: bool,
     pub show_fbd_labels: bool,
+    pub decompose_gravity: bool,
     pub show_vel_acc: bool,
+    pub show_projectiles: bool,
     pub show_trails: bool,
-    pub force_scale: f64, // pixels per Newton (base scale)
+    pub force_scale: f64,
 }
 
 impl Default for ViewOptions {
     fn default() -> Self {
         Self {
-            dark_theme: false,
+            theme: StudioTheme::SlateDark,
             show_grid: true,
             snap_to_grid: true,
             grid_step: 0.5,
             show_fbd: true,
             show_fbd_labels: true,
+            decompose_gravity: false,
             show_vel_acc: false,
+            show_projectiles: true,
             show_trails: true,
             force_scale: 3.2,
         }
@@ -78,7 +89,10 @@ impl Camera {
     }
 
     pub fn fit_scene(&mut self, scene: &Scene, rect: Rect) {
-        if scene.bodies.is_empty() || rect.width() < 40.0 || rect.height() < 40.0 {
+        if (scene.bodies.is_empty() && scene.fluids.is_empty())
+            || rect.width() < 40.0
+            || rect.height() < 40.0
+        {
             *self = Self::default();
             return;
         }
@@ -87,7 +101,6 @@ impl Camera {
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
 
-        // Focus primarily on non-wide-ground elements if present so a 24m floor doesn't zoom out excessively.
         let mut has_focus = false;
         for b in &scene.bodies {
             let is_wide_floor = b.is_static
@@ -101,6 +114,14 @@ impl Camera {
             max_x = max_x.max(b.pos.x + r);
             min_y = min_y.min(b.pos.y - r);
             max_y = max_y.max(b.pos.y + r);
+        }
+        for fz in &scene.fluids {
+            has_focus = true;
+            let (fmin, fmax) = fz.bounds();
+            min_x = min_x.min(fmin.x);
+            max_x = max_x.max(fmax.x);
+            min_y = min_y.min(fmin.y);
+            max_y = max_y.max(fmax.y);
         }
         if !has_focus {
             self.center = Vec2::new(0.0, 3.0);
@@ -131,32 +152,59 @@ pub struct Palette {
     pub label_bg: Color32,
 }
 
-pub fn palette(dark: bool) -> Palette {
-    if dark {
-        Palette {
-            bg: Color32::from_rgb(20, 27, 36),
-            grid_minor: Color32::from_rgb(29, 39, 52),
-            grid_major: Color32::from_rgb(41, 56, 74),
-            axis: Color32::from_rgb(82, 108, 138),
-            ink: Color32::from_rgb(232, 238, 245),
-            ink_muted: Color32::from_rgb(154, 170, 190),
-            hatch: Color32::from_rgb(165, 180, 198),
-            selection: Color32::from_rgb(255, 196, 48),
-            label_bg: Color32::from_rgba_unmultiplied(16, 22, 30, 215),
-        }
-    } else {
-        Palette {
-            bg: Color32::from_rgb(248, 249, 251),
+pub fn palette(theme: StudioTheme) -> Palette {
+    match theme {
+        StudioTheme::SlateDark => Palette {
+            bg: Color32::from_rgb(13, 18, 26),
+            grid_minor: Color32::from_rgb(22, 30, 42),
+            grid_major: Color32::from_rgb(33, 46, 64),
+            axis: Color32::from_rgb(72, 98, 130),
+            ink: Color32::from_rgb(232, 239, 248),
+            ink_muted: Color32::from_rgb(142, 160, 184),
+            hatch: Color32::from_rgb(156, 174, 196),
+            selection: Color32::from_rgb(251, 191, 36),
+            label_bg: Color32::from_rgba_unmultiplied(15, 21, 31, 224),
+        },
+        StudioTheme::Blueprint => Palette {
+            bg: Color32::from_rgb(9, 22, 42),
+            grid_minor: Color32::from_rgb(16, 38, 68),
+            grid_major: Color32::from_rgb(26, 58, 102),
+            axis: Color32::from_rgb(64, 128, 196),
+            ink: Color32::from_rgb(228, 242, 255),
+            ink_muted: Color32::from_rgb(136, 178, 224),
+            hatch: Color32::from_rgb(148, 194, 240),
+            selection: Color32::from_rgb(56, 189, 248),
+            label_bg: Color32::from_rgba_unmultiplied(10, 25, 48, 226),
+        },
+        StudioTheme::PaperLight => Palette {
+            bg: Color32::from_rgb(248, 250, 252),
             grid_minor: Color32::from_rgb(233, 238, 245),
             grid_major: Color32::from_rgb(210, 220, 232),
-            axis: Color32::from_rgb(142, 158, 178),
-            ink: Color32::from_rgb(28, 36, 48),
-            ink_muted: Color32::from_rgb(95, 108, 126),
-            hatch: Color32::from_rgb(80, 92, 108),
-            selection: Color32::from_rgb(232, 122, 18),
-            label_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 225),
-        }
+            axis: Color32::from_rgb(138, 154, 176),
+            ink: Color32::from_rgb(24, 33, 47),
+            ink_muted: Color32::from_rgb(94, 108, 128),
+            hatch: Color32::from_rgb(78, 92, 110),
+            selection: Color32::from_rgb(234, 88, 12),
+            label_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+        },
     }
+}
+
+pub fn body_rotation_handle_world(body: &Body, cam: &Camera) -> Vec2 {
+    let dist = body.shape.bounding_radius() + 26.0 / cam.ppm;
+    body.local_to_world(Vec2::new(0.0, dist))
+}
+
+pub fn body_velocity_handle_world(body: &Body) -> Option<Vec2> {
+    if body.is_static {
+        return None;
+    }
+    let speed = body.vel.length();
+    if speed <= 0.05 {
+        return None;
+    }
+    let len_w = (speed * 0.35).clamp(0.4, 3.2);
+    Some(body.pos + (body.vel / speed) * len_w)
 }
 
 /// Snaps a world point to body center/face midpoints or grid for clean problem construction.
@@ -168,7 +216,6 @@ pub fn resolve_anchor(
     allow_pulley: bool,
 ) -> (Anchor, Vec2) {
     let snap_world = 14.0 / cam.ppm;
-    // Prefer dynamic/non-static bodies first when overlapping.
     for pass_static in [false, true] {
         for b in scene.bodies.iter().rev() {
             if b.is_static != pass_static {
@@ -180,7 +227,6 @@ pub fn resolve_anchor(
             if !b.contains_world_point(world_pos) {
                 continue;
             }
-            // Snap to center of mass if close.
             if world_pos.distance(b.pos) <= snap_world.max(b.shape.bounding_radius() * 0.28) {
                 return (
                     Anchor::Body {
@@ -190,7 +236,6 @@ pub fn resolve_anchor(
                     b.pos,
                 );
             }
-            // Snap to face midpoints for boxes.
             if let Shape::Box { width, height } = b.shape {
                 let candidates = [
                     Vec2::new(0.0, height * 0.5),
@@ -242,38 +287,40 @@ pub fn hit_test(
 ) -> Option<Selection> {
     let tol = 10.0 / cam.ppm;
 
-    // 1. Pins (small targets, check first).
     for p in scene.pins.iter().rev() {
         if let Some(pos) = scene.anchor_world(p.a).or_else(|| scene.anchor_world(p.b)) {
-            if pos.distance(world_pos) <= tol * 1.2 {
+            if pos.distance(world_pos) <= tol * 1.25 {
                 return Some(Selection::Pin(p.id));
             }
         }
     }
 
-    // 2. Applied force arrows.
     for f in scene.forces.iter().rev() {
         if let Some(b) = scene.body(f.body_id) {
             let start = b.local_to_world(f.local_point);
-            let fv = f.world_vector(b);
-            let len_w = arrow_world_len(fv.length(), cam, opts);
-            let end = start + fv.normalized_or_zero() * len_w;
+            let fv = f.world_vector_at(b, telemetry.sim_time);
+            let mag = fv.length().max(f.magnitude.min(1.0));
+            let dir = if fv.length() > 1e-4 {
+                fv.normalized_or_zero()
+            } else {
+                Vec2::from_angle(f.angle_deg.to_radians())
+            };
+            let len_w = arrow_world_len(mag, cam, opts);
+            let end = start + dir * len_w;
             if dist_to_segment(world_pos, start, end) <= tol {
                 return Some(Selection::Force(f.id));
             }
         }
     }
 
-    // 3. Dynamic bodies & pulleys first.
     for b in scene.bodies.iter().rev() {
-        if !b.is_static || matches!(b.shape, Shape::Pulley { .. }) {
-            if b.contains_world_point(world_pos) {
-                return Some(Selection::Body(b.id));
-            }
+        if (!b.is_static || matches!(b.shape, Shape::Pulley { .. }))
+            && b.contains_world_point(world_pos)
+        {
+            return Some(Selection::Body(b.id));
         }
     }
 
-    // 4. Springs, Cables, Rods.
     for s in scene.springs.iter().rev() {
         if let (Some(a), Some(b)) = (scene.anchor_world(s.a), scene.anchor_world(s.b)) {
             if dist_to_segment(world_pos, a, b) <= tol * 1.3 {
@@ -302,9 +349,16 @@ pub fn hit_test(
         }
     }
 
-    // 5. Static bodies (ground, walls, ramps) last.
+    for fz in scene.fluids.iter().rev() {
+        if fz.contains_point(world_pos) {
+            return Some(Selection::Fluid(fz.id));
+        }
+    }
+
     for b in scene.bodies.iter().rev() {
-        if b.is_static && !matches!(b.shape, Shape::Pulley { .. }) && b.contains_world_point(world_pos)
+        if b.is_static
+            && !matches!(b.shape, Shape::Pulley { .. })
+            && b.contains_world_point(world_pos)
         {
             return Some(Selection::Body(b.id));
         }
@@ -317,13 +371,12 @@ pub fn arrow_world_len(force_newtons: f64, cam: &Camera, opts: &ViewOptions) -> 
     if force_newtons <= 1e-4 {
         return 0.0;
     }
-    // Linear up to 40N then gently compressed so huge impulses stay readable on screen.
     let px = (force_newtons * opts.force_scale).min(130.0 + (force_newtons * 0.5).sqrt() * 8.0);
     let px = px.clamp(22.0, 210.0);
     px / cam.ppm
 }
 
-/// Renders the entire physics notebook canvas.
+/// Renders the entire physics studio canvas.
 pub fn draw_scene(
     painter: &Painter,
     rect: Rect,
@@ -333,19 +386,27 @@ pub fn draw_scene(
     opts: &ViewOptions,
     selection: Option<Selection>,
 ) {
-    let pal = palette(opts.dark_theme);
-    painter.rect_filled(rect, 0.0, pal.bg);
+    let pal = palette(opts.theme);
+    painter.rect_filled(rect, 0.0_f32, pal.bg);
 
     if opts.show_grid {
         draw_grid(painter, rect, cam, &pal);
     }
 
-    // Trajectory trails (behind bodies).
+    // Fluid zones behind dynamic bodies (or slightly translucent around them).
+    for fz in &scene.fluids {
+        let sel = selection == Some(Selection::Fluid(fz.id));
+        draw_fluid_zone(painter, rect, fz, telemetry.sim_time, cam, &pal, sel);
+    }
+
     if opts.show_trails {
         draw_trails(painter, rect, scene, telemetry, cam);
     }
 
-    // Static bodies first (floors, walls, ramps).
+    if opts.show_projectiles && telemetry.sim_time == 0.0 {
+        draw_projectile_previews(painter, rect, scene, cam, &pal);
+    }
+
     for b in &scene.bodies {
         if b.is_static && !matches!(b.shape, Shape::Pulley { .. }) {
             let sel = selection == Some(Selection::Body(b.id));
@@ -353,7 +414,6 @@ pub fn draw_scene(
         }
     }
 
-    // Dynamic non-pulley bodies.
     for b in &scene.bodies {
         if !b.is_static && !matches!(b.shape, Shape::Pulley { .. }) {
             let sel = selection == Some(Selection::Body(b.id));
@@ -361,7 +421,6 @@ pub fn draw_scene(
         }
     }
 
-    // Pulleys.
     for b in &scene.bodies {
         if matches!(b.shape, Shape::Pulley { .. }) {
             let sel = selection == Some(Selection::Body(b.id));
@@ -369,7 +428,6 @@ pub fn draw_scene(
         }
     }
 
-    // Cables, Rods, Springs, Pins.
     for c in &scene.cables {
         let sel = selection == Some(Selection::Cable(c.id));
         draw_cable(painter, rect, scene, c, telemetry, cam, &pal, sel);
@@ -387,27 +445,31 @@ pub fn draw_scene(
         draw_pin(painter, rect, scene, p, cam, &pal, sel);
     }
 
-    // Applied external force arrows.
     for f in &scene.forces {
         let sel = selection == Some(Selection::Force(f.id));
         if let Some(b) = scene.body(f.body_id) {
             let start = b.local_to_world(f.local_point);
-            let fv = f.world_vector(b);
-            if fv.length() > 1e-4 {
-                let len_w = arrow_world_len(fv.length(), cam, opts);
-                let end = start + fv.normalized_or_zero() * len_w;
+            let fv = f.world_vector_at(b, telemetry.sim_time);
+            let mag = fv.length();
+            if mag > 1e-4 {
+                let len_w = arrow_world_len(mag, cam, opts);
+                let end = start + (fv / mag) * len_w;
                 let col = if sel {
                     pal.selection
                 } else {
                     Color32::from_rgb(f.color[0], f.color[1], f.color[2])
                 };
-                let label = format!("{} = {:.1} N", f.label, f.magnitude);
+                let label = if f.frequency_hz > 1e-6 {
+                    format!("{} = {:+.1} N ({:.2}Hz)", f.label, mag, f.frequency_hz)
+                } else {
+                    format!("{} = {:.1} N", f.label, mag)
+                };
                 draw_arrow(
                     painter,
                     cam.world_to_screen(start, rect),
                     cam.world_to_screen(end, rect),
                     col,
-                    if sel { 3.5 } else { 2.6 },
+                    if sel { 3.5_f32 } else { 2.6_f32 },
                     Some(&label),
                     &pal,
                 );
@@ -415,14 +477,270 @@ pub fn draw_scene(
         }
     }
 
-    // Free-Body Diagram (FBD) force vectors on dynamic bodies.
     if opts.show_fbd {
         draw_fbd_vectors(painter, rect, scene, telemetry, cam, opts, &pal);
     }
 
-    // Velocity & acceleration vectors.
     if opts.show_vel_acc {
         draw_kinematic_vectors(painter, rect, scene, telemetry, cam, &pal);
+    }
+}
+
+pub fn draw_selection_handles(
+    painter: &Painter,
+    rect: Rect,
+    body: &Body,
+    cam: &Camera,
+    theme: StudioTheme,
+) {
+    let pal = palette(theme);
+    let center_s = cam.world_to_screen(body.pos, rect);
+
+    if !matches!(body.shape, Shape::Pulley { .. }) {
+        let rot_w = body_rotation_handle_world(body, cam);
+        let rot_s = cam.world_to_screen(rot_w, rect);
+        let top_rim = body.local_to_world(Vec2::new(0.0, body.shape.bounding_radius() * 0.7));
+        let top_s = cam.world_to_screen(top_rim, rect);
+        draw_dashed_line(painter, top_s, rot_s, 4.0_f32, 3.0_f32, Stroke::new(1.4_f32, pal.selection));
+        painter.circle(
+            rot_s,
+            5.5_f32,
+            pal.bg,
+            Stroke::new(2.0_f32, pal.selection),
+        );
+    }
+
+    if let Some(vel_w) = body_velocity_handle_world(body) {
+        let vel_s = cam.world_to_screen(vel_w, rect);
+        let vcol = Color32::from_rgb(14, 165, 233);
+        let lbl = format!("v0 = {:.2} m/s", body.vel.length());
+        draw_arrow(painter, center_s, vel_s, vcol, 2.2_f32, Some(&lbl), &pal);
+        painter.circle(vel_s, 5.0_f32, pal.bg, Stroke::new(2.0_f32, vcol));
+    }
+}
+
+pub fn draw_measurement_overlay(
+    painter: &Painter,
+    rect: Rect,
+    a_world: Vec2,
+    b_world: Vec2,
+    cam: &Camera,
+    theme: StudioTheme,
+) {
+    let pal = palette(theme);
+    let sa = cam.world_to_screen(a_world, rect);
+    let sb = cam.world_to_screen(b_world, rect);
+    let corner = cam.world_to_screen(Vec2::new(b_world.x, a_world.y), rect);
+    let col = Color32::from_rgb(56, 189, 248);
+    let muted = Color32::from_rgba_unmultiplied(56, 189, 248, 125);
+
+    draw_dashed_line(painter, sa, corner, 5.0_f32, 4.0_f32, Stroke::new(1.2_f32, muted));
+    draw_dashed_line(painter, corner, sb, 5.0_f32, 4.0_f32, Stroke::new(1.2_f32, muted));
+    painter.line_segment([sa, sb], Stroke::new(2.2_f32, col));
+    painter.circle_filled(sa, 4.0_f32, col);
+    painter.circle_filled(sb, 4.0_f32, col);
+
+    let d = a_world.distance(b_world);
+    let dx = b_world.x - a_world.x;
+    let dy = b_world.y - a_world.y;
+    let deg = dy.atan2(dx).to_degrees();
+    let mid = Pos2::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5);
+    let txt = format!("d = {d:.3} m  |  Δx = {dx:+.2} m, Δy = {dy:+.2} m  |  ∠ {deg:+.1}°");
+    draw_badge(painter, mid + EguiVec2::new(0.0, -16.0), &txt, col, &pal);
+}
+
+pub fn draw_scale_bar(
+    painter: &Painter,
+    rect: Rect,
+    cam: &Camera,
+    cursor_world: Option<Vec2>,
+    theme: StudioTheme,
+) {
+    let pal = palette(theme);
+    let target_m = 80.0 / cam.ppm;
+    let mag = 10.0_f64.powf(target_m.log10().floor());
+    let bar_m = if target_m / mag < 1.5 {
+        mag
+    } else if target_m / mag < 3.5 {
+        2.0 * mag
+    } else if target_m / mag < 7.5 {
+        5.0 * mag
+    } else {
+        10.0 * mag
+    };
+    let bar_px = (bar_m * cam.ppm) as f32;
+
+    let right = rect.right() - 14.0;
+    let bottom = rect.bottom() - 22.0;
+    let left = right - bar_px;
+    let bg = Rect::from_min_max(
+        Pos2::new(left - 10.0, bottom - 22.0),
+        Pos2::new(right + 8.0, bottom + 14.0),
+    );
+    painter.rect_filled(bg, 6.0_f32, pal.label_bg);
+    painter.line_segment(
+        [Pos2::new(left, bottom), Pos2::new(right, bottom)],
+        Stroke::new(2.0_f32, pal.ink),
+    );
+    painter.line_segment(
+        [Pos2::new(left, bottom - 4.0), Pos2::new(left, bottom + 4.0)],
+        Stroke::new(1.8_f32, pal.ink),
+    );
+    painter.line_segment(
+        [Pos2::new(right, bottom - 4.0), Pos2::new(right, bottom + 4.0)],
+        Stroke::new(1.8_f32, pal.ink),
+    );
+
+    let unit_lbl = if bar_m >= 1.0 {
+        format!("{bar_m:.0} m")
+    } else {
+        format!("{bar_m:.2} m")
+    };
+    let info = if let Some(cw) = cursor_world {
+        format!("{unit_lbl}  ·  ({:+.2}, {:+.2}) m", cw.x, cw.y)
+    } else {
+        unit_lbl
+    };
+    painter.text(
+        Pos2::new((left + right) * 0.5, bottom - 6.0),
+        Align2::CENTER_BOTTOM,
+        info,
+        FontId::monospace(10.0),
+        pal.ink_muted,
+    );
+}
+
+fn draw_fluid_zone(
+    painter: &Painter,
+    rect: Rect,
+    fz: &FluidZone,
+    sim_time: f64,
+    cam: &Camera,
+    pal: &Palette,
+    selected: bool,
+) {
+    let (fmin, fmax) = fz.bounds();
+    let tl = cam.world_to_screen(Vec2::new(fmin.x, fmax.y), rect);
+    let br = cam.world_to_screen(Vec2::new(fmax.x, fmin.y), rect);
+    let r = Rect::from_min_max(tl, br);
+    let fill = Color32::from_rgba_unmultiplied(fz.color[0], fz.color[1], fz.color[2], 58);
+    let border_col = if selected {
+        pal.selection
+    } else {
+        Color32::from_rgba_unmultiplied(fz.color[0], fz.color[1], fz.color[2], 185)
+    };
+    painter.rect(
+        r,
+        3.0_f32,
+        fill,
+        Stroke::new(if selected { 2.6_f32 } else { 1.5_f32 }, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    // Subtle animated surface wave along top edge.
+    let steps = ((r.width() / 10.0) as usize).clamp(8, 64);
+    let mut wave = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = r.left() + r.width() * t;
+        let phase = (t as f64 * 12.0 + sim_time * 3.2).sin() as f32;
+        wave.push(Pos2::new(x, r.top() + phase * 2.0));
+    }
+    painter.add(egui::Shape::line(
+        wave,
+        Stroke::new(
+            2.0_f32,
+            Color32::from_rgb(
+                fz.color[0].saturating_add(30),
+                fz.color[1].saturating_add(30),
+                fz.color[2].saturating_add(20),
+            ),
+        ),
+    ));
+
+    let lbl = format!("{} (ρ={:.1})", fz.label, fz.density);
+    draw_badge(
+        painter,
+        Pos2::new(r.left() + 58.0, r.top() + 14.0),
+        &lbl,
+        Color32::from_rgb(fz.color[0], fz.color[1], fz.color[2]),
+        pal,
+    );
+}
+
+fn draw_projectile_previews(
+    painter: &Painter,
+    rect: Rect,
+    scene: &Scene,
+    cam: &Camera,
+    pal: &Palette,
+) {
+    let g = scene.settings.gravity;
+    if g <= 1e-4 {
+        return;
+    }
+    // Estimate floor top y from static wide boxes (default 0.0).
+    let mut floor_y = 0.0_f64;
+    for b in &scene.bodies {
+        if b.is_static {
+            if let Shape::Box { width, height } = b.shape {
+                if width >= 10.0 && height <= 2.0 {
+                    floor_y = floor_y.max(b.pos.y + height * 0.5);
+                }
+            }
+        }
+    }
+
+    for b in &scene.bodies {
+        if b.is_static || b.vel.length() < 0.35 {
+            continue;
+        }
+        let r_bot = b.shape.bottom_offset();
+        let (pts, apex, impact) = compute_projectile_preview(
+            b.pos,
+            b.vel,
+            g,
+            scene.settings.air_drag,
+            floor_y + r_bot,
+        );
+        if pts.len() < 3 {
+            continue;
+        }
+        let col = Color32::from_rgba_unmultiplied(b.color[0], b.color[1], b.color[2], 195);
+        for pair in pts.windows(2).step_by(2) {
+            painter.line_segment(
+                [
+                    cam.world_to_screen(pair[0], rect),
+                    cam.world_to_screen(pair[1], rect),
+                ],
+                Stroke::new(1.8_f32, col),
+            );
+        }
+        if apex.y > b.pos.y + 0.15 {
+            let sa = cam.world_to_screen(apex, rect);
+            painter.circle_filled(sa, 3.2_f32, col);
+            draw_badge(
+                painter,
+                sa + EguiVec2::new(0.0, -12.0),
+                &format!("h={:.2}m", apex.y - floor_y),
+                col,
+                pal,
+            );
+        }
+        if let Some(hit) = impact {
+            let sh = cam.world_to_screen(hit, rect);
+            painter.circle_stroke(sh, 4.5_f32, Stroke::new(1.6_f32, col));
+            let range = (hit.x - b.pos.x).abs();
+            if range > 0.3 {
+                draw_badge(
+                    painter,
+                    sh + EguiVec2::new(0.0, 14.0),
+                    &format!("R={range:.2}m"),
+                    col,
+                    pal,
+                );
+            }
+        }
     }
 }
 
@@ -434,7 +752,6 @@ fn draw_grid(painter: &Painter, rect: Rect, cam: &Camera, pal: &Palette) {
     let min_y = tl.y.min(br.y);
     let max_y = tl.y.max(br.y);
 
-    // Choose clean 1-2-5 meter spacing so major grid lines are ~50-110 px apart.
     let target_m = 70.0 / cam.ppm;
     let mag = 10.0_f64.powf(target_m.log10().floor());
     let major = if target_m / mag < 1.5 {
@@ -472,7 +789,6 @@ fn draw_grid(painter: &Painter, rect: Rect, cam: &Camera, pal: &Palette) {
         y += minor;
     }
 
-    // Origin axes.
     let origin = cam.world_to_screen(Vec2::ZERO, rect);
     if origin.y >= rect.top() && origin.y <= rect.bottom() {
         painter.line_segment(
@@ -487,16 +803,15 @@ fn draw_grid(painter: &Painter, rect: Rect, cam: &Camera, pal: &Palette) {
         );
     }
 
-    // Coordinate tick labels along bottom & left edges.
     let font = FontId::monospace(10.0);
     let mut tx = (min_x / major).ceil() * major;
     while tx <= max_x {
         let sx = cam.world_to_screen(Vec2::new(tx, 0.0), rect).x;
-        if sx > rect.left() + 28.0 && sx < rect.right() - 18.0 {
+        if sx > rect.left() + 28.0 && sx < rect.right() - 180.0 {
             let txt = if major >= 1.0 {
-                format!("{:.0}m", tx)
+                format!("{tx:.0}m")
             } else {
-                format!("{:.1}m", tx)
+                format!("{tx:.1}m")
             };
             painter.text(
                 Pos2::new(sx, rect.bottom() - 4.0),
@@ -512,11 +827,11 @@ fn draw_grid(painter: &Painter, rect: Rect, cam: &Camera, pal: &Palette) {
     let mut ty = (min_y / major).ceil() * major;
     while ty <= max_y {
         let sy = cam.world_to_screen(Vec2::new(0.0, ty), rect).y;
-        if sy > rect.top() + 14.0 && sy < rect.bottom() - 20.0 {
+        if sy > rect.top() + 42.0 && sy < rect.bottom() - 20.0 {
             let txt = if major >= 1.0 {
-                format!("{:.0}m", ty)
+                format!("{ty:.0}m")
             } else {
-                format!("{:.1}m", ty)
+                format!("{ty:.1}m")
             };
             painter.text(
                 Pos2::new(rect.left() + 6.0, sy),
@@ -544,7 +859,7 @@ fn draw_trails(
             }
             let n = trail.len();
             for i in 1..n {
-                let alpha = ((i as f32 / n as f32) * 160.0) as u8;
+                let alpha = ((i as f32 / n as f32) * 165.0) as u8;
                 let col = Color32::from_rgba_unmultiplied(b.color[0], b.color[1], b.color[2], alpha);
                 painter.line_segment(
                     [
@@ -568,17 +883,20 @@ fn draw_body(
 ) {
     let base_col = Color32::from_rgb(body.color[0], body.color[1], body.color[2]);
     let fill = if body.is_static {
-        Color32::from_rgba_unmultiplied(body.color[0], body.color[1], body.color[2], 65)
+        Color32::from_rgba_unmultiplied(body.color[0], body.color[1], body.color[2], 70)
     } else {
-        Color32::from_rgba_unmultiplied(body.color[0], body.color[1], body.color[2], 195)
+        Color32::from_rgba_unmultiplied(body.color[0], body.color[1], body.color[2], 205)
     };
-    let border = Stroke::new(if selected { 3.0_f32 } else { 1.8_f32 }, if selected { pal.selection } else { pal.ink });
+    let border = Stroke::new(
+        if selected { 3.0_f32 } else { 1.8_f32 },
+        if selected { pal.selection } else { pal.ink },
+    );
 
     match body.shape {
         Shape::Box { width, height } => {
             if let Some(wverts) = body.world_polygon() {
                 let sverts: Vec<Pos2> = wverts.iter().map(|&v| cam.world_to_screen(v, rect)).collect();
-                painter.add(egui::Shape::convex_polygon(sverts.clone(), fill, border));
+                painter.add(egui::Shape::convex_polygon(sverts, fill, border));
 
                 if body.is_static {
                     draw_box_hatching(painter, rect, body, width, height, cam, pal.hatch);
@@ -612,14 +930,12 @@ fn draw_body(
                     draw_ramp_hatching(painter, rect, body, base, height, flip, cam, pal.hatch);
                 }
 
-                // Draw textbook angle arc at the acute base corner!
                 let alpha = height.atan2(base);
                 let corner_local = if !flip {
                     Vec2::new(2.0 * base / 3.0, -height / 3.0)
                 } else {
                     Vec2::new(-2.0 * base / 3.0, -height / 3.0)
                 };
-                let corner_w = body.local_to_world(corner_local);
                 let arc_r = (base.min(height) * 0.28).clamp(0.35, 1.1);
                 let steps = 14;
                 let mut arc_pts = Vec::with_capacity(steps + 1);
@@ -640,8 +956,8 @@ fn draw_body(
                 } else {
                     alpha * 0.5
                 };
-                let label_w = body.local_to_world(corner_local + Vec2::from_angle(label_ang) * (arc_r + 0.48));
-                let _ = corner_w;
+                let label_w =
+                    body.local_to_world(corner_local + Vec2::from_angle(label_ang) * (arc_r + 0.48));
                 painter.text(
                     cam.world_to_screen(label_w, rect),
                     Align2::CENTER_CENTER,
@@ -655,12 +971,14 @@ fn draw_body(
             let center = cam.world_to_screen(body.pos, rect);
             let r_px = (radius * cam.ppm) as f32;
             painter.circle(center, r_px, fill, border);
-            // Rotation spoke line so rolling is clearly visible.
             let rim = cam.world_to_screen(
                 body.local_to_world(Vec2::new(radius * 0.85, 0.0)),
                 rect,
             );
-            painter.line_segment([center, rim], Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 180)));
+            painter.line_segment(
+                [center, rim],
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 185)),
+            );
             if r_px > 16.0 {
                 painter.text(
                     center,
@@ -675,23 +993,29 @@ fn draw_body(
             let center = cam.world_to_screen(body.pos, rect);
             let r_px = (radius * cam.ppm) as f32;
             let rim_fill = if body.is_static {
-                Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 150)
+                Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 155)
             } else {
-                Color32::from_rgba_unmultiplied(212, 148, 48, 190)
+                Color32::from_rgba_unmultiplied(212, 148, 48, 195)
             };
             painter.circle(center, r_px, rim_fill, border);
-            painter.circle_stroke(center, (r_px * 0.78).max(2.0), Stroke::new(1.1_f32, pal.ink_muted));
-            // 4 spinning spokes.
+            painter.circle_stroke(
+                center,
+                (r_px * 0.78).max(2.0),
+                Stroke::new(1.1_f32, pal.ink_muted),
+            );
             for k in 0..4 {
                 let a = body.pulley_spin + (k as f64) * std::f64::consts::FRAC_PI_2;
                 let p = cam.world_to_screen(body.pos + Vec2::from_angle(a) * (radius * 0.75), rect);
                 painter.line_segment([center, p], Stroke::new(1.4_f32, pal.ink));
             }
-            // Center axle pin.
-            painter.circle(center, (r_px * 0.22).clamp(3.0, 7.0), pal.bg, Stroke::new(1.8_f32, pal.ink));
+            painter.circle(
+                center,
+                (r_px * 0.22).clamp(3.0, 7.0),
+                pal.bg,
+                Stroke::new(1.8_f32, pal.ink),
+            );
             if body.is_static {
-                // Small mount dot to distinguish fixed vs movable pulley.
-                painter.circle_filled(center, 2.2, pal.ink);
+                painter.circle_filled(center, 2.2_f32, pal.ink);
             }
         }
     }
@@ -709,11 +1033,12 @@ fn draw_box_hatching(
     let hw = width * 0.5;
     let hh = height * 0.5;
     let step = (14.0 / cam.ppm).clamp(0.18, 0.8);
-    let stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110));
-    // Draw diagonal lines x - y = c clipped to [-hw, hw] x [-hh, hh].
+    let stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110),
+    );
     let mut c = -hw - hh + step;
     while c < hw + hh {
-        // y = x - c
         let x0 = (-hw).max(-hh + c);
         let x1 = hw.min(hh + c);
         if x1 > x0 + 1e-4 {
@@ -742,13 +1067,15 @@ fn draw_ramp_hatching(
         return;
     };
     let step = (16.0 / cam.ppm).clamp(0.22, 0.9);
-    let stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95));
+    let stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 95),
+    );
     let _ = flip;
     let min_c = lverts.iter().map(|v| v.x - v.y).fold(f64::INFINITY, f64::min);
     let max_c = lverts.iter().map(|v| v.x - v.y).fold(f64::NEG_INFINITY, f64::max);
     let mut c = min_c + step;
     while c < max_c {
-        // Intersect line x - y = c with the 3 triangle edges.
         let mut hits = Vec::with_capacity(2);
         for i in 0..3 {
             let a = lverts[i];
@@ -812,8 +1139,8 @@ pub fn draw_spring_coil(
     pts.push(b);
 
     painter.add(egui::Shape::line(pts, Stroke::new(width, col)));
-    painter.circle_filled(a, 3.2, col);
-    painter.circle_filled(b, 3.2, col);
+    painter.circle_filled(a, 3.2_f32, col);
+    painter.circle_filled(b, 3.2_f32, col);
 }
 
 fn draw_spring(
@@ -836,8 +1163,16 @@ fn draw_spring(
     } else {
         Color32::from_rgb(s.color[0], s.color[1], s.color[2])
     };
-    let amp = if s.tension_only { 5.5 } else { 8.5 };
-    draw_spring_coil(painter, sa, sb, col, if selected { 2.8 } else { 2.0 }, 8, amp);
+    let amp = if s.tension_only { 5.5_f32 } else { 8.5_f32 };
+    draw_spring_coil(
+        painter,
+        sa,
+        sb,
+        col,
+        if selected { 2.8_f32 } else { 2.0_f32 },
+        8,
+        amp,
+    );
 
     if let Some(st) = telemetry.springs.get(&s.id) {
         let mid = Pos2::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5);
@@ -875,13 +1210,20 @@ fn draw_cable(
 
     let col = if selected {
         pal.selection
+    } else if pal.bg.r() < 40 {
+        Color32::from_rgb(180, 196, 216)
     } else {
         Color32::from_rgb(c.color[0], c.color[1], c.color[2])
     };
-    let width = if selected { 3.0_f32 } else if is_taut { 2.2_f32 } else { 1.6_f32 };
+    let width = if selected {
+        3.0_f32
+    } else if is_taut {
+        2.2_f32
+    } else {
+        1.6_f32
+    };
 
     if !is_taut && pts.len() == 2 {
-        // Draw gentle slack sag curve for direct slack rope.
         let p0 = pts[0];
         let p1 = pts[1];
         let d = p0.distance(p1);
@@ -900,15 +1242,21 @@ fn draw_cable(
         painter.add(egui::Shape::line(spts, Stroke::new(width, col)));
     }
 
-    painter.circle_filled(cam.world_to_screen(pts[0], rect), 3.0, col);
-    painter.circle_filled(cam.world_to_screen(*pts.last().unwrap(), rect), 3.0, col);
+    painter.circle_filled(cam.world_to_screen(pts[0], rect), 3.0_f32, col);
+    painter.circle_filled(cam.world_to_screen(*pts.last().unwrap(), rect), 3.0_f32, col);
 
     if tension > 0.05 {
         let a = cam.world_to_screen(pts[0], rect);
         let b = cam.world_to_screen(pts[1], rect);
         let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
         let txt = format!("{} = {:.1} N", c.label, tension);
-        draw_badge(painter, mid + EguiVec2::new(14.0, -10.0), &txt, Color32::from_rgb(124, 58, 237), pal);
+        draw_badge(
+            painter,
+            mid + EguiVec2::new(14.0, -10.0),
+            &txt,
+            Color32::from_rgb(168, 85, 247),
+            pal,
+        );
     }
 }
 
@@ -931,10 +1279,16 @@ fn draw_rod(
     } else {
         Color32::from_rgb(r.color[0], r.color[1], r.color[2])
     };
-    painter.line_segment([sa, sb], Stroke::new(if selected { 5.0_f32 } else { 4.0_f32 }, pal.ink));
-    painter.line_segment([sa, sb], Stroke::new(if selected { 2.6_f32 } else { 2.0_f32 }, col));
-    painter.circle(sa, 4.0, pal.bg, Stroke::new(1.6_f32, pal.ink));
-    painter.circle(sb, 4.0, pal.bg, Stroke::new(1.6_f32, pal.ink));
+    painter.line_segment(
+        [sa, sb],
+        Stroke::new(if selected { 5.0_f32 } else { 4.0_f32 }, pal.ink),
+    );
+    painter.line_segment(
+        [sa, sb],
+        Stroke::new(if selected { 2.6_f32 } else { 2.0_f32 }, col),
+    );
+    painter.circle(sa, 4.0_f32, pal.bg, Stroke::new(1.6_f32, pal.ink));
+    painter.circle(sb, 4.0_f32, pal.bg, Stroke::new(1.6_f32, pal.ink));
 }
 
 fn draw_pin(
@@ -950,9 +1304,18 @@ fn draw_pin(
         return;
     };
     let s = cam.world_to_screen(pos, rect);
-    let col = if selected { pal.selection } else { Color32::from_rgb(13, 148, 136) };
-    painter.circle(s, 6.0, pal.bg, Stroke::new(2.2_f32, col));
-    painter.circle_filled(s, 2.5, col);
+    let col = if selected {
+        pal.selection
+    } else if p.motor_enabled {
+        Color32::from_rgb(245, 158, 11)
+    } else {
+        Color32::from_rgb(20, 184, 166)
+    };
+    painter.circle(s, 6.0_f32, pal.bg, Stroke::new(2.2_f32, col));
+    painter.circle_filled(s, 2.5_f32, col);
+    if p.motor_enabled {
+        painter.circle_stroke(s, 10.5_f32, Stroke::new(1.5_f32, col));
+    }
 }
 
 fn draw_fbd_vectors(
@@ -972,13 +1335,14 @@ fn draw_fbd_vectors(
             continue;
         };
         let origin = b.pos;
-        let vectors: [(&str, Vec2, Color32); 6] = [
-            ("G", bt.gravity, Color32::from_rgb(214, 52, 52)),
-            ("N", bt.normal, Color32::from_rgb(24, 154, 88)),
-            ("Ff", bt.friction, Color32::from_rgb(217, 119, 6)),
-            ("T", bt.tension, Color32::from_rgb(124, 58, 237)),
-            ("Fe", bt.elastic, Color32::from_rgb(192, 38, 211)),
-            ("R", bt.reaction, Color32::from_rgb(13, 148, 136)),
+        let vectors: [(&str, Vec2, Color32); 7] = [
+            ("G", bt.gravity, Color32::from_rgb(239, 68, 68)),
+            ("N", bt.normal, Color32::from_rgb(34, 197, 94)),
+            ("Ff", bt.friction, Color32::from_rgb(245, 158, 11)),
+            ("T", bt.tension, Color32::from_rgb(168, 85, 247)),
+            ("Fe", bt.elastic, Color32::from_rgb(217, 70, 239)),
+            ("FA", bt.buoyancy, Color32::from_rgb(56, 189, 248)),
+            ("R", bt.reaction, Color32::from_rgb(20, 184, 166)),
         ];
 
         for (sym, vec, col) in vectors {
@@ -989,7 +1353,7 @@ fn draw_fbd_vectors(
             let len_w = arrow_world_len(mag, cam, opts);
             let end = origin + (vec / mag) * len_w;
             let lbl = if opts.show_fbd_labels {
-                Some(format!("{}={:.1}N", sym, mag))
+                Some(format!("{sym}={mag:.1}N"))
             } else {
                 None
             };
@@ -998,10 +1362,55 @@ fn draw_fbd_vectors(
                 cam.world_to_screen(origin, rect),
                 cam.world_to_screen(end, rect),
                 col,
-                2.2,
+                2.2_f32,
                 lbl.as_deref(),
                 pal,
             );
+        }
+
+        // Optional inclined-plane gravity decomposition: Gt = G - (G·n)n, Gn = (G·n)n.
+        if opts.decompose_gravity && bt.gravity.length() > 0.1 {
+            let slope_n = bt.contact_normal_dir.or_else(|| {
+                if b.angle.abs() > 0.03 {
+                    Some(Vec2::new(-b.angle.sin(), b.angle.cos()))
+                } else {
+                    None
+                }
+            });
+            if let Some(n_hat) = slope_n {
+                if n_hat.y.abs() < 0.996 {
+                    let gn = n_hat * bt.gravity.dot(n_hat);
+                    let gt = bt.gravity - gn;
+                    let col_comp = Color32::from_rgba_unmultiplied(248, 113, 113, 215);
+                    for (sym, comp) in [("Gn", gn), ("Gt", gt)] {
+                        let cmag = comp.length();
+                        if cmag > 0.08 {
+                            let clen = arrow_world_len(cmag, cam, opts);
+                            let cend = origin + (comp / cmag) * clen;
+                            let s0 = cam.world_to_screen(origin, rect);
+                            let s1 = cam.world_to_screen(cend, rect);
+                            draw_dashed_line(
+                                painter,
+                                s0,
+                                s1,
+                                5.0_f32,
+                                3.5_f32,
+                                Stroke::new(1.8_f32, col_comp),
+                            );
+                            painter.circle_filled(s1, 3.0_f32, col_comp);
+                            if opts.show_fbd_labels {
+                                draw_badge(
+                                    painter,
+                                    s1 + EguiVec2::new(8.0, 8.0),
+                                    &format!("{sym}={cmag:.1}N"),
+                                    col_comp,
+                                    pal,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1023,13 +1432,13 @@ fn draw_kinematic_vectors(
         if speed > 0.05 {
             let len_w = (speed * 0.35).clamp(0.35, 3.0);
             let end = origin + (b.vel / speed) * len_w;
-            let lbl = format!("v={:.2}m/s", speed);
+            let lbl = format!("v={speed:.2}m/s");
             draw_arrow(
                 painter,
                 cam.world_to_screen(origin, rect),
                 cam.world_to_screen(end, rect),
                 Color32::from_rgb(14, 165, 233),
-                2.0,
+                2.0_f32,
                 Some(&lbl),
                 pal,
             );
@@ -1039,18 +1448,41 @@ fn draw_kinematic_vectors(
             if amag > 0.08 {
                 let len_w = (amag * 0.22).clamp(0.35, 2.8);
                 let end = origin + (bt.accel / amag) * len_w;
-                let lbl = format!("a={:.2}m/s²", amag);
+                let lbl = format!("a={amag:.2}m/s²");
                 draw_arrow(
                     painter,
                     cam.world_to_screen(origin, rect),
                     cam.world_to_screen(end, rect),
                     Color32::from_rgb(236, 72, 153),
-                    2.0,
+                    2.0_f32,
                     Some(&lbl),
                     pal,
                 );
             }
         }
+    }
+}
+
+pub fn draw_dashed_line(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    dash_px: f32,
+    gap_px: f32,
+    stroke: Stroke,
+) {
+    let diff = b - a;
+    let len = diff.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = diff / len;
+    let step = (dash_px + gap_px).max(2.0);
+    let mut t = 0.0_f32;
+    while t < len {
+        let t1 = (t + dash_px).min(len);
+        painter.line_segment([a + dir * t, a + dir * t1], stroke);
+        t += step;
     }
 }
 
@@ -1088,9 +1520,9 @@ pub fn draw_badge(painter: &Painter, pos: Pos2, text: &str, col: Color32, pal: &
     let font = FontId::proportional(10.5);
     let galley = painter.layout_no_wrap(text.to_string(), font, col);
     let size = galley.size();
-    let bg_rect = Rect::from_center_size(pos, size + EguiVec2::new(6.0, 3.0));
-    painter.rect_filled(bg_rect, 3.0, pal.label_bg);
-    painter.galley(bg_rect.min + EguiVec2::new(3.0, 1.5), galley, col);
+    let bg_rect = Rect::from_center_size(pos, size + EguiVec2::new(7.0, 3.5));
+    painter.rect_filled(bg_rect, 4.0_f32, pal.label_bg);
+    painter.galley(bg_rect.min + EguiVec2::new(3.5, 1.75), galley, col);
 }
 
 /// Preview helper for an in-progress cable being routed over pulleys.

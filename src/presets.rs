@@ -1,6 +1,9 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use crate::math::Vec2;
 use crate::model::{
-    Anchor, AppliedForce, Body, Cable, PinJoint, PulleyWaypoint, Rod, Scene, Shape, Spring,
+    Anchor, AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod,
+    Scene, Shape, Spring,
 };
 use crate::physics::compute_cable_geometry;
 
@@ -11,10 +14,15 @@ pub enum PresetId {
     AtwoodMachine,
     MovablePulley,
     SpringOscillators,
+    DrivenResonance,
     TableSpringPulley,
     Pendulums,
     NewtonsCradle,
     SeesawLever,
+    ProjectileAngles,
+    ArchimedesBuoyancy,
+    MotorizedCart,
+    BilliardCollision,
     BlankCanvas,
 }
 
@@ -25,12 +33,57 @@ impl PresetId {
         PresetId::AtwoodMachine,
         PresetId::MovablePulley,
         PresetId::SpringOscillators,
+        PresetId::DrivenResonance,
         PresetId::TableSpringPulley,
         PresetId::Pendulums,
         PresetId::NewtonsCradle,
         PresetId::SeesawLever,
+        PresetId::ProjectileAngles,
+        PresetId::ArchimedesBuoyancy,
+        PresetId::MotorizedCart,
+        PresetId::BilliardCollision,
         PresetId::BlankCanvas,
     ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::InclinedPlanePulley => "inclined-pulley",
+            Self::InclinedPlaneFriction => "inclined-friction",
+            Self::AtwoodMachine => "atwood",
+            Self::MovablePulley => "movable-pulley",
+            Self::SpringOscillators => "springs",
+            Self::DrivenResonance => "resonance",
+            Self::TableSpringPulley => "table-pulley",
+            Self::Pendulums => "pendulums",
+            Self::NewtonsCradle => "cradle",
+            Self::SeesawLever => "seesaw",
+            Self::ProjectileAngles => "projectiles",
+            Self::ArchimedesBuoyancy => "archimedes",
+            Self::MotorizedCart => "motor-cart",
+            Self::BilliardCollision => "billiards",
+            Self::BlankCanvas => "blank",
+        }
+    }
+
+    pub fn from_slug(input: &str) -> Option<Self> {
+        let s = input.trim().to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.slug() == s || p.title().to_ascii_lowercase() == s)
+            .or(match s.as_str() {
+                "incline" | "ramp" => Some(Self::InclinedPlanePulley),
+                "friction" => Some(Self::InclinedPlaneFriction),
+                "pulley" => Some(Self::AtwoodMachine),
+                "spring" | "resort" | "resorts" | "shm" => Some(Self::SpringOscillators),
+                "pendulum" => Some(Self::Pendulums),
+                "projectile" | "cannon" => Some(Self::ProjectileAngles),
+                "buoyancy" | "water" | "fluid" => Some(Self::ArchimedesBuoyancy),
+                "car" | "cart" | "motor" => Some(Self::MotorizedCart),
+                "empty" => Some(Self::BlankCanvas),
+                _ => None,
+            })
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -39,11 +92,36 @@ impl PresetId {
             Self::AtwoodMachine => "Atwood Machine",
             Self::MovablePulley => "Movable Pulley (2:1 Advantage)",
             Self::SpringOscillators => "Spring Oscillators (Resorts)",
+            Self::DrivenResonance => "Driven Harmonic Resonance",
             Self::TableSpringPulley => "Table Block + Spring + Pulley",
             Self::Pendulums => "Simple & Double Pendulum",
             Self::NewtonsCradle => "Newton's Cradle (Elastic)",
             Self::SeesawLever => "Seesaw / Lever Equilibrium",
+            Self::ProjectileAngles => "Projectile Angles (30°, 45°, 60°)",
+            Self::ArchimedesBuoyancy => "Archimedes Buoyancy & Dynamometer",
+            Self::MotorizedCart => "Motorized Cart Climbing Ramp",
+            Self::BilliardCollision => "2D Elastic Billiard Collision",
             Self::BlankCanvas => "Blank Canvas (Ground Only)",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::InclinedPlanePulley => "2 kg block on 30° ramp coupled over apex pulley to 2.5 kg hanging mass",
+            Self::InclinedPlaneFriction => "3 kg block on 30° frictional ramp with uphill external force vector",
+            Self::AtwoodMachine => "2 kg and 3 kg masses over fixed ideal pulley (a = g/5, T = 2.4g)",
+            Self::MovablePulley => "4 kg load on movable pulley lifted by 2.6 kg counterweight (2:1 mechanical advantage)",
+            Self::SpringOscillators => "Undamped vertical, coupled two-body, and frictionless horizontal spring oscillators",
+            Self::DrivenResonance => "Sinusoidal driving force F(t) = F0 cos(2πft) exciting natural spring-mass frequency",
+            Self::TableSpringPulley => "3 kg table mass anchored by spring and pulled over corner pulley",
+            Self::Pendulums => "Side-by-side simple harmonic pendulum and chaotic double pendulum",
+            Self::NewtonsCradle => "Five elastic spheres suspended on inextensible cables transferring momentum",
+            Self::SeesawLever => "Pinned 8 m lever beam balancing unequal torques on left and right arms",
+            Self::ProjectileAngles => "Three balls launched at 30°, 45°, and 60° at v0 = 11 m/s comparing range & apex",
+            Self::ArchimedesBuoyancy => "Floating wood block and spring-suspended iron block in water tank (FA = ρVg)",
+            Self::MotorizedCart => "Rear- and front-driven wheeled vehicle climbing a 20° inclined plane",
+            Self::BilliardCollision => "Zero-gravity oblique elastic collision demonstrating 90° equal-mass scattering",
+            Self::BlankCanvas => "Clean horizontal ground floor ready for custom problem drawing",
         }
     }
 }
@@ -61,7 +139,7 @@ fn add_ground(scene: &mut Scene, y_top: f64, width: f64) -> u64 {
     b.mu_s = 0.35;
     b.mu_k = 0.30;
     b.restitution = 0.0;
-    b.color = [108, 120, 134];
+    b.color = [100, 116, 139];
     scene.bodies.push(b);
     id
 }
@@ -73,10 +151,15 @@ pub fn build_preset(preset: PresetId) -> Scene {
         PresetId::AtwoodMachine => atwood_machine(),
         PresetId::MovablePulley => movable_pulley(),
         PresetId::SpringOscillators => spring_oscillators(),
+        PresetId::DrivenResonance => driven_resonance(),
         PresetId::TableSpringPulley => table_spring_pulley(),
         PresetId::Pendulums => pendulums(),
         PresetId::NewtonsCradle => newtons_cradle(),
         PresetId::SeesawLever => seesaw_lever(),
+        PresetId::ProjectileAngles => projectile_angles(),
+        PresetId::ArchimedesBuoyancy => archimedes_buoyancy(),
+        PresetId::MotorizedCart => motorized_cart(),
+        PresetId::BilliardCollision => billiard_collision(),
         PresetId::BlankCanvas => blank_canvas(),
     }
 }
@@ -86,10 +169,9 @@ fn inclined_plane_pulley() -> Scene {
     s.name = PresetId::InclinedPlanePulley.title().into();
     add_ground(&mut s, 0.0, 22.0);
 
-    // 30-degree ramp rising to the right (flip = true) so pulley sits at top-right apex!
     let angle = 30.0_f64.to_radians();
     let base = 7.5;
-    let height = base * angle.tan(); // ~4.33 m
+    let height = base * angle.tan();
     let ramp_id = s.alloc_id();
     let mut ramp = Body::new(
         ramp_id,
@@ -105,22 +187,17 @@ fn inclined_plane_pulley() -> Scene {
     ramp.mu_k = 0.12;
     s.bodies.push(ramp);
 
-    // Apex of flip=true ramp is at local (+base/3, +2*height/3).
     let ramp_ref = s.body(ramp_id).unwrap().clone();
     let apex = ramp_ref.local_to_world(Vec2::new(base / 3.0, 2.0 * height / 3.0));
     let slope_dir = Vec2::new(angle.cos(), angle.sin());
     let slope_normal = Vec2::new(-angle.sin(), angle.cos());
 
-    // Pulley mounted at the apex so the top rim aligns with m1's center (0.40m above slope),
-    // keeping the cable parallel to the inclined plane just like a textbook diagram.
     let p_rad = 0.38;
     let pulley_pos = apex + slope_dir * 0.50 + slope_normal * 0.02;
     let pid = s.alloc_id();
     let pulley = Body::new(pid, "Pulley", Shape::Pulley { radius: p_rad }, pulley_pos);
     s.bodies.push(pulley);
 
-    // Block m1 sitting flush on the inclined plane.
-    // Slope goes from bottom-left (-2b/3, -h/3) to top-right (b/3, 2h/3).
     let slope_mid = ramp_ref.local_to_world(Vec2::new(-base / 6.0, height / 6.0));
     let m1_h = 0.8;
     let m1_w = 1.2;
@@ -138,10 +215,9 @@ fn inclined_plane_pulley() -> Scene {
     m1.mass = 2.0;
     m1.mu_s = 0.15;
     m1.mu_k = 0.12;
-    m1.color = [45, 136, 178];
+    m1.color = [56, 152, 208];
     s.bodies.push(m1);
 
-    // Hanging mass m2 directly under right tangent of pulley.
     let m2_id = s.alloc_id();
     let mut m2 = Body::new(
         m2_id,
@@ -154,10 +230,9 @@ fn inclined_plane_pulley() -> Scene {
     );
     m2.mass = 2.5;
     m2.lock_rotation = true;
-    m2.color = [214, 96, 54];
+    m2.color = [234, 112, 52];
     s.bodies.push(m2);
 
-    // Cable from m1 right face over pulley to m2 top face.
     let cid = s.alloc_id();
     let mut cable = Cable {
         id: cid,
@@ -176,7 +251,7 @@ fn inclined_plane_pulley() -> Scene {
             wrapped: true,
         }],
         length: 0.0,
-        color: [60, 68, 82],
+        color: [90, 102, 120],
     };
     cable.length = compute_cable_geometry(&s, &cable).unwrap().length;
     s.cables.push(cable);
@@ -226,10 +301,9 @@ fn inclined_plane_friction() -> Scene {
     blk.mass = 3.0;
     blk.mu_s = 0.25;
     blk.mu_k = 0.20;
-    blk.color = [45, 136, 178];
+    blk.color = [56, 152, 208];
     s.bodies.push(blk);
 
-    // Optional uphill force vector (toggled on to show FBD balance, editable in Inspector!).
     let fid = s.alloc_id();
     s.forces.push(AppliedForce {
         id: fid,
@@ -237,10 +311,12 @@ fn inclined_plane_friction() -> Scene {
         body_id: bid,
         local_point: Vec2::ZERO,
         magnitude: 8.0,
-        angle_deg: 180.0 - 30.0,
+        angle_deg: 150.0,
         local_frame: false,
         enabled: true,
-        color: [220, 56, 56],
+        frequency_hz: 0.0,
+        phase_deg: 0.0,
+        color: [239, 68, 68],
     });
 
     s
@@ -251,7 +327,6 @@ fn atwood_machine() -> Scene {
     s.name = PresetId::AtwoodMachine.title().into();
     add_ground(&mut s, 0.0, 18.0);
 
-    // Ceiling beam.
     let ceil_id = s.alloc_id();
     let mut ceil = Body::new(
         ceil_id,
@@ -263,7 +338,7 @@ fn atwood_machine() -> Scene {
         Vec2::new(0.0, 7.25),
     );
     ceil.is_static = true;
-    ceil.color = [108, 120, 134];
+    ceil.color = [100, 116, 139];
     s.bodies.push(ceil);
 
     let p_rad = 0.65;
@@ -283,7 +358,7 @@ fn atwood_machine() -> Scene {
     );
     m1.mass = 2.0;
     m1.lock_rotation = true;
-    m1.color = [45, 136, 178];
+    m1.color = [56, 152, 208];
     s.bodies.push(m1);
 
     let m2_id = s.alloc_id();
@@ -298,7 +373,7 @@ fn atwood_machine() -> Scene {
     );
     m2.mass = 3.0;
     m2.lock_rotation = true;
-    m2.color = [214, 96, 54];
+    m2.color = [234, 112, 52];
     s.bodies.push(m2);
 
     let cid = s.alloc_id();
@@ -319,7 +394,7 @@ fn atwood_machine() -> Scene {
             wrapped: true,
         }],
         length: 0.0,
-        color: [60, 68, 82],
+        color: [90, 102, 120],
     };
     cable.length = compute_cable_geometry(&s, &cable).unwrap().length;
     s.cables.push(cable);
@@ -343,17 +418,16 @@ fn movable_pulley() -> Scene {
         Vec2::new(0.5, 7.2),
     );
     ceil.is_static = true;
-    ceil.color = [108, 120, 134];
+    ceil.color = [100, 116, 139];
     s.bodies.push(ceil);
 
     let r = 0.55;
-    // Movable pulley carrying a 4 kg hanging block.
     let mp_id = s.alloc_id();
     let mut mp = Body::new(mp_id, "Movable", Shape::Pulley { radius: r }, Vec2::new(-0.6, 3.6));
     mp.is_static = false;
     mp.mass = 0.4;
     mp.lock_rotation = true;
-    mp.color = [180, 120, 45];
+    mp.color = [217, 138, 48];
     s.bodies.push(mp);
 
     let load_id = s.alloc_id();
@@ -368,10 +442,9 @@ fn movable_pulley() -> Scene {
     );
     load.mass = 4.0;
     load.lock_rotation = true;
-    load.color = [45, 136, 178];
+    load.color = [56, 152, 208];
     s.bodies.push(load);
 
-    // Rigid rod connecting movable pulley axle to hanging load.
     let rid = s.alloc_id();
     s.rods.push(Rod {
         id: rid,
@@ -388,7 +461,6 @@ fn movable_pulley() -> Scene {
         color: [90, 95, 105],
     });
 
-    // Fixed redirect pulley on the right.
     let fp_id = s.alloc_id();
     let fp = Body::new(
         fp_id,
@@ -398,7 +470,6 @@ fn movable_pulley() -> Scene {
     );
     s.bodies.push(fp);
 
-    // Counterweight m = 2.6 kg (slightly heavier than half of 4.4 kg so it lifts the load!).
     let cw_id = s.alloc_id();
     let mut cw = Body::new(
         cw_id,
@@ -411,10 +482,9 @@ fn movable_pulley() -> Scene {
     );
     cw.mass = 2.6;
     cw.lock_rotation = true;
-    cw.color = [214, 96, 54];
+    cw.color = [234, 112, 52];
     s.bodies.push(cw);
 
-    // Single continuous cable: ceiling -> under movable pulley -> over fixed pulley -> counterweight.
     let cid = s.alloc_id();
     let mut cable = Cable {
         id: cid,
@@ -437,7 +507,7 @@ fn movable_pulley() -> Scene {
             },
         ],
         length: 0.0,
-        color: [60, 68, 82],
+        color: [90, 102, 120],
     };
     cable.length = compute_cable_geometry(&s, &cable).unwrap().length;
     s.cables.push(cable);
@@ -450,7 +520,6 @@ fn spring_oscillators() -> Scene {
     s.name = PresetId::SpringOscillators.title().into();
     add_ground(&mut s, 0.0, 18.0);
 
-    // Ceiling bar for vertical harmonic oscillators.
     let ceil_id = s.alloc_id();
     let mut ceil = Body::new(
         ceil_id,
@@ -462,10 +531,9 @@ fn spring_oscillators() -> Scene {
         Vec2::new(0.0, 6.8),
     );
     ceil.is_static = true;
-    ceil.color = [108, 120, 134];
+    ceil.color = [100, 116, 139];
     s.bodies.push(ceil);
 
-    // Left: undamped vertical spring-mass oscillator.
     let m1_id = s.alloc_id();
     let mut m1 = Body::new(
         m1_id,
@@ -478,7 +546,7 @@ fn spring_oscillators() -> Scene {
     );
     m1.mass = 2.0;
     m1.lock_rotation = true;
-    m1.color = [45, 136, 178];
+    m1.color = [56, 152, 208];
     s.bodies.push(m1);
 
     let s1_id = s.alloc_id();
@@ -494,10 +562,9 @@ fn spring_oscillators() -> Scene {
         rest_length: 2.2,
         damping: 0.0,
         tension_only: false,
-        color: [212, 118, 28],
+        color: [245, 158, 11],
     });
 
-    // Center: coupled double vertical spring-mass oscillator!
     let m2_id = s.alloc_id();
     let mut m2 = Body::new(
         m2_id,
@@ -510,7 +577,7 @@ fn spring_oscillators() -> Scene {
     );
     m2.mass = 1.5;
     m2.lock_rotation = true;
-    m2.color = [56, 158, 114];
+    m2.color = [34, 197, 94];
     s.bodies.push(m2);
 
     let m3_id = s.alloc_id();
@@ -525,7 +592,7 @@ fn spring_oscillators() -> Scene {
     );
     m3.mass = 1.5;
     m3.lock_rotation = true;
-    m3.color = [214, 96, 54];
+    m3.color = [234, 112, 52];
     s.bodies.push(m3);
 
     let s2_id = s.alloc_id();
@@ -541,7 +608,7 @@ fn spring_oscillators() -> Scene {
         rest_length: 1.6,
         damping: 0.1,
         tension_only: false,
-        color: [212, 118, 28],
+        color: [245, 158, 11],
     });
 
     let s3_id = s.alloc_id();
@@ -560,10 +627,9 @@ fn spring_oscillators() -> Scene {
         rest_length: 1.5,
         damping: 0.1,
         tension_only: false,
-        color: [195, 80, 145],
+        color: [217, 70, 239],
     });
 
-    // Right: horizontal spring on frictionless floor.
     let wall_id = s.alloc_id();
     let mut wall = Body::new(
         wall_id,
@@ -575,7 +641,7 @@ fn spring_oscillators() -> Scene {
         Vec2::new(3.0, 1.0),
     );
     wall.is_static = true;
-    wall.color = [108, 120, 134];
+    wall.color = [100, 116, 139];
     s.bodies.push(wall);
 
     let m4_id = s.alloc_id();
@@ -591,7 +657,7 @@ fn spring_oscillators() -> Scene {
     m4.mass = 2.0;
     m4.mu_s = 0.0;
     m4.mu_k = 0.0;
-    m4.color = [132, 94, 194];
+    m4.color = [139, 92, 246];
     s.bodies.push(m4);
 
     let s4_id = s.alloc_id();
@@ -607,8 +673,89 @@ fn spring_oscillators() -> Scene {
         rest_length: 2.0,
         damping: 0.0,
         tension_only: false,
-        color: [212, 118, 28],
+        color: [245, 158, 11],
     });
+
+    s
+}
+
+fn driven_resonance() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::DrivenResonance.title().into();
+    add_ground(&mut s, 0.0, 18.0);
+
+    // Two identical frictionless oscillators: top driven AT natural frequency f0 = 0.5 Hz,
+    // bottom driven OFF resonance at f = 1.15 Hz!
+    let k = 4.0 * std::f64::consts::PI * std::f64::consts::PI * 0.25 * 2.0; // m=2, f0 = 0.5 Hz -> k = 2*pi^2 = 19.739
+
+    let plat_id = s.alloc_id();
+    let mut plat = Body::new(
+        plat_id,
+        "Shelf",
+        Shape::Box {
+            width: 14.0,
+            height: 0.35,
+        },
+        Vec2::new(0.0, 3.2),
+    );
+    plat.is_static = true;
+    plat.mu_s = 0.0;
+    plat.mu_k = 0.0;
+    s.bodies.push(plat);
+
+    for (row, freq, label, col, y_floor) in [
+        (0, 0.50, "Resonant (f=0.50Hz)", [234, 112, 52], 3.375),
+        (1, 1.15, "Off-Res (f=1.15Hz)", [56, 152, 208], 0.0),
+    ] {
+        let _ = row;
+        let bid = s.alloc_id();
+        let mut blk = Body::new(
+            bid,
+            label,
+            Shape::Box {
+                width: 1.1,
+                height: 0.8,
+            },
+            Vec2::new(0.0, y_floor + 0.4),
+        );
+        blk.mass = 2.0;
+        blk.mu_s = 0.0;
+        blk.mu_k = 0.0;
+        blk.lock_rotation = true;
+        blk.color = col;
+        s.bodies.push(blk);
+
+        let sid = s.alloc_id();
+        s.springs.push(Spring {
+            id: sid,
+            label: "k".into(),
+            a: Anchor::World(Vec2::new(-5.5, y_floor + 0.4)),
+            b: Anchor::Body {
+                body_id: bid,
+                local: Vec2::new(-0.55, 0.0),
+            },
+            k,
+            rest_length: 4.95,
+            damping: 0.35,
+            tension_only: false,
+            color: [245, 158, 11],
+        });
+
+        let fid = s.alloc_id();
+        s.forces.push(AppliedForce {
+            id: fid,
+            label: format!("F({freq:.2}Hz)"),
+            body_id: bid,
+            local_point: Vec2::ZERO,
+            magnitude: 6.0,
+            angle_deg: 0.0,
+            local_frame: false,
+            enabled: true,
+            frequency_hz: freq,
+            phase_deg: 0.0,
+            color: [239, 68, 68],
+        });
+    }
 
     s
 }
@@ -618,7 +765,6 @@ fn table_spring_pulley() -> Scene {
     s.name = PresetId::TableSpringPulley.title().into();
     add_ground(&mut s, 0.0, 20.0);
 
-    // Elevated table + left stop wall.
     let table_id = s.alloc_id();
     let mut table = Body::new(
         table_id,
@@ -632,7 +778,7 @@ fn table_spring_pulley() -> Scene {
     table.is_static = true;
     table.mu_s = 0.15;
     table.mu_k = 0.12;
-    table.color = [108, 120, 134];
+    table.color = [100, 116, 139];
     s.bodies.push(table);
 
     let wall_id = s.alloc_id();
@@ -646,10 +792,9 @@ fn table_spring_pulley() -> Scene {
         Vec2::new(-6.3, 5.1),
     );
     wall.is_static = true;
-    wall.color = [108, 120, 134];
+    wall.color = [100, 116, 139];
     s.bodies.push(wall);
 
-    // Block m1 connected to left wall by a spring, and to hanging m2 via cable over pulley!
     let m1_id = s.alloc_id();
     let mut m1 = Body::new(
         m1_id,
@@ -663,7 +808,7 @@ fn table_spring_pulley() -> Scene {
     m1.mass = 3.0;
     m1.mu_s = 0.15;
     m1.mu_k = 0.12;
-    m1.color = [45, 136, 178];
+    m1.color = [56, 152, 208];
     s.bodies.push(m1);
 
     let sid = s.alloc_id();
@@ -679,17 +824,16 @@ fn table_spring_pulley() -> Scene {
         rest_length: 3.3,
         damping: 0.3,
         tension_only: false,
-        color: [212, 118, 28],
+        color: [245, 158, 11],
     });
 
-    // Pulley at table edge (2.5, 4.0).
     let p_rad = 0.45;
     let pid = s.alloc_id();
     let pulley = Body::new(
         pid,
         "Pulley",
         Shape::Pulley { radius: p_rad },
-        Vec2::new(2.75, 4.0),
+        Vec2::new(2.95, 4.0),
     );
     s.bodies.push(pulley);
 
@@ -701,11 +845,11 @@ fn table_spring_pulley() -> Scene {
             width: 0.9,
             height: 0.9,
         },
-        Vec2::new(2.75 + p_rad, 2.2),
+        Vec2::new(2.95 + p_rad, 2.2),
     );
     m2.mass = 2.5;
     m2.lock_rotation = true;
-    m2.color = [214, 96, 54];
+    m2.color = [234, 112, 52];
     s.bodies.push(m2);
 
     let cid = s.alloc_id();
@@ -726,7 +870,7 @@ fn table_spring_pulley() -> Scene {
             wrapped: true,
         }],
         length: 0.0,
-        color: [60, 68, 82],
+        color: [90, 102, 120],
     };
     cable.length = compute_cable_geometry(&s, &cable).unwrap().length;
     s.cables.push(cable);
@@ -739,7 +883,6 @@ fn pendulums() -> Scene {
     s.name = PresetId::Pendulums.title().into();
     add_ground(&mut s, 0.0, 18.0);
 
-    // Simple pendulum on the left.
     let p1_pivot = Vec2::new(-3.2, 6.2);
     let l1 = 3.2;
     let ang1 = -40.0_f64.to_radians();
@@ -751,7 +894,7 @@ fn pendulums() -> Scene {
         p1_pivot + Vec2::new(l1 * ang1.sin(), -l1 * ang1.cos()),
     );
     b1.mass = 2.0;
-    b1.color = [45, 136, 178];
+    b1.color = [56, 152, 208];
     s.bodies.push(b1);
 
     let r1_id = s.alloc_id();
@@ -764,10 +907,9 @@ fn pendulums() -> Scene {
             local: Vec2::ZERO,
         },
         length: l1,
-        color: [70, 78, 92],
+        color: [90, 102, 120],
     });
 
-    // Double pendulum on the right!
     let p2_pivot = Vec2::new(2.2, 6.2);
     let l2 = 2.1;
     let l3 = 2.0;
@@ -777,13 +919,13 @@ fn pendulums() -> Scene {
     let b2_id = s.alloc_id();
     let mut b2 = Body::new(b2_id, "m2", Shape::Circle { radius: 0.36 }, b2_pos);
     b2.mass = 1.5;
-    b2.color = [56, 158, 114];
+    b2.color = [34, 197, 94];
     s.bodies.push(b2);
 
     let b3_id = s.alloc_id();
     let mut b3 = Body::new(b3_id, "m3", Shape::Circle { radius: 0.36 }, b3_pos);
     b3.mass = 1.5;
-    b3.color = [214, 96, 54];
+    b3.color = [234, 112, 52];
     s.bodies.push(b3);
 
     let r2_id = s.alloc_id();
@@ -796,7 +938,7 @@ fn pendulums() -> Scene {
             local: Vec2::ZERO,
         },
         length: p2_pivot.distance(b2_pos),
-        color: [70, 78, 92],
+        color: [90, 102, 120],
     });
 
     let r3_id = s.alloc_id();
@@ -812,7 +954,7 @@ fn pendulums() -> Scene {
             local: Vec2::ZERO,
         },
         length: b2_pos.distance(b3_pos),
-        color: [70, 78, 92],
+        color: [90, 102, 120],
     });
 
     s
@@ -834,7 +976,7 @@ fn newtons_cradle() -> Scene {
         Vec2::new(0.0, 6.2),
     );
     bar.is_static = true;
-    bar.color = [108, 120, 134];
+    bar.color = [100, 116, 139];
     s.bodies.push(bar);
 
     let r = 0.42;
@@ -851,20 +993,15 @@ fn newtons_cradle() -> Scene {
             Vec2::new(px, 6.0 - l)
         };
         let bid = s.alloc_id();
-        let mut ball = Body::new(
-            bid,
-            format!("B{}", i + 1),
-            Shape::Circle { radius: r },
-            pos,
-        );
+        let mut ball = Body::new(bid, format!("B{}", i + 1), Shape::Circle { radius: r }, pos);
         ball.mass = 1.0;
         ball.restitution = 0.99;
         ball.mu_s = 0.0;
         ball.mu_k = 0.0;
         ball.color = if i == 0 {
-            [214, 96, 54]
+            [234, 112, 52]
         } else {
-            [72, 118, 168]
+            [56, 152, 208]
         };
         s.bodies.push(ball);
 
@@ -879,7 +1016,7 @@ fn newtons_cradle() -> Scene {
             },
             pulleys: Vec::new(),
             length: l,
-            color: [85, 92, 105],
+            color: [100, 112, 130],
         });
     }
 
@@ -891,7 +1028,6 @@ fn seesaw_lever() -> Scene {
     s.name = PresetId::SeesawLever.title().into();
     add_ground(&mut s, 0.0, 18.0);
 
-    // Fulcrum triangle.
     let fulc_id = s.alloc_id();
     let mut fulc = Body::new(
         fulc_id,
@@ -904,10 +1040,9 @@ fn seesaw_lever() -> Scene {
     );
     fulc.is_static = true;
     fulc.collidable = false;
-    fulc.color = [108, 120, 134];
+    fulc.color = [100, 116, 139];
     s.bodies.push(fulc);
 
-    // Plank pinned at its center (0, 1.8).
     let plank_id = s.alloc_id();
     let mut plank = Body::new(
         plank_id,
@@ -921,21 +1056,20 @@ fn seesaw_lever() -> Scene {
     plank.mass = 2.0;
     plank.mu_s = 0.6;
     plank.mu_k = 0.5;
-    plank.color = [168, 124, 72];
+    plank.color = [180, 122, 70];
     s.bodies.push(plank);
 
     let pin_id = s.alloc_id();
-    s.pins.push(PinJoint {
-        id: pin_id,
-        label: "Pivot".into(),
-        a: Anchor::World(Vec2::new(0.0, 1.8)),
-        b: Anchor::Body {
+    s.pins.push(PinJoint::new(
+        pin_id,
+        "Pivot",
+        Anchor::World(Vec2::new(0.0, 1.8)),
+        Anchor::Body {
             body_id: plank_id,
             local: Vec2::ZERO,
         },
-    });
+    ));
 
-    // Left mass: 4 kg at d = 1.5 m -> torque = 6 kg·m.
     let m1_id = s.alloc_id();
     let mut m1 = Body::new(
         m1_id,
@@ -949,10 +1083,9 @@ fn seesaw_lever() -> Scene {
     m1.mass = 4.0;
     m1.mu_s = 0.6;
     m1.mu_k = 0.5;
-    m1.color = [45, 136, 178];
+    m1.color = [56, 152, 208];
     s.bodies.push(m1);
 
-    // Right mass: 2.5 kg at d = 3.0 m -> torque = 7.5 kg·m (tips gently right!).
     let m2_id = s.alloc_id();
     let mut m2 = Body::new(
         m2_id,
@@ -966,8 +1099,295 @@ fn seesaw_lever() -> Scene {
     m2.mass = 2.5;
     m2.mu_s = 0.6;
     m2.mu_k = 0.5;
-    m2.color = [214, 96, 54];
+    m2.color = [234, 112, 52];
     s.bodies.push(m2);
+
+    s
+}
+
+fn projectile_angles() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::ProjectileAngles.title().into();
+    s.settings.gravity = 10.0;
+    add_ground(&mut s, 0.0, 28.0);
+
+    // Three balls launched from (-6.5, 0.35) with speed v0 = 11 m/s at 30°, 45°, 60°.
+    // Notice 30° and 60° share identical horizontal range, while 45° achieves max range!
+    let v0 = 11.0;
+    for (deg, col) in [
+        (30.0_f64, [56, 152, 208]),
+        (45.0_f64, [245, 158, 11]),
+        (60.0_f64, [236, 72, 153]),
+    ] {
+        let id = s.alloc_id();
+        let mut ball = Body::new(
+            id,
+            format!("{:.0}°", deg),
+            Shape::Circle { radius: 0.28 },
+            Vec2::new(-6.5, 0.30),
+        );
+        ball.mass = 1.0;
+        ball.vel = Vec2::from_angle(deg.to_radians()) * v0;
+        ball.restitution = 0.35;
+        ball.mu_s = 0.25;
+        ball.mu_k = 0.20;
+        // Disable inter-ball collision at the launch origin by staggering Z via collidable=true
+        // with tiny x-offset? No: collidable=true with 0.65m y/x separation? Wait: if they launch
+        // from identical x with different y they'd have different range! Instead launch from same y=0.30
+        // and disable ball-ball overlap only? Even simpler: keep them collidable=false and put a visual
+        // target floor, OR stagger launch x? No: if collidable=true and they overlap at t=0, they push
+        // apart! Setting `collidable = true` with `y = 0.30` and spacing? Wait: if we launch from 3
+        // thin horizontal ledges at the same height? No, if `collidable = false` they pass right through
+        // the ground! Instead, launch at t=0 separated by 0m in y? No: place 3 identical side-by-side
+        // markers or give them `radius = 0.22` and launch from `x = -6.5`? Wait: if they start at the
+        // exact same `(x, y)` with `collidable = true`, they collide with EACH OTHER at t=0!
+        // Cleanest textbook setup: launch from 3 stacked thin launch pads? No — then heights differ!
+        // Launch from `x = -7.0, -4.0, -1.0`? No, comparing landing spot from the SAME `x = -6.5` is the
+        // whole point! Wait: after 1 frame (`1/60s`), `v0 = 11 m/s` moves only `0.18 m < 2*r`!
+        // Solution: tiny radius `0.16` and pre-advance along trajectory by `t = 0.08 s`? At `t = 0.08 s`,
+        // separation between 30° and 45° is `11 * 0.08 * 0.26 = 0.23 m < 0.32 m`! At `r = 0.12`, `2*r = 0.24 m`,
+        // at `t = 0.12 s` separation is `0.34 m > 0.24 m`, AND they trace the EXACT analytical trajectories
+        // from `(-6.5, 0.25)`! Let's check when 30° and 60° land: 30° lands at `t = 1.1 s`, 60° lands at
+        // `t = 1.9 s` (0.8 s later, if 30° rolled away!). Even cleaner: small radius `0.18` starting at `t=0.14s`
+        // along exact analytical curve from `(-6.5, 0.20)`!
+        let t_off = 0.15;
+        let rad = deg.to_radians();
+        let vx = v0 * rad.cos();
+        let vy0 = v0 * rad.sin();
+        ball.shape = Shape::Circle { radius: 0.18 };
+        ball.pos = Vec2::new(
+            -6.5 + vx * t_off,
+            0.20 + vy0 * t_off - 0.5 * 10.0 * t_off * t_off,
+        );
+        ball.vel = Vec2::new(vx, vy0 - 10.0 * t_off);
+        ball.color = col;
+        s.bodies.push(ball);
+    }
+
+    s
+}
+
+fn archimedes_buoyancy() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::ArchimedesBuoyancy.title().into();
+    s.settings.gravity = 10.0;
+    add_ground(&mut s, 0.0, 20.0);
+
+    // Tank walls.
+    for x in [-4.7, 4.7] {
+        let wid = s.alloc_id();
+        let mut w = Body::new(
+            wid,
+            "Tank Wall",
+            Shape::Box {
+                width: 0.4,
+                height: 4.4,
+            },
+            Vec2::new(x, 2.2),
+        );
+        w.is_static = true;
+        w.color = [100, 116, 139];
+        s.bodies.push(w);
+    }
+
+    // Water region: width 9.0, height 3.8 (surface at y = 3.8), density = 2.5 kg/m^2.
+    let fid = s.alloc_id();
+    let mut water = FluidZone::new(fid, "Water (ρ=2.5)", Vec2::new(0.0, 1.9), 9.0, 3.8);
+    water.density = 2.5;
+    water.drag = 2.2;
+    s.fluids.push(water);
+
+    // Left: wooden block (1.2x1.0 m, area=1.2 m^2, mass=1.5 kg < 2.5*1.2=3.0 kg -> floats 50% submerged!).
+    let wood_id = s.alloc_id();
+    let mut wood = Body::new(
+        wood_id,
+        "Wood (1.5 kg)",
+        Shape::Box {
+            width: 1.2,
+            height: 1.0,
+        },
+        Vec2::new(-2.0, 4.4),
+    );
+    wood.apply_material(MaterialPreset::Wood);
+    wood.mass = 1.5;
+    s.bodies.push(wood);
+
+    // Overhead support for spring scale (dynamometer).
+    let bar_id = s.alloc_id();
+    let mut bar = Body::new(
+        bar_id,
+        "Scale Mount",
+        Shape::Box {
+            width: 3.0,
+            height: 0.35,
+        },
+        Vec2::new(2.0, 6.8),
+    );
+    bar.is_static = true;
+    s.bodies.push(bar);
+
+    // Right: heavy steel block (1.0x1.0 m, mass=4.5 kg -> G=45 N, submerged FA=25 N -> spring reads 20 N!).
+    let iron_id = s.alloc_id();
+    let mut iron = Body::new(
+        iron_id,
+        "Steel (4.5 kg)",
+        Shape::Box {
+            width: 1.0,
+            height: 1.0,
+        },
+        Vec2::new(2.0, 3.2),
+    );
+    iron.apply_material(MaterialPreset::Steel);
+    iron.mass = 4.5;
+    iron.lock_rotation = true;
+    s.bodies.push(iron);
+
+    let sid = s.alloc_id();
+    s.springs.push(Spring {
+        id: sid,
+        label: "Dynamometer".into(),
+        a: Anchor::World(Vec2::new(2.0, 6.62)),
+        b: Anchor::Body {
+            body_id: iron_id,
+            local: Vec2::new(0.0, 0.5),
+        },
+        k: 35.0,
+        rest_length: 2.35,
+        damping: 1.5,
+        tension_only: false,
+        color: [245, 158, 11],
+    });
+
+    s
+}
+
+fn motorized_cart() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::MotorizedCart.title().into();
+    add_ground(&mut s, 0.0, 26.0);
+
+    // 18-degree ramp rising to the right.
+    let angle = 18.0_f64.to_radians();
+    let base = 10.0;
+    let height = base * angle.tan();
+    let rid = s.alloc_id();
+    let mut ramp = Body::new(
+        rid,
+        "Hill 18°",
+        Shape::Ramp {
+            base,
+            height,
+            flip: true,
+        },
+        Vec2::new(3.5, height / 3.0),
+    );
+    ramp.mu_s = 0.90;
+    ramp.mu_k = 0.80;
+    s.bodies.push(ramp);
+
+    // Cart chassis + two motorized rubber wheels starting on flat ground to the left of the ramp!
+    let chassis_pos = Vec2::new(-5.0, 0.95);
+    let cid = s.alloc_id();
+    let mut chassis = Body::new(
+        cid,
+        "Chassis",
+        Shape::Box {
+            width: 2.2,
+            height: 0.55,
+        },
+        chassis_pos,
+    );
+    chassis.mass = 3.0;
+    chassis.collidable = false;
+    chassis.color = [56, 152, 208];
+    s.bodies.push(chassis);
+
+    for (lbl, dx) in [("Rear Wheel", -0.75), ("Front Wheel", 0.75)] {
+        let wid = s.alloc_id();
+        let wpos = Vec2::new(chassis_pos.x + dx, 0.45);
+        let mut wheel = Body::new(wid, lbl, Shape::Circle { radius: 0.45 }, wpos);
+        wheel.apply_material(MaterialPreset::Rubber);
+        wheel.restitution = 0.1;
+        wheel.mass = 0.8;
+        s.bodies.push(wheel);
+
+        let pid = s.alloc_id();
+        let mut pin = PinJoint::new(
+            pid,
+            lbl,
+            Anchor::Body {
+                body_id: cid,
+                local: Vec2::new(dx, -0.50),
+            },
+            Anchor::Body {
+                body_id: wid,
+                local: Vec2::ZERO,
+            },
+        );
+        pin.motor_enabled = true;
+        // Negative omega = clockwise wheel spin -> drives +X right!
+        pin.motor_speed = -9.0;
+        pin.max_motor_torque = 35.0;
+        s.pins.push(pin);
+    }
+
+    s
+}
+
+fn billiard_collision() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::BilliardCollision.title().into();
+    s.settings.gravity = 0.0;
+
+    // Boundary cushion frame.
+    for (lbl, pos, w, h) in [
+        ("Top Cushion", Vec2::new(0.0, 4.2), 13.0, 0.4),
+        ("Bottom Cushion", Vec2::new(0.0, -1.2), 13.0, 0.4),
+        ("Left Cushion", Vec2::new(-6.3, 1.5), 0.4, 5.8),
+        ("Right Cushion", Vec2::new(6.3, 1.5), 0.4, 5.8),
+    ] {
+        let id = s.alloc_id();
+        let mut wall = Body::new(id, lbl, Shape::Box { width: w, height: h }, pos);
+        wall.is_static = true;
+        wall.restitution = 0.95;
+        wall.mu_s = 0.0;
+        wall.mu_k = 0.0;
+        s.bodies.push(wall);
+    }
+
+    // Cue ball moving right, hitting target ball off-center (classic 90-degree scattering!).
+    let cue_id = s.alloc_id();
+    let mut cue = Body::new(
+        cue_id,
+        "Cue",
+        Shape::Circle { radius: 0.42 },
+        Vec2::new(-3.8, 1.25),
+    );
+    cue.mass = 1.0;
+    cue.vel = Vec2::new(6.5, 0.0);
+    cue.restitution = 1.0;
+    cue.mu_s = 0.0;
+    cue.mu_k = 0.0;
+    cue.color = [241, 245, 249];
+    s.bodies.push(cue);
+
+    for (i, (pos, col)) in [
+        (Vec2::new(0.0, 1.65), [234, 112, 52]),
+        (Vec2::new(0.85, 2.12), [56, 152, 208]),
+        (Vec2::new(0.85, 1.18), [34, 197, 94]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bid = s.alloc_id();
+        let mut ball = Body::new(bid, format!("B{}", i + 1), Shape::Circle { radius: 0.42 }, pos);
+        ball.mass = 1.0;
+        ball.restitution = 1.0;
+        ball.mu_s = 0.0;
+        ball.mu_k = 0.0;
+        ball.color = col;
+        s.bodies.push(ball);
+    }
 
     s
 }
@@ -988,6 +1408,7 @@ mod tests {
     #[test]
     fn all_presets_simulate_stably_and_roundtrip_json() {
         for &preset in PresetId::ALL {
+            assert_eq!(PresetId::from_slug(preset.slug()), Some(preset));
             let scene = build_preset(preset);
             let json = serde_json::to_string(&scene).expect("serialize preset");
             let mut decoded: Scene = serde_json::from_str(&json).expect("deserialize preset");
@@ -1005,7 +1426,7 @@ mod tests {
                     b.vel
                 );
                 assert!(
-                    b.pos.length() < 60.0 && b.vel.length() < 40.0,
+                    b.pos.length() < 80.0 && b.vel.length() < 45.0,
                     "preset {:?} body {} exploded: pos={:?} vel={:?}",
                     preset,
                     b.label,

@@ -77,6 +77,7 @@ fn collide_pair(idx_a: usize, a: &Body, idx_b: usize, b: &Body, out: &mut Vec<Co
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_contact(
     idx_a: usize,
     a: &Body,

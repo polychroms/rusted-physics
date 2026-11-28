@@ -1,8 +1,11 @@
 pub mod app;
 pub mod canvas;
+pub mod cli;
 pub mod collision;
+pub mod export;
 pub mod math;
 pub mod model;
 pub mod physics;
 pub mod presets;
+pub mod theme;
 pub mod updater;

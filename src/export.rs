@@ -1,0 +1,525 @@
+use crate::math::Vec2;
+use crate::model::{Scene, Shape, SimTelemetry};
+use crate::physics::compute_cable_geometry;
+use std::fmt::Write;
+
+/// Exports telemetry history recorded in GUI/CLI into a clean CSV table.
+pub fn export_telemetry_csv(scene: &Scene, telemetry: &SimTelemetry) -> String {
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(
+        out,
+        "t_s,body_id,label,x_m,y_m,vx_ms,vy_ms,speed_ms,accel_ms2,Ek_J,Ep_J"
+    );
+    for b in &scene.bodies {
+        if b.is_static {
+            continue;
+        }
+        if let Some(hist) = telemetry.body_history.get(&b.id) {
+            let safe_lbl = b.label.replace(',', ";");
+            for s in hist {
+                let _ = writeln!(
+                    out,
+                    "{:.4},{},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5}",
+                    s.t, b.id, safe_lbl, s.x, s.y, s.vx, s.vy, s.speed, s.accel, s.ek, s.ep
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Formats a human-readable scientific report of the current scene & telemetry for CLI output.
+pub fn format_cli_report(scene: &Scene, telemetry: &SimTelemetry) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "=== Rusted Physics Report: {} (t = {:.3} s) ===",
+        scene.name, telemetry.sim_time
+    );
+    let _ = writeln!(
+        out,
+        "World: g = {:.3} m/s², air_drag = {:.3} 1/s, substeps = {}",
+        scene.settings.gravity, scene.settings.air_drag, scene.settings.substeps
+    );
+    let e_tot = telemetry.total_energy();
+    let e_drift = telemetry
+        .initial_total_energy
+        .map(|e0| e_tot - e0)
+        .unwrap_or(0.0);
+    let _ = writeln!(
+        out,
+        "Energy: Ek = {:.3} J | Ep_grav = {:.3} J | Ep_spring = {:.3} J | E_tot = {:.3} J (ΔE = {:+.3} J)",
+        telemetry.total_ek, telemetry.total_ep_grav, telemetry.total_ep_elastic, e_tot, e_drift
+    );
+    let _ = writeln!(out, "\nDynamic Bodies:");
+    let _ = writeln!(
+        out,
+        "  {:<18} {:>8} {:>18} {:>18} {:>10} {:>10} {:>10}",
+        "Label", "Mass(kg)", "Pos (x,y) m", "Vel (vx,vy) m/s", "|a| m/s²", "|N| N", "|T| N"
+    );
+    for b in &scene.bodies {
+        if b.is_static {
+            continue;
+        }
+        let bt = telemetry.bodies.get(&b.id).cloned().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  {:<18} {:>8.2} ({:>7.3}, {:>7.3}) ({:>7.3}, {:>7.3}) {:>10.3} {:>10.2} {:>10.2}",
+            b.label,
+            b.mass,
+            b.pos.x,
+            b.pos.y,
+            b.vel.x,
+            b.vel.y,
+            bt.accel.length(),
+            bt.normal.length(),
+            bt.tension.length()
+        );
+    }
+
+    if !scene.cables.is_empty() {
+        let _ = writeln!(out, "\nCables:");
+        for c in &scene.cables {
+            if let Some(ct) = telemetry.cables.get(&c.id) {
+                let _ = writeln!(
+                    out,
+                    "  {:<12} L = {:.3} / {:.3} m | {} | Tension T = {:.3} N",
+                    c.label,
+                    ct.current_length,
+                    c.length,
+                    if ct.is_taut { "TAUT" } else { "SLACK" },
+                    ct.tension
+                );
+            }
+        }
+    }
+
+    if !scene.springs.is_empty() {
+        let _ = writeln!(out, "\nSprings (Resorts):");
+        for s in &scene.springs {
+            if let Some(st) = telemetry.springs.get(&s.id) {
+                let _ = writeln!(
+                    out,
+                    "  {:<12} k = {:.1} N/m | Δx = {:+.3} m | |Fe| = {:.3} N",
+                    s.label, s.k, st.extension, st.force_mag
+                );
+            }
+        }
+    }
+    out
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Exports a publication-grade standalone textbook SVG diagram of the scene & Free-Body Diagram.
+pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool) -> String {
+    let width_px = 1100.0_f64;
+    let height_px = 700.0_f64;
+
+    // Auto-frame scene bounds.
+    let mut min_x = -6.0_f64;
+    let mut max_x = 6.0_f64;
+    let mut min_y = -0.8_f64;
+    let mut max_y = 6.5_f64;
+    let mut has_focus = false;
+    for b in &scene.bodies {
+        let wide_floor = b.is_static
+            && matches!(b.shape, Shape::Box { width, height } if width > 14.0 && height < 2.0);
+        if wide_floor {
+            continue;
+        }
+        if !has_focus {
+            min_x = f64::INFINITY;
+            max_x = f64::NEG_INFINITY;
+            min_y = -0.6;
+            max_y = f64::NEG_INFINITY;
+            has_focus = true;
+        }
+        let r = b.shape.bounding_radius();
+        min_x = min_x.min(b.pos.x - r);
+        max_x = max_x.max(b.pos.x + r);
+        min_y = min_y.min(b.pos.y - r);
+        max_y = max_y.max(b.pos.y + r);
+    }
+    for fz in &scene.fluids {
+        let (fmin, fmax) = fz.bounds();
+        min_x = min_x.min(fmin.x);
+        max_x = max_x.max(fmax.x);
+        min_y = min_y.min(fmin.y);
+        max_y = max_y.max(fmax.y);
+    }
+
+    let pad_x = ((max_x - min_x) * 0.22).max(1.8);
+    let pad_y = ((max_y - min_y) * 0.24).max(1.6);
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let ppm = (width_px / ((max_x - min_x) + 2.0 * pad_x).max(2.0))
+        .min(height_px / ((max_y - min_y) + 2.0 * pad_y).max(2.0))
+        .clamp(28.0, 110.0);
+
+    let to_sx = |wx: f64| -> f64 { width_px * 0.5 + (wx - cx) * ppm };
+    let to_sy = |wy: f64| -> f64 { height_px * 0.5 - (wy - cy) * ppm };
+
+    let mut svg = String::with_capacity(16384);
+    let _ = writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.0} {h:.0}" width="{w:.0}" height="{h:.0}" font-family="Inter, system-ui, sans-serif">"#,
+        w = width_px,
+        h = height_px
+    );
+    let _ = writeln!(
+        svg,
+        r##"  <defs>
+    <pattern id="hatch" width="10" height="10" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#64748B" stroke-width="1.2" stroke-opacity="0.45"/>
+    </pattern>
+  </defs>"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"  <rect width="100%" height="100%" fill="#F8FAFC"/>"##
+    );
+
+    // Grid lines (1 m major).
+    let wx_min = (cx - width_px * 0.5 / ppm).floor() as i32;
+    let wx_max = (cx + width_px * 0.5 / ppm).ceil() as i32;
+    let wy_min = (cy - height_px * 0.5 / ppm).floor() as i32;
+    let wy_max = (cy + height_px * 0.5 / ppm).ceil() as i32;
+    let _ = writeln!(svg, r##"  <g stroke="#E2E8F0" stroke-width="1">"##);
+    for gx in wx_min..=wx_max {
+        let sx = to_sx(gx as f64);
+        let _ = writeln!(svg, r#"    <line x1="{sx:.1}" y1="0" x2="{sx:.1}" y2="{height_px:.0}"/>"#);
+    }
+    for gy in wy_min..=wy_max {
+        let sy = to_sy(gy as f64);
+        let _ = writeln!(svg, r#"    <line x1="0" y1="{sy:.1}" x2="{width_px:.0}" y2="{sy:.1}"/>"#);
+    }
+    let _ = writeln!(svg, "  </g>");
+
+    // Fluid zones.
+    for fz in &scene.fluids {
+        let (fmin, fmax) = fz.bounds();
+        let x = to_sx(fmin.x);
+        let y = to_sy(fmax.y);
+        let w = fz.width * ppm;
+        let h = fz.height * ppm;
+        let _ = writeln!(
+            svg,
+            r#"  <rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" fill="rgb({},{},{})" fill-opacity="0.22" stroke="rgb({},{},{})" stroke-width="1.8"/>"#,
+            fz.color[0], fz.color[1], fz.color[2], fz.color[0], fz.color[1], fz.color[2]
+        );
+    }
+
+    // Bodies.
+    for b in &scene.bodies {
+        let rgb = format!("rgb({},{},{})", b.color[0], b.color[1], b.color[2]);
+        match b.shape {
+            Shape::Box { .. } | Shape::Ramp { .. } => {
+                if let Some(verts) = b.world_polygon() {
+                    let pts: String = verts
+                        .iter()
+                        .map(|v| format!("{:.1},{:.1}", to_sx(v.x), to_sy(v.y)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if b.is_static {
+                        let _ = writeln!(
+                            svg,
+                            r##"  <polygon points="{pts}" fill="{rgb}" fill-opacity="0.18"/>"##
+                        );
+                        let _ = writeln!(
+                            svg,
+                            r##"  <polygon points="{pts}" fill="url(#hatch)" stroke="#1E293B" stroke-width="2"/>"##
+                        );
+                    } else {
+                        let _ = writeln!(
+                            svg,
+                            r##"  <polygon points="{pts}" fill="{rgb}" fill-opacity="0.88" stroke="#0F172A" stroke-width="2"/>"##
+                        );
+                        let _ = writeln!(
+                            svg,
+                            r##"  <text x="{:.1}" y="{:.1}" text-anchor="middle" dominant-baseline="central" fill="#FFFFFF" font-size="12" font-weight="600">{}</text>"##,
+                            to_sx(b.pos.x),
+                            to_sy(b.pos.y),
+                            xml_escape(&b.label)
+                        );
+                    }
+                    if let Shape::Ramp { base, height, flip } = b.shape {
+                        let alpha = height.atan2(base);
+                        let corner_local = if !flip {
+                            Vec2::new(2.0 * base / 3.0, -height / 3.0)
+                        } else {
+                            Vec2::new(-2.0 * base / 3.0, -height / 3.0)
+                        };
+                        let arc_r = (base.min(height) * 0.28).clamp(0.35, 1.1);
+                        let lbl_ang = if !flip {
+                            std::f64::consts::PI - alpha * 0.5
+                        } else {
+                            alpha * 0.5
+                        };
+                        let lw = b.local_to_world(corner_local + Vec2::from_angle(lbl_ang) * (arc_r + 0.45));
+                        let _ = writeln!(
+                            svg,
+                            r##"  <text x="{:.1}" y="{:.1}" text-anchor="middle" dominant-baseline="central" fill="#1E293B" font-size="12" font-weight="600">{:.0}°</text>"##,
+                            to_sx(lw.x),
+                            to_sy(lw.y),
+                            alpha.to_degrees()
+                        );
+                    }
+                }
+            }
+            Shape::Circle { radius } => {
+                let cx_s = to_sx(b.pos.x);
+                let cy_s = to_sy(b.pos.y);
+                let r_s = radius * ppm;
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{r_s:.1}" fill="{rgb}" fill-opacity="0.88" stroke="#0F172A" stroke-width="2"/>"##
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"  <text x="{cx_s:.1}" y="{cy_s:.1}" text-anchor="middle" dominant-baseline="central" fill="#FFFFFF" font-size="11" font-weight="600">{}</text>"##,
+                    xml_escape(&b.label)
+                );
+            }
+            Shape::Pulley { radius } => {
+                let cx_s = to_sx(b.pos.x);
+                let cy_s = to_sy(b.pos.y);
+                let r_s = radius * ppm;
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{r_s:.1}" fill="#CBD5E1" stroke="#1E293B" stroke-width="2"/>"##
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="4" fill="#0F172A"/>"##
+                );
+            }
+        }
+    }
+
+    // Cables.
+    for c in &scene.cables {
+        let pts = telemetry
+            .cables
+            .get(&c.id)
+            .map(|ct| ct.path_points.clone())
+            .or_else(|| compute_cable_geometry(scene, c).map(|g| g.path_points))
+            .unwrap_or_default();
+        if pts.len() >= 2 {
+            let poly: String = pts
+                .iter()
+                .map(|p| format!("{:.1},{:.1}", to_sx(p.x), to_sy(p.y)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(
+                svg,
+                r##"  <polyline points="{poly}" fill="none" stroke="#334155" stroke-width="2.3" stroke-linecap="round"/>"##
+            );
+        }
+    }
+
+    // Rods.
+    for r in &scene.rods {
+        if let (Some(pa), Some(pb)) = (scene.anchor_world(r.a), scene.anchor_world(r.b)) {
+            let _ = writeln!(
+                svg,
+                r##"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#1E293B" stroke-width="4" stroke-linecap="round"/>"##,
+                to_sx(pa.x),
+                to_sy(pa.y),
+                to_sx(pb.x),
+                to_sy(pb.y)
+            );
+        }
+    }
+
+    // Helical springs.
+    for s in &scene.springs {
+        if let (Some(pa), Some(pb)) = (scene.anchor_world(s.a), scene.anchor_world(s.b)) {
+            let ax = to_sx(pa.x);
+            let ay = to_sy(pa.y);
+            let bx = to_sx(pb.x);
+            let by = to_sy(pb.y);
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 4.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let px = -uy;
+                let py = ux;
+                let lead = (len * 0.14).clamp(6.0, 22.0);
+                let coil_len = (len - 2.0 * lead).max(4.0);
+                let mut pts = Vec::new();
+                pts.push(format!("{ax:.1},{ay:.1}"));
+                let sx0 = ax + ux * lead;
+                let sy0 = ay + uy * lead;
+                pts.push(format!("{sx0:.1},{sy0:.1}"));
+                for i in 1..16 {
+                    let t = i as f64 / 16.0;
+                    let side = if i % 2 == 1 { 8.0 } else { -8.0 };
+                    pts.push(format!(
+                        "{:.1},{:.1}",
+                        sx0 + ux * coil_len * t + px * side,
+                        sy0 + uy * coil_len * t + py * side
+                    ));
+                }
+                pts.push(format!("{:.1},{:.1}", bx - ux * lead, by - uy * lead));
+                pts.push(format!("{bx:.1},{by:.1}"));
+                let _ = writeln!(
+                    svg,
+                    r#"  <polyline points="{}" fill="none" stroke="rgb({},{},{})" stroke-width="2.2" stroke-linejoin="round"/>"#,
+                    pts.join(" "),
+                    s.color[0],
+                    s.color[1],
+                    s.color[2]
+                );
+            }
+        }
+    }
+
+    // SVG arrow helper.
+    let mut write_arrow = |x0: f64, y0: f64, x1: f64, y1: f64, color: &str, label: &str| {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 4.0 {
+            return;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let px = -uy;
+        let py = ux;
+        let hl = 11.0_f64.min(len * 0.45);
+        let hw = hl * 0.45;
+        let bx = x1 - ux * hl;
+        let by = y1 - uy * hl;
+        let _ = writeln!(
+            svg,
+            r#"  <line x1="{x0:.1}" y1="{y0:.1}" x2="{bx:.1}" y2="{by:.1}" stroke="{color}" stroke-width="2.5"/>"#
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <polygon points="{x1:.1},{y1:.1} {:.1},{:.1} {:.1},{:.1}" fill="{color}"/>"#,
+            bx + px * hw,
+            by + py * hw,
+            bx - px * hw,
+            by - py * hw
+        );
+        if !label.is_empty() {
+            let _ = writeln!(
+                svg,
+                r#"  <text x="{:.1}" y="{:.1}" fill="{color}" font-size="11" font-weight="700">{}</text>"#,
+                x1 + ux * 8.0 + px * 6.0,
+                y1 + uy * 8.0 + py * 6.0,
+                xml_escape(label)
+            );
+        }
+    };
+
+    // Applied forces.
+    for f in &scene.forces {
+        if let Some(b) = scene.body(f.body_id) {
+            let fv = f.world_vector_at(b, telemetry.sim_time);
+            let mag = fv.length();
+            if mag > 0.05 {
+                let start = b.local_to_world(f.local_point);
+                let px_len = (mag * 3.2).clamp(24.0, 150.0);
+                let end = start + (fv / mag) * (px_len / ppm);
+                write_arrow(
+                    to_sx(start.x),
+                    to_sy(start.y),
+                    to_sx(end.x),
+                    to_sy(end.y),
+                    "#DC2626",
+                    &format!("{}={:.1}N", f.label, mag),
+                );
+            }
+        }
+    }
+
+    // Free-Body Diagram vectors.
+    if show_fbd {
+        for b in &scene.bodies {
+            if b.is_static {
+                continue;
+            }
+            if let Some(bt) = telemetry.bodies.get(&b.id) {
+                let vectors = [
+                    ("G", bt.gravity, "#DC2626"),
+                    ("N", bt.normal, "#16A34A"),
+                    ("Ff", bt.friction, "#D97706"),
+                    ("T", bt.tension, "#7C3AED"),
+                    ("Fe", bt.elastic, "#C026D3"),
+                    ("FA", bt.buoyancy, "#0284C7"),
+                    ("R", bt.reaction, "#0D9488"),
+                ];
+                for (sym, v, col) in vectors {
+                    let mag = v.length();
+                    if mag < 0.08 {
+                        continue;
+                    }
+                    let px_len = (mag * 3.2).clamp(24.0, 160.0);
+                    let end = b.pos + (v / mag) * (px_len / ppm);
+                    write_arrow(
+                        to_sx(b.pos.x),
+                        to_sy(b.pos.y),
+                        to_sx(end.x),
+                        to_sy(end.y),
+                        col,
+                        &format!("{sym}={mag:.1}N"),
+                    );
+                }
+            }
+        }
+    }
+
+    // Title block in top-left corner.
+    let _ = writeln!(
+        svg,
+        r##"  <rect x="16" y="16" width="320" height="48" rx="8" fill="#FFFFFF" fill-opacity="0.92" stroke="#CBD5E1"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"  <text x="28" y="36" fill="#0F172A" font-size="14" font-weight="700">{}</text>"##,
+        xml_escape(&scene.name)
+    );
+    let _ = writeln!(
+        svg,
+        r##"  <text x="28" y="54" fill="#64748B" font-size="11">Rusted Physics · t = {:.2} s · g = {:.2} m/s²</text>"##,
+        telemetry.sim_time, scene.settings.gravity
+    );
+
+    let _ = writeln!(svg, "</svg>");
+    svg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physics::step_scene;
+    use crate::presets::{build_preset, PresetId};
+
+    #[test]
+    fn svg_and_csv_exports_produce_valid_content() {
+        let mut scene = build_preset(PresetId::ArchimedesBuoyancy);
+        let mut tel = SimTelemetry::default();
+        for _ in 0..30 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let svg = export_scene_svg(&scene, &tel, true);
+        assert!(svg.starts_with("<svg ") && svg.trim_end().ends_with("</svg>"));
+        assert!(svg.contains("Archimedes Buoyancy"));
+
+        let csv = export_telemetry_csv(&scene, &tel);
+        assert!(csv.lines().count() > 20);
+        assert!(csv.starts_with("t_s,body_id,label,"));
+
+        let rep = format_cli_report(&scene, &tel);
+        assert!(rep.contains("Rusted Physics Report"));
+    }
+}
