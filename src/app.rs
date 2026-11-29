@@ -6,12 +6,19 @@ use crate::canvas::{
 };
 use crate::export::{export_scene_svg, export_telemetry_csv};
 use crate::math::Vec2;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::encode_scene_for_path;
+#[cfg(target_arch = "wasm32")]
+use crate::model::encode_preset_file;
 use crate::model::{
-    l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid, polygon_is_convex,
-    polygon_self_intersects, polygon_signed_area, regular_polygon_vertices, star_polygon_vertices,
-    Anchor, AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod,
-    Scene, Shape, SimTelemetry, Spring,
+    decode_preset_file, l_shape_polygon_vertices,
+    normalize_polygon_ccw_and_centroid, polygon_is_convex, polygon_self_intersects,
+    polygon_signed_area, preset_filename, regular_polygon_vertices, star_polygon_vertices, Anchor,
+    AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene,
+    Shape, SimTelemetry, Spring,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::PRESET_FILE_EXT;
 use crate::physics::{compute_cable_geometry, compute_static_telemetry, step_scene};
 use crate::presets::{build_preset, PresetId};
 use crate::theme::{apply_studio_theme, paint_tool_icon, StudioTheme, ToolIconKind};
@@ -242,6 +249,7 @@ pub struct RustedPhysicsApp {
     poly_mode: PolyDrawMode,
     poly_static: bool,
     drag: DragState,
+    multi_touch_lock: bool,
     selection: Option<Selection>,
     measurement: Option<(Vec2, Vec2)>,
     context_menu: Option<(Pos2, u64)>,
@@ -336,6 +344,7 @@ impl RustedPhysicsApp {
             poly_mode: PolyDrawMode::FreeDraw,
             poly_static: false,
             drag: DragState::None,
+            multi_touch_lock: false,
             selection: None,
             measurement: None,
             context_menu: None,
@@ -436,12 +445,12 @@ impl RustedPhysicsApp {
     fn poll_updater(&mut self, ctx: &egui::Context) {
         if let Some(res) = crate::web::take_pending_upload() {
             match res {
-                Ok((name, text)) => match serde_json::from_str::<Scene>(&text) {
+                Ok((name, text)) => match decode_preset_file(&text) {
                     Ok(scene) => {
                         self.load_scene(scene);
                         self.set_status(format!("Loaded {name}"));
                     }
-                    Err(e) => self.set_status(format!("Invalid scene file: {e}")),
+                    Err(e) => self.set_status(format!("Invalid preset file: {e}")),
                 },
                 Err(e) => self.set_status(format!("Open error: {e}")),
             }
@@ -753,52 +762,60 @@ impl RustedPhysicsApp {
     }
 
     fn save_dialog(&mut self) {
+        let default_name = preset_filename(&self.scene);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Save Physics Problem")
-            .add_filter("Rusted Physics Scene JSON", &["json"])
-            .set_file_name("problem.json")
+        if let Some(picked) = rfd::FileDialog::new()
+            .set_title("Save Physics Preset")
+            .add_filter("Rusted Physics Preset (*.rphys)", &[PRESET_FILE_EXT])
+            .add_filter("Legacy Scene JSON (*.json)", &["json"])
+            .set_file_name(&default_name)
             .save_file()
         {
-            match serde_json::to_string_pretty(&self.scene) {
-                Ok(json) => match std::fs::write(&path, json) {
+            let path = if picked.extension().is_none() {
+                picked.with_extension(PRESET_FILE_EXT)
+            } else {
+                picked
+            };
+            match encode_scene_for_path(&self.scene, &path) {
+                Ok(data) => match std::fs::write(&path, data) {
                     Ok(()) => self.set_status(format!("Saved {}", path.display())),
                     Err(e) => self.set_status(format!("Save error: {e}")),
                 },
-                Err(e) => self.set_status(format!("Serialize error: {e}")),
+                Err(e) => self.set_status(e),
             }
         }
         #[cfg(target_arch = "wasm32")]
-        match serde_json::to_string_pretty(&self.scene) {
-            Ok(json) => match crate::web::save_text_file("problem.json", "application/json", &json)
-            {
-                Ok(msg) => self.set_status(msg),
-                Err(e) => self.set_status(format!("Save error: {e}")),
-            },
-            Err(e) => self.set_status(format!("Serialize error: {e}")),
+        match encode_preset_file(&self.scene) {
+            Ok(data) => {
+                match crate::web::save_text_file(&default_name, "application/octet-stream", &data) {
+                    Ok(msg) => self.set_status(msg),
+                    Err(e) => self.set_status(format!("Save error: {e}")),
+                }
+            }
+            Err(e) => self.set_status(e),
         }
     }
 
     fn load_dialog(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Open Physics Problem")
-            .add_filter("Rusted Physics Scene JSON", &["json"])
+            .set_title("Open Physics Preset")
+            .add_filter("Rusted Physics Presets (*.rphys, *.json)", &[PRESET_FILE_EXT, "json"])
             .pick_file()
         {
             match std::fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<Scene>(&text) {
+                Ok(text) => match decode_preset_file(&text) {
                     Ok(scene) => {
                         self.load_scene(scene);
                         self.set_status(format!("Loaded {}", path.display()));
                     }
-                    Err(e) => self.set_status(format!("Invalid scene file: {e}")),
+                    Err(e) => self.set_status(format!("Invalid preset file: {e}")),
                 },
                 Err(e) => self.set_status(format!("Read error: {e}")),
             }
         }
         #[cfg(target_arch = "wasm32")]
-        if let Err(e) = crate::web::trigger_json_upload() {
+        if let Err(e) = crate::web::trigger_preset_upload() {
             self.set_status(format!("Open error: {e}"));
         }
     }
@@ -981,10 +998,18 @@ impl RustedPhysicsApp {
                     {
                         self.load_scene(build_preset(PresetId::BlankCanvas));
                     }
-                    if ui.button("Open").on_hover_text("Open JSON scene (Ctrl+O)").clicked() {
+                    if ui
+                        .button("Open")
+                        .on_hover_text("Open saved preset (.rphys / .json) (Ctrl+O)")
+                        .clicked()
+                    {
                         self.load_dialog();
                     }
-                    if ui.button("Save").on_hover_text("Save JSON scene (Ctrl+S)").clicked() {
+                    if ui
+                        .button("Save")
+                        .on_hover_text("Save current scene as a .rphys preset (Ctrl+S)")
+                        .clicked()
+                    {
                         self.save_dialog();
                     }
                     if ui
@@ -3474,16 +3499,22 @@ impl RustedPhysicsApp {
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
 
-                let multi_touch = ui.input(|i| i.multi_touch());
+                let multi_touch = ui.input(|i| i.multi_touch()).filter(|mt| mt.num_touches >= 2);
                 if let Some(mt) = multi_touch {
-                    if rect.contains(mt.center_pos) {
-                        self.drag = DragState::None;
-                        self.camera.center.x -= mt.translation_delta.x as f64 / self.camera.ppm;
-                        self.camera.center.y += mt.translation_delta.y as f64 / self.camera.ppm;
-                        if (mt.zoom_delta - 1.0).abs() > 1e-4 {
-                            self.camera
-                                .zoom_at(mt.center_pos, rect, (mt.zoom_delta as f64).clamp(0.7, 1.4));
-                        }
+                    self.drag = DragState::None;
+                    self.multi_touch_lock = true;
+                    let overlay_open = self.phone_view_open
+                        || self.phone_menu_open
+                        || self.show_about
+                        || self.show_shortcuts
+                        || self.context_menu.is_some();
+                    if !overlay_open && rect.contains(mt.center_pos) {
+                        self.apply_canvas_multi_touch(rect, mt);
+                    }
+                } else if self.multi_touch_lock {
+                    self.drag = DragState::None;
+                    if !ui.input(|i| i.any_touches() || i.pointer.any_down()) {
+                        self.multi_touch_lock = false;
                     }
                 } else {
                     if response.hovered() {
@@ -4127,6 +4158,11 @@ impl RustedPhysicsApp {
             primary_btn,
         } = self.drag
         {
+            if primary_btn && primary_down {
+                // A second primary press while already panning means a second finger touched down; cancel before snapping.
+                self.drag = DragState::None;
+                return;
+            }
             let still_down = if primary_btn {
                 ui.input(|i| i.pointer.primary_down())
             } else {
@@ -4165,6 +4201,15 @@ impl RustedPhysicsApp {
                 }
                 self.drag = DragState::None;
             }
+            return;
+        }
+
+        if !matches!(
+            self.drag,
+            DragState::None | DragState::CreateCable { .. } | DragState::DrawPolygon { .. }
+        ) && primary_down
+        {
+            self.drag = DragState::None;
             return;
         }
 
@@ -5312,6 +5357,17 @@ impl RustedPhysicsApp {
     }
 }
 
+impl RustedPhysicsApp {
+    fn apply_canvas_multi_touch(&mut self, rect: Rect, mt: egui::MultiTouchInfo) {
+        self.camera.center.x -= mt.translation_delta.x as f64 / self.camera.ppm;
+        self.camera.center.y += mt.translation_delta.y as f64 / self.camera.ppm;
+        if (mt.zoom_delta - 1.0).abs() > 1e-4 {
+            self.camera
+                .zoom_at(mt.center_pos, rect, (mt.zoom_delta as f64).clamp(0.7, 1.4));
+        }
+    }
+}
+
 impl eframe::App for RustedPhysicsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.applied_theme != Some(self.view.theme)
@@ -5366,5 +5422,219 @@ impl eframe::App for RustedPhysicsApp {
         self.ui_context_menu(ctx);
         self.ui_shortcuts_modal(ctx);
         self.ui_about_and_updater(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_test_app() -> RustedPhysicsApp {
+        let scene = build_preset(PresetId::InclinedPlanePulley);
+        let initial_snapshot = scene.clone();
+        let mut telemetry = SimTelemetry::default();
+        compute_static_telemetry(&scene, &mut telemetry);
+        RustedPhysicsApp {
+            scene,
+            initial_snapshot,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            telemetry,
+            running: false,
+            time_scale: 1.0,
+            accumulator: 0.0,
+            tool: Tool::Select,
+            poly_mode: PolyDrawMode::FreeDraw,
+            poly_static: false,
+            drag: DragState::None,
+            multi_touch_lock: false,
+            selection: None,
+            measurement: None,
+            context_menu: None,
+            camera: Camera::default(),
+            need_fit: true,
+            view: ViewOptions::default(),
+            applied_theme: Some(StudioTheme::SlateDark),
+            right_tab: RightTab::Inspector,
+            phone_panel_open: false,
+            phone_view_open: false,
+            phone_menu_open: false,
+            show_graphs: false,
+            graph_channel: GraphChannel::Velocity,
+            show_shortcuts: false,
+            status_msg: None,
+            logo_tex: None,
+            show_about: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            update_status: UpdateStatus::Idle,
+            #[cfg(not(target_arch = "wasm32"))]
+            update_rx: None,
+        }
+    }
+
+    fn touch_raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(390.0, 844.0))),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn multi_touch_pinch_zoom_keeps_anchor_stationary_without_centering() {
+        let ctx = egui::Context::default();
+        let mut app = new_test_app();
+        // Initial frame to fit camera to canvas rect.
+        let _ = ctx.run(touch_raw(vec![]), |c| app.ui_canvas(c, true));
+        assert!(!app.need_fit);
+
+        let rect = ctx.screen_rect();
+        let dev = egui::TouchDeviceId(0);
+        let t1 = egui::TouchId(1);
+        let t2 = egui::TouchId(2);
+        let anchor_screen = Pos2::new(310.0, 600.0);
+        let pinned_world = app.camera.screen_to_world(anchor_screen, rect);
+        let start_center = app.camera.center;
+        let start_ppm = app.camera.ppm;
+
+        // Finger 1 touches empty space, then Finger 2 fires a staggered PointerButton + Touch::Start.
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::PointerMoved(Pos2::new(270.0, 600.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(270.0, 600.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::Start,
+                    pos: Pos2::new(270.0, 600.0),
+                    force: Some(1.0),
+                },
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert!(
+            app.camera.center.distance(start_center) < 1e-6,
+            "single touch down without drag must not move camera"
+        );
+
+        // Reproduce Chromium/eframe firing PointerButton(F2) before Touch::Start(F2).
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::PointerMoved(Pos2::new(350.0, 600.0)),
+                egui::Event::PointerButton {
+                    pos: Pos2::new(350.0, 600.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert!(
+            app.camera.center.distance(start_center) < 1e-6,
+            "second finger press must NOT snap camera across P2 - P1 (got {:?} vs {:?})",
+            app.camera.center,
+            start_center
+        );
+
+        // Register Touch::Start for Finger 2, then spread fingers around `anchor_screen`.
+        let _ = ctx.run(
+            touch_raw(vec![egui::Event::Touch {
+                device_id: dev,
+                id: t2,
+                phase: egui::TouchPhase::Start,
+                pos: Pos2::new(350.0, 600.0),
+                force: Some(1.0),
+            }]),
+            |c| app.ui_canvas(c, true),
+        );
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::Move,
+                    pos: Pos2::new(230.0, 600.0),
+                    force: Some(1.0),
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t2,
+                    phase: egui::TouchPhase::Move,
+                    pos: Pos2::new(390.0, 600.0),
+                    force: Some(1.0),
+                },
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+
+        assert!(app.multi_touch_lock);
+        assert!(
+            app.camera.ppm > start_ppm * 1.2,
+            "expected zoom in, got ppm={} (start={})",
+            app.camera.ppm,
+            start_ppm
+        );
+        let after_screen = app.camera.world_to_screen(pinned_world, rect);
+        assert!(
+            after_screen.distance(anchor_screen) < 1e-3,
+            "pinned point drifted from {anchor_screen:?} to {after_screen:?}"
+        );
+        assert!(app.camera.center.distance(pinned_world) > 0.5);
+
+        // Lift Finger 2 while Finger 1 remains briefly touching: multi_touch_lock must prevent leftover drag/pan.
+        let center_after_zoom = app.camera.center;
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t2,
+                    phase: egui::TouchPhase::End,
+                    pos: Pos2::new(390.0, 600.0),
+                    force: Some(0.0),
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::Move,
+                    pos: Pos2::new(100.0, 300.0),
+                    force: Some(1.0),
+                },
+                egui::Event::PointerMoved(Pos2::new(100.0, 300.0)),
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert!(app.multi_touch_lock);
+        assert!(
+            app.camera.center.distance(center_after_zoom) < 1e-6,
+            "lifting one pinch finger must not trigger leftover pan"
+        );
+
+        // Lift final finger: lock clears cleanly.
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::End,
+                    pos: Pos2::new(100.0, 300.0),
+                    force: Some(0.0),
+                },
+                egui::Event::PointerButton {
+                    pos: Pos2::new(100.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert!(!app.multi_touch_lock);
     }
 }

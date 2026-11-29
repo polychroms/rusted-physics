@@ -5,6 +5,8 @@ pub mod cli;
 pub mod collision;
 pub mod export;
 pub mod math;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mcp;
 pub mod model;
 pub mod physics;
 pub mod presets;

@@ -1,6 +1,12 @@
 use crate::math::Vec2;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+
+pub const PRESET_FILE_EXT: &str = "rphys";
+pub const PRESET_FORMAT_ID: &str = "rusted-physics-preset";
+pub const PRESET_FORMAT_VERSION: u32 = 1;
 
 fn default_true() -> bool {
     true
@@ -1124,6 +1130,88 @@ pub struct Scene {
     pub fluids: Vec<FluidZone>,
 }
 
+/// Self-identifying container for saved `.rphys` preset/scene files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetFile {
+    pub format: String,
+    pub version: u32,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub title: String,
+    pub scene: Scene,
+}
+
+/// Sanitizes a scene/preset name into a cross-platform `<slug>.rphys` filename.
+pub fn preset_filename(scene: &Scene) -> String {
+    let mut slug = String::new();
+    let mut prev_sep = true;
+    for ch in scene.name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("preset");
+    }
+    format!("{slug}.{PRESET_FILE_EXT}")
+}
+
+/// Serializes `scene` into the custom `.rphys` preset format.
+pub fn encode_preset_file(scene: &Scene) -> Result<String, String> {
+    let doc = PresetFile {
+        format: PRESET_FORMAT_ID.to_string(),
+        version: PRESET_FORMAT_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        title: scene.name.clone(),
+        scene: scene.clone(),
+    };
+    serde_json::to_string_pretty(&doc).map_err(|e| format!("Serialize error: {e}"))
+}
+
+/// Encodes `scene` as raw `Scene` JSON when `path` ends in `.json`, otherwise `.rphys`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_scene_for_path(scene: &Scene, path: &Path) -> Result<String, String> {
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if is_json {
+        serde_json::to_string_pretty(scene).map_err(|e| format!("Serialize error: {e}"))
+    } else {
+        encode_preset_file(scene)
+    }
+}
+
+/// Decodes either a custom `.rphys` preset file or a legacy `.json` scene file.
+pub fn decode_preset_file(text: &str) -> Result<Scene, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("Invalid preset file: {e}"))?;
+    if let Some(fmt) = val.get("format").and_then(|v| v.as_str()) {
+        if fmt != PRESET_FORMAT_ID {
+            return Err(format!("Unknown preset file format '{fmt}'"));
+        }
+        let doc: PresetFile =
+            serde_json::from_value(val).map_err(|e| format!("Invalid .rphys preset: {e}"))?;
+        if doc.version > PRESET_FORMAT_VERSION {
+            return Err(format!(
+                "Unsupported .rphys version {} (max supported: {PRESET_FORMAT_VERSION})",
+                doc.version
+            ));
+        }
+        Ok(doc.scene)
+    } else {
+        serde_json::from_value::<Scene>(val).map_err(|e| format!("Invalid scene JSON: {e}"))
+    }
+}
+
 impl Default for Scene {
     fn default() -> Self {
         Self {
@@ -1416,5 +1504,29 @@ mod tests {
         pb.set_density(2.5);
         assert!((pb.mass - 2.5 * pb.area()).abs() < 1e-9);
         assert!((pb.density() - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rphys_preset_file_roundtrip_and_version_validation() {
+        let sc = Scene {
+            name: "Inclined Plane + 30° Mass".to_string(),
+            ..Scene::default()
+        };
+        assert_eq!(preset_filename(&sc), "inclined_plane_30_mass.rphys");
+
+        let encoded = encode_preset_file(&sc).unwrap();
+        assert!(encoded.contains(PRESET_FORMAT_ID));
+        let decoded = decode_preset_file(&encoded).unwrap();
+        assert_eq!(decoded.name, sc.name);
+
+        // Legacy raw Scene JSON still loads cleanly.
+        let legacy = serde_json::to_string(&sc).unwrap();
+        assert_eq!(decode_preset_file(&legacy).unwrap().name, sc.name);
+
+        // Future version and foreign format produce clear errors.
+        let bad_ver = encoded.replace("\"version\": 1", "\"version\": 99");
+        assert!(decode_preset_file(&bad_ver).unwrap_err().contains("Unsupported .rphys version"));
+        let bad_fmt = encoded.replace(PRESET_FORMAT_ID, "other-app");
+        assert!(decode_preset_file(&bad_fmt).unwrap_err().contains("Unknown preset file format"));
     }
 }

@@ -124,8 +124,8 @@ pub fn save_text_file(filename: &str, mime: &str, content: &str) -> Result<Strin
     Ok(format!("Downloaded {filename}"))
 }
 
-/// Opens a file picker for loading a saved `.json` physics scene.
-pub fn trigger_json_upload() -> Result<(), String> {
+/// Opens a file picker for loading a saved `.rphys` preset or legacy `.json` scene.
+pub fn trigger_preset_upload() -> Result<(), String> {
     let win = web_sys::window().ok_or_else(|| "No browser window".to_string())?;
     let doc = win
         .document()
@@ -137,7 +137,7 @@ pub fn trigger_json_upload() -> Result<(), String> {
         .dyn_into()
         .map_err(|_| "Failed to create file input".to_string())?;
     input.set_type("file");
-    input.set_accept(".json,application/json");
+    input.set_accept(".rphys,.json,application/json");
 
     let input_clone = input.clone();
     let on_change = Closure::once(move |_ev: web_sys::Event| {

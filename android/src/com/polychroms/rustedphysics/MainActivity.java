@@ -181,7 +181,7 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
-        return "0.7.0";
+        return "0.9.1";
     }
 
     private final class AndroidBridge {
@@ -308,6 +308,7 @@ public class MainActivity extends Activity {
         if (path.endsWith(".css")) return "text/css";
         if (path.endsWith(".svg")) return "image/svg+xml";
         if (path.endsWith(".png")) return "image/png";
+        if (path.endsWith(".rphys")) return "application/x-rusted-physics";
         if (path.endsWith(".json")) return "application/json";
         return "application/octet-stream";
     }
@@ -316,6 +317,7 @@ public class MainActivity extends Activity {
         return mime.startsWith("text/")
                 || mime.equals("application/javascript")
                 || mime.equals("application/json")
+                || mime.equals("application/x-rusted-physics")
                 || mime.equals("image/svg+xml");
     }
 }

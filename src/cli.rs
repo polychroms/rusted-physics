@@ -1,6 +1,6 @@
 use crate::app::{AppLaunchOptions, RustedPhysicsApp};
 use crate::export::{export_scene_svg, export_telemetry_csv, format_cli_report};
-use crate::model::{Scene, SimTelemetry};
+use crate::model::{decode_preset_file, encode_scene_for_path, Scene, SimTelemetry};
 use crate::physics::{compute_static_telemetry, step_scene};
 use crate::presets::{build_preset, PresetId};
 use crate::theme::StudioTheme;
@@ -13,12 +13,13 @@ use std::time::Instant;
 const CLI_EXAMPLES: &str = "\
 EXAMPLES:
   rusted-physics                                    Launch modern studio GUI
-  rusted-physics problem.json                       Open saved scene in GUI
+  rusted-physics preset.rphys                       Open saved preset (.rphys or .json) in GUI
   rusted-physics -p projectiles --play              Launch GUI and auto-play preset
   rusted-physics presets                            List all 16 built-in school presets
   rusted-physics run -p atwood -t 2.0 --csv out.csv Run headless simulation & export CSV
   rusted-physics export-svg -p archimedes -o fbd.svg Export publication-grade textbook SVG
   rusted-physics bench                              Benchmark XPBD solver speed & accuracy
+  rusted-physics mcp                                Run MCP stdio server for AI agents
   rusted-physics update --check                     Check GitHub for newer releases";
 
 #[derive(Debug, Parser)]
@@ -32,8 +33,8 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    /// Optional `.json` scene file to load
-    #[arg(value_name = "SCENE.json")]
+    /// Optional `.rphys` or `.json` preset file to load
+    #[arg(value_name = "PRESET.rphys")]
     pub scene: Option<PathBuf>,
 
     /// Load a built-in school physics preset by slug (see `rusted-physics presets`)
@@ -88,8 +89,8 @@ pub struct Cli {
     #[arg(long, value_name = "FILE.svg")]
     pub export_svg: Option<PathBuf>,
 
-    /// Save final simulated scene JSON to a file (implies headless)
-    #[arg(long, value_name = "FILE.json")]
+    /// Save final simulated preset to a `.rphys` (or `.json`) file (implies headless)
+    #[arg(long, value_name = "FILE.rphys")]
     pub save_scene: Option<PathBuf>,
 
     /// Run physics throughput and energy-conservation benchmark
@@ -112,8 +113,8 @@ pub enum Commands {
 
     /// Run a scene or preset headlessly and print/export scientific telemetry
     Run {
-        /// Optional `.json` scene file to load
-        #[arg(value_name = "SCENE.json")]
+        /// Optional `.rphys` or `.json` preset file to load
+        #[arg(value_name = "PRESET.rphys")]
         scene: Option<PathBuf>,
 
         /// Built-in preset slug (e.g. `atwood`, `inclined-pulley`, `archimedes`)
@@ -152,8 +153,8 @@ pub enum Commands {
         #[arg(long = "svg", alias = "export-svg", value_name = "FILE.svg")]
         svg: Option<PathBuf>,
 
-        /// Save final scene state as JSON
-        #[arg(long, value_name = "FILE.json")]
+        /// Save final preset state as `.rphys` (or `.json`)
+        #[arg(long, value_name = "FILE.rphys")]
         save_scene: Option<PathBuf>,
 
         /// Suppress human-readable report table on stdout
@@ -163,8 +164,8 @@ pub enum Commands {
 
     /// Render a scene or preset directly to a standalone textbook SVG diagram
     ExportSvg {
-        /// Optional `.json` scene file to render
-        #[arg(value_name = "SCENE.json")]
+        /// Optional `.rphys` or `.json` preset file to render
+        #[arg(value_name = "PRESET.rphys")]
         scene: Option<PathBuf>,
 
         /// Built-in preset slug
@@ -204,6 +205,17 @@ pub enum Commands {
         /// Only check whether an update is available without installing
         #[arg(long)]
         check: bool,
+    },
+
+    /// Start Model Context Protocol (MCP) JSON-RPC stdio server for AI agents
+    Mcp {
+        /// Optional initial `.rphys` or `.json` preset file to load
+        #[arg(value_name = "PRESET.rphys")]
+        scene: Option<PathBuf>,
+
+        /// Optional initial built-in preset slug (default: inclined-pulley)
+        #[arg(short, long, value_name = "SLUG")]
+        preset: Option<String>,
     },
 }
 
@@ -282,9 +294,9 @@ pub fn load_scene_from_args(
 ) -> Result<Option<Scene>, String> {
     if let Some(path) = scene_path {
         let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed reading scene '{}': {e}", path.display()))?;
-        let scene: Scene = serde_json::from_str(&text)
-            .map_err(|e| format!("Invalid scene JSON in '{}': {e}", path.display()))?;
+            .map_err(|e| format!("Failed reading preset '{}': {e}", path.display()))?;
+        let scene = decode_preset_file(&text)
+            .map_err(|e| format!("Invalid preset '{}': {e}", path.display()))?;
         return Ok(Some(scene));
     }
     if let Some(slug) = preset_slug {
@@ -367,13 +379,12 @@ pub fn execute_headless(params: &HeadlessParams) -> Result<(Scene, SimTelemetry)
         }
     }
 
-    if let Some(json_path) = &params.scene_out {
-        let json = serde_json::to_string_pretty(&scene)
-            .map_err(|e| format!("Failed serializing scene JSON: {e}"))?;
-        std::fs::write(json_path, json)
-            .map_err(|e| format!("Failed writing scene '{}': {e}", json_path.display()))?;
+    if let Some(preset_path) = &params.scene_out {
+        let data = encode_scene_for_path(&scene, preset_path)?;
+        std::fs::write(preset_path, data)
+            .map_err(|e| format!("Failed writing preset '{}': {e}", preset_path.display()))?;
         if !params.quiet {
-            println!("Saved scene JSON       -> {}", json_path.display());
+            println!("Saved preset           -> {}", preset_path.display());
         }
     }
 
@@ -479,6 +490,16 @@ pub fn run_entry() -> Result<(), String> {
     }
     if let Some(Commands::Update { check }) = cli.command {
         return run_cli_updater(!check);
+    }
+
+    if let Some(Commands::Mcp { scene, preset }) = cli.command {
+        let initial = load_scene_from_args(
+            scene.as_deref().or(cli.scene.as_deref()),
+            preset.as_deref().or(cli.preset.as_deref()),
+        )?
+        .unwrap_or_else(|| build_preset(PresetId::InclinedPlanePulley));
+        let mut server = crate::mcp::McpServer::new(initial);
+        return server.run_stdio();
     }
 
     if let Some(Commands::ExportSvg {
@@ -714,5 +735,34 @@ mod tests {
         for p in PresetId::ALL {
             assert!(table.contains(p.slug()));
         }
+    }
+
+    #[test]
+    fn cli_saves_and_reloads_rphys_preset_file() {
+        let path = std::env::temp_dir().join(format!("rusted_physics_test_{}.rphys", std::process::id()));
+        let save_params = HeadlessParams {
+            scene_path: None,
+            preset: Some("atwood".into()),
+            duration_s: 0.1,
+            fps: 60,
+            gravity: Some(10.0),
+            substeps: None,
+            density: Vec::new(),
+            fluid_density: None,
+            csv_out: None,
+            svg_out: None,
+            scene_out: Some(path.clone()),
+            show_fbd_in_svg: true,
+            quiet: true,
+        };
+        execute_headless(&save_params).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(crate::model::PRESET_FORMAT_ID));
+
+        let loaded = load_scene_from_args(Some(&path), None).unwrap().unwrap();
+        assert_eq!(loaded.name, "Atwood Machine");
+        assert!((loaded.settings.gravity - 10.0).abs() < 1e-9);
+        let _ = std::fs::remove_file(&path);
     }
 }
