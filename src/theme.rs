@@ -121,7 +121,13 @@ pub fn apply_studio_theme(ctx: &egui::Context, theme: StudioTheme) {
     }
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    let egui_theme = if theme.is_dark() {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(egui_theme);
+    ctx.set_style_of(egui_theme, style);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

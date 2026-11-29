@@ -2,3 +2,5 @@
 /AppDir
 /dist
 *.AppImage
+__pycache__/
+*.pyc

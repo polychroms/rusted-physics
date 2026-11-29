@@ -1,5 +1,6 @@
 pub mod app;
 pub mod canvas;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
 pub mod collision;
 pub mod export;
@@ -8,4 +9,7 @@ pub mod model;
 pub mod physics;
 pub mod presets;
 pub mod theme;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod updater;
+#[cfg(target_arch = "wasm32")]
+pub mod web;

@@ -15,6 +15,7 @@ use crate::model::{
 use crate::physics::{compute_cable_geometry, compute_static_telemetry, step_scene};
 use crate::presets::{build_preset, PresetId};
 use crate::theme::{apply_studio_theme, paint_tool_icon, StudioTheme, ToolIconKind};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::updater::{
     relaunch, spawn_check, spawn_install, UpdateEvent, UpdateStatus, CURRENT_VERSION, GITHUB_REPO,
 };
@@ -22,7 +23,13 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, RichText, Sense, Stroke,
     TextureHandle, Vec2 as EguiVec2,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::Receiver;
+
+#[cfg(target_arch = "wasm32")]
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(target_arch = "wasm32")]
+const GITHUB_REPO: &str = "polychroms/rusted-physics";
 
 #[derive(Debug, Clone)]
 pub struct AppLaunchOptions {
@@ -137,6 +144,7 @@ enum DragState {
         start_screen: Pos2,
         last_screen: Pos2,
         right_btn: bool,
+        primary_btn: bool,
     },
     MoveBody {
         body_id: u64,
@@ -244,6 +252,9 @@ pub struct RustedPhysicsApp {
     applied_theme: Option<StudioTheme>,
 
     right_tab: RightTab,
+    phone_panel_open: bool,
+    phone_view_open: bool,
+    phone_menu_open: bool,
     show_graphs: bool,
     graph_channel: GraphChannel,
     show_shortcuts: bool,
@@ -251,8 +262,18 @@ pub struct RustedPhysicsApp {
 
     logo_tex: Option<TextureHandle>,
     show_about: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     update_status: UpdateStatus,
+    #[cfg(not(target_arch = "wasm32"))]
     update_rx: Option<Receiver<UpdateEvent>>,
+    #[cfg(target_arch = "wasm32")]
+    android_phone_override: Option<bool>,
+    #[cfg(target_arch = "wasm32")]
+    has_android_updater: bool,
+    #[cfg(target_arch = "wasm32")]
+    android_update: Option<crate::web::AndroidUpdateSnapshot>,
+    #[cfg(target_arch = "wasm32")]
+    android_update_notified_tag: Option<String>,
 }
 
 impl RustedPhysicsApp {
@@ -270,6 +291,7 @@ impl RustedPhysicsApp {
         };
         apply_studio_theme(&cc.egui_ctx, view.theme);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let logo_tex =
             eframe::icon_data::from_png_bytes(include_bytes!("../assets/rusted-physics.png"))
                 .ok()
@@ -284,8 +306,22 @@ impl RustedPhysicsApp {
                         egui::TextureOptions::LINEAR,
                     )
                 });
+        #[cfg(target_arch = "wasm32")]
+        let logo_tex = None;
 
+        #[cfg(not(target_arch = "wasm32"))]
         let update_rx = Some(spawn_check());
+
+        #[cfg(target_arch = "wasm32")]
+        let android_phone_override = crate::web::android_is_phone();
+        #[cfg(target_arch = "wasm32")]
+        let has_android_updater = crate::web::has_android_updater();
+        #[cfg(target_arch = "wasm32")]
+        let android_update = if has_android_updater {
+            crate::web::android_update_state()
+        } else {
+            None
+        };
 
         Self {
             scene,
@@ -308,17 +344,47 @@ impl RustedPhysicsApp {
             view,
             applied_theme: Some(view.theme),
             right_tab: RightTab::Inspector,
+            phone_panel_open: false,
+            phone_view_open: false,
+            phone_menu_open: false,
             show_graphs: false,
             graph_channel: GraphChannel::Velocity,
             show_shortcuts: false,
             status_msg: None,
             logo_tex,
             show_about: false,
+            #[cfg(not(target_arch = "wasm32"))]
             update_status: UpdateStatus::Checking,
+            #[cfg(not(target_arch = "wasm32"))]
             update_rx,
+            #[cfg(target_arch = "wasm32")]
+            android_phone_override,
+            #[cfg(target_arch = "wasm32")]
+            has_android_updater,
+            #[cfg(target_arch = "wasm32")]
+            android_update,
+            #[cfg(target_arch = "wasm32")]
+            android_update_notified_tag: None,
         }
     }
 
+    fn is_phone_ui(&self, ctx: &egui::Context) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(is_phone) = self.android_phone_override {
+                return is_phone;
+            }
+            let r = ctx.screen_rect();
+            r.width() > 0.0 && r.height() > 0.0 && r.width().min(r.height()) < 600.0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            false
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn poll_updater(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         if let Some(rx) = &self.update_rx {
@@ -363,6 +429,38 @@ impl RustedPhysicsApp {
             self.update_rx = None;
         } else if self.update_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        if let Some(res) = crate::web::take_pending_upload() {
+            match res {
+                Ok((name, text)) => match serde_json::from_str::<Scene>(&text) {
+                    Ok(scene) => {
+                        self.load_scene(scene);
+                        self.set_status(format!("Loaded {name}"));
+                    }
+                    Err(e) => self.set_status(format!("Invalid scene file: {e}")),
+                },
+                Err(e) => self.set_status(format!("Open error: {e}")),
+            }
+        }
+        if self.has_android_updater {
+            if let Some(snap) = crate::web::android_update_state() {
+                let active = matches!(snap.state.as_str(), "checking" | "downloading");
+                if snap.state == "available"
+                    && !snap.tag_name.is_empty()
+                    && self.android_update_notified_tag.as_deref() != Some(snap.tag_name.as_str())
+                {
+                    self.android_update_notified_tag = Some(snap.tag_name.clone());
+                    self.set_status(format!("Update {} available on GitHub", snap.tag_name));
+                }
+                self.android_update = Some(snap);
+                if active {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(180));
+                }
+            }
         }
     }
 
@@ -655,6 +753,7 @@ impl RustedPhysicsApp {
     }
 
     fn save_dialog(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Save Physics Problem")
             .add_filter("Rusted Physics Scene JSON", &["json"])
@@ -669,9 +768,19 @@ impl RustedPhysicsApp {
                 Err(e) => self.set_status(format!("Serialize error: {e}")),
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        match serde_json::to_string_pretty(&self.scene) {
+            Ok(json) => match crate::web::save_text_file("problem.json", "application/json", &json)
+            {
+                Ok(msg) => self.set_status(msg),
+                Err(e) => self.set_status(format!("Save error: {e}")),
+            },
+            Err(e) => self.set_status(format!("Serialize error: {e}")),
+        }
     }
 
     fn load_dialog(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Open Physics Problem")
             .add_filter("Rusted Physics Scene JSON", &["json"])
@@ -688,9 +797,14 @@ impl RustedPhysicsApp {
                 Err(e) => self.set_status(format!("Read error: {e}")),
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Err(e) = crate::web::trigger_json_upload() {
+            self.set_status(format!("Open error: {e}"));
+        }
     }
 
     fn export_svg_dialog(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Export Textbook Diagram SVG")
             .add_filter("Scalable Vector Graphics", &["svg"])
@@ -703,9 +817,18 @@ impl RustedPhysicsApp {
                 Err(e) => self.set_status(format!("SVG export error: {e}")),
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let svg = export_scene_svg(&self.scene, &self.telemetry, self.view.show_fbd);
+            match crate::web::save_text_file("diagram.svg", "image/svg+xml", &svg) {
+                Ok(msg) => self.set_status(msg),
+                Err(e) => self.set_status(format!("SVG export error: {e}")),
+            }
+        }
     }
 
     fn export_csv_dialog(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Export Telemetry History CSV")
             .add_filter("CSV Spreadsheet", &["csv"])
@@ -715,6 +838,14 @@ impl RustedPhysicsApp {
             let csv = export_telemetry_csv(&self.scene, &self.telemetry);
             match std::fs::write(&path, csv) {
                 Ok(()) => self.set_status(format!("Exported CSV -> {}", path.display())),
+                Err(e) => self.set_status(format!("CSV export error: {e}")),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let csv = export_telemetry_csv(&self.scene, &self.telemetry);
+            match crate::web::save_text_file("telemetry.csv", "text/csv", &csv) {
+                Ok(msg) => self.set_status(msg),
                 Err(e) => self.set_status(format!("CSV export error: {e}")),
             }
         }
@@ -874,14 +1005,14 @@ impl RustedPhysicsApp {
                     ui.separator();
 
                     if ui
-                        .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶"))
+                        .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
                         .on_hover_text("Undo (Ctrl+Z)")
                         .clicked()
                     {
                         self.undo();
                     }
                     if ui
-                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↷"))
+                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
                         .on_hover_text("Redo (Ctrl+Y)")
                         .clicked()
                     {
@@ -889,7 +1020,7 @@ impl RustedPhysicsApp {
                     }
 
                     if ui
-                        .button(format!("◐ {}", self.view.theme.label()))
+                        .button(self.view.theme.label())
                         .on_hover_text("Cycle studio color theme (Slate Dark / Paper Light / Blueprint)")
                         .clicked()
                     {
@@ -904,7 +1035,8 @@ impl RustedPhysicsApp {
                         self.show_shortcuts = !self.show_shortcuts;
                     }
 
-                    // Auto-updater pill.
+                    // Auto-updater pill (desktop).
+                    #[cfg(not(target_arch = "wasm32"))]
                     match &self.update_status {
                         UpdateStatus::Available(rel) => {
                             let btn = egui::Button::new(
@@ -943,6 +1075,60 @@ impl RustedPhysicsApp {
                                 if !matches!(self.update_status, UpdateStatus::Checking) {
                                     self.update_status = UpdateStatus::Checking;
                                     self.update_rx = Some(spawn_check());
+                                }
+                            }
+                        }
+                    }
+
+                    // Auto-updater pill (Android APK on tablets).
+                    #[cfg(target_arch = "wasm32")]
+                    if self.has_android_updater {
+                        let st = self
+                            .android_update
+                            .as_ref()
+                            .map(|u| u.state.as_str())
+                            .unwrap_or("idle");
+                        match st {
+                            "available" => {
+                                let tag = self
+                                    .android_update
+                                    .as_ref()
+                                    .map(|u| u.tag_name.as_str())
+                                    .unwrap_or("new");
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("⬇ Update {tag}"))
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(234, 88, 12));
+                                if ui.add(btn).clicked() {
+                                    self.show_about = true;
+                                }
+                            }
+                            "downloading" => {
+                                if ui.button("⬇ Updating...").clicked() {
+                                    self.show_about = true;
+                                }
+                            }
+                            "ready" | "need_permission" => {
+                                let btn = egui::Button::new(
+                                    RichText::new("⬇ Install Update")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(22, 163, 74));
+                                if ui.add(btn).clicked() {
+                                    self.show_about = true;
+                                }
+                            }
+                            _ => {
+                                if ui
+                                    .button("↻")
+                                    .on_hover_text("Check GitHub for Rusted Physics APK updates")
+                                    .clicked()
+                                {
+                                    self.show_about = true;
+                                    crate::web::android_check_updates();
                                 }
                             }
                         }
@@ -1095,6 +1281,588 @@ impl RustedPhysicsApp {
                     RightTab::Formulas => self.ui_formulas_tab(ui),
                 });
             });
+    }
+
+    // -------------------------------------------------------------------------
+    // Clean, Uncluttered Phone UI (only activated when smallest screen side < 600dp)
+    // -------------------------------------------------------------------------
+
+    fn ui_phone_top_bar(&mut self, ctx: &egui::Context) {
+        let screen_w = ctx.screen_rect().width();
+        #[cfg(target_arch = "wasm32")]
+        let has_update_badge = self.has_android_updater
+            && self.android_update.as_ref().is_some_and(|u| {
+                matches!(
+                    u.state.as_str(),
+                    "available" | "downloading" | "ready" | "need_permission"
+                )
+            });
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_update_badge = false;
+
+        let reserved_w = if has_update_badge { 296.0 } else { 260.0 };
+        let preset_w = (screen_w - reserved_w).clamp(74.0, 220.0);
+
+        egui::TopBottomPanel::top("phone_header")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(Margin::symmetric(8, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+
+                    let play_fill = if self.running {
+                        Color32::from_rgb(217, 119, 6)
+                    } else {
+                        Color32::from_rgb(22, 163, 74)
+                    };
+                    let play_txt = if self.running { "⏸" } else { "▶" };
+                    if ui
+                        .add_sized(
+                            [34.0, 28.0],
+                            egui::Button::new(
+                                RichText::new(play_txt).color(Color32::WHITE).strong(),
+                            )
+                            .fill(play_fill),
+                        )
+                        .clicked()
+                    {
+                        if !self.running && self.telemetry.sim_time == 0.0 {
+                            self.initial_snapshot = self.scene.clone();
+                        }
+                        self.running = !self.running;
+                    }
+
+                    if ui.add_sized([30.0, 28.0], egui::Button::new("⏮")).clicked() {
+                        self.reset_sim();
+                    }
+
+                    egui::ComboBox::from_id_salt("phone_preset_combo")
+                        .width(preset_w)
+                        .truncate()
+                        .selected_text(&self.scene.name)
+                        .show_ui(ui, |ui| {
+                            for &preset in PresetId::ALL {
+                                if ui
+                                    .selectable_label(
+                                        self.scene.name == preset.title(),
+                                        preset.title(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.load_scene(build_preset(preset));
+                                }
+                            }
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        let menu_btn = egui::Button::new(RichText::new("Menu").size(12.0))
+                            .selected(self.phone_menu_open);
+                        if ui.add_sized([44.0, 28.0], menu_btn).clicked() {
+                            self.phone_menu_open = !self.phone_menu_open;
+                            if self.phone_menu_open {
+                                self.phone_view_open = false;
+                            }
+                        }
+
+                        let panel_btn = egui::Button::new(RichText::new("Edit").size(12.0))
+                            .selected(self.phone_panel_open);
+                        if ui.add_sized([38.0, 28.0], panel_btn).clicked() {
+                            self.phone_panel_open = !self.phone_panel_open;
+                        }
+
+                        let view_btn = egui::Button::new(RichText::new("View").size(12.0))
+                            .selected(self.phone_view_open);
+                        if ui.add_sized([40.0, 28.0], view_btn).clicked() {
+                            self.phone_view_open = !self.phone_view_open;
+                            if self.phone_view_open {
+                                self.phone_menu_open = false;
+                            }
+                        }
+
+                        if has_update_badge {
+                            let upd_btn = egui::Button::new(
+                                RichText::new("⬇").color(Color32::WHITE).strong(),
+                            )
+                            .fill(Color32::from_rgb(234, 88, 12));
+                            if ui.add_sized([28.0, 28.0], upd_btn).clicked() {
+                                self.show_about = true;
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn ui_phone_tool_bar(&mut self, ctx: &egui::Context) {
+        let is_dark = self.view.theme.is_dark();
+
+        // Bottom thumb-scrollable horizontal tool bar.
+        egui::TopBottomPanel::bottom("phone_tool_bar")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(Margin::symmetric(6, 5)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            for (idx, &(tool, label, _key, icon)) in Tool::ALL.iter().enumerate() {
+                                if idx == 2 || idx == 9 {
+                                    ui.separator();
+                                }
+                                let active = self.tool == tool;
+                                let size = EguiVec2::new(48.0, 44.0);
+                                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                                let bg = if active {
+                                    Color32::from_rgb(37, 99, 235)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let stroke = if active {
+                                    Stroke::new(1.4_f32, Color32::from_rgb(147, 197, 253))
+                                } else {
+                                    Stroke::NONE
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    bg,
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                let icon_col = if active {
+                                    Color32::WHITE
+                                } else if is_dark {
+                                    Color32::from_rgb(214, 226, 242)
+                                } else {
+                                    Color32::from_rgb(36, 48, 66)
+                                };
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.top() + 15.0),
+                                    EguiVec2::new(22.0, 22.0),
+                                );
+                                paint_tool_icon(ui.painter(), icon_rect, icon, icon_col);
+                                ui.painter().text(
+                                    Pos2::new(rect.center().x, rect.bottom() - 7.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    label,
+                                    FontId::proportional(9.5),
+                                    icon_col,
+                                );
+                                if resp.clicked() {
+                                    self.tool = tool;
+                                    self.drag = DragState::None;
+                                    self.phone_view_open = false;
+                                    self.phone_menu_open = false;
+                                }
+                            }
+                        });
+                    });
+            });
+
+        // Contextual single-row sub-strip ONLY when Polygon, Block, or Ball tool is active.
+        let show_density = matches!(self.tool, Tool::Box | Tool::Circle)
+            || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
+        if matches!(self.tool, Tool::Polygon) || show_density {
+            egui::TopBottomPanel::bottom("phone_tool_opts")
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .inner_margin(Margin::symmetric(8, 4)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::horizontal()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if matches!(self.tool, Tool::Polygon) {
+                                    ui.selectable_value(&mut self.poly_static, false, "Dynamic");
+                                    ui.selectable_value(&mut self.poly_static, true, "Static");
+                                    ui.separator();
+                                    for (mode, lbl) in [
+                                        (PolyDrawMode::FreeDraw, "Free"),
+                                        (PolyDrawMode::Regular(3), "3"),
+                                        (PolyDrawMode::Regular(5), "5"),
+                                        (PolyDrawMode::Regular(6), "6"),
+                                        (PolyDrawMode::Regular(8), "8"),
+                                        (PolyDrawMode::Star, "Star"),
+                                        (PolyDrawMode::LBracket, "L"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.poly_mode == mode, lbl)
+                                            .clicked()
+                                        {
+                                            self.poly_mode = mode;
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                    let pt_count = match &self.drag {
+                                        DragState::DrawPolygon { vertices } => vertices.len(),
+                                        _ => 0,
+                                    };
+                                    if pt_count > 0 {
+                                        ui.separator();
+                                        if pt_count >= 3 && ui.small_button("✓ Done").clicked() {
+                                            if let DragState::DrawPolygon { vertices } =
+                                                std::mem::replace(&mut self.drag, DragState::None)
+                                            {
+                                                self.commit_custom_polygon(
+                                                    &vertices,
+                                                    self.poly_static,
+                                                );
+                                            }
+                                        }
+                                        if ui.small_button("Undo").clicked() {
+                                            if let DragState::DrawPolygon { ref mut vertices } =
+                                                self.drag
+                                            {
+                                                vertices.pop();
+                                                if vertices.is_empty() {
+                                                    self.drag = DragState::None;
+                                                }
+                                            }
+                                        }
+                                        if ui.small_button("✕").clicked() {
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                    if !self.poly_static {
+                                        ui.separator();
+                                    }
+                                }
+                                if show_density {
+                                    ui.label(RichText::new("ρ:").weak().size(11.5));
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.scene.settings.default_density,
+                                        )
+                                        .speed(0.05)
+                                        .range(0.02..=2000.0)
+                                        .suffix(" kg/m²"),
+                                    );
+                                    for (lbl, rho) in
+                                        [("Wood", 1.25), ("Ice", 2.3), ("Water", 2.5), ("Steel", 7.8)]
+                                    {
+                                        if ui.small_button(lbl).clicked() {
+                                            self.scene.settings.default_density = rho;
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                });
+        }
+    }
+
+    fn ui_phone_inspector_sheet(&mut self, ctx: &egui::Context) {
+        if !self.phone_panel_open {
+            return;
+        }
+        let h = ctx.screen_rect().height();
+        let default_h = (h * 0.44).clamp(200.0, 380.0);
+        egui::TopBottomPanel::bottom("phone_inspector_sheet")
+            .resizable(true)
+            .default_height(default_h)
+            .min_height(160.0)
+            .max_height((h * 0.72).max(240.0))
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.right_tab, RightTab::Inspector, "Inspector");
+                    ui.selectable_value(
+                        &mut self.right_tab,
+                        RightTab::Outliner,
+                        format!(
+                            "Outliner ({})",
+                            self.scene.bodies.len()
+                                + self.scene.springs.len()
+                                + self.scene.cables.len()
+                                + self.scene.rods.len()
+                                + self.scene.pins.len()
+                                + self.scene.forces.len()
+                                + self.scene.fluids.len()
+                        ),
+                    );
+                    ui.selectable_value(&mut self.right_tab, RightTab::Formulas, "Formulas");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("✕ Done").clicked() {
+                            self.phone_panel_open = false;
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
+                    RightTab::Inspector => self.ui_inspector_tab(ui),
+                    RightTab::Outliner => self.ui_outliner_tab(ui),
+                    RightTab::Formulas => self.ui_formulas_tab(ui),
+                });
+            });
+    }
+
+    fn ui_phone_canvas_overlay(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        let bg = if self.view.theme.is_dark() {
+            Color32::from_rgba_unmultiplied(15, 22, 33, 210)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 226)
+        };
+        let stroke_col = ctx.style().visuals.widgets.noninteractive.bg_stroke.color;
+
+        // Top-left minimal pill: time + active toast (if any).
+        egui::Area::new(egui::Id::new("phone_time_pill"))
+            .fixed_pos(canvas_rect.min + EguiVec2::new(8.0, 8.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(bg)
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0_f32, stroke_col))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.monospace(format!("t={:.2}s", self.telemetry.sim_time));
+                            if let Some((msg, _)) = &self.status_msg {
+                                ui.separator();
+                                ui.colored_label(Color32::from_rgb(245, 158, 11), msg);
+                            }
+                        });
+                    });
+            });
+
+        // Top-right minimal pill: Fit (+ Undo / Clear Ruler when relevant).
+        let right_x = (canvas_rect.max.x - 8.0).max(canvas_rect.min.x + 80.0);
+        egui::Area::new(egui::Id::new("phone_quick_pill"))
+            .anchor(
+                egui::Align2::RIGHT_TOP,
+                EguiVec2::new(
+                    right_x - ctx.screen_rect().max.x,
+                    canvas_rect.min.y + 8.0 - ctx.screen_rect().min.y,
+                ),
+            )
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(bg)
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0_f32, stroke_col))
+                    .inner_margin(Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if !self.undo_stack.is_empty() && ui.small_button("Undo").clicked() {
+                                self.undo();
+                            }
+                            if self.measurement.is_some() && ui.small_button("✕ Ruler").clicked() {
+                                self.measurement = None;
+                            }
+                            if ui.small_button("Fit").clicked() {
+                                self.need_fit = true;
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn ui_phone_popovers(&mut self, ctx: &egui::Context) {
+        if self.phone_view_open {
+            let mut close = false;
+            let resp = egui::Area::new(egui::Id::new("phone_view_popover"))
+                .anchor(egui::Align2::RIGHT_TOP, EguiVec2::new(-8.0, 46.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(210.0);
+                            ui.horizontal(|ui| {
+                                ui.strong("Display & Overlays");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            close = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            egui::Grid::new("phone_view_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.checkbox(&mut self.view.show_fbd, "Forces (FBD)");
+                                    ui.checkbox(&mut self.view.decompose_gravity, "Gt / Gn");
+                                    ui.end_row();
+                                    ui.checkbox(&mut self.view.show_vel_acc, "v / a vectors");
+                                    ui.checkbox(&mut self.view.show_projectiles, "Arcs");
+                                    ui.end_row();
+                                    ui.checkbox(&mut self.view.show_trails, "Trails");
+                                    ui.checkbox(&mut self.view.show_grid, "Grid");
+                                    ui.end_row();
+                                    ui.checkbox(&mut self.view.snap_to_grid, "Snap");
+                                    ui.checkbox(&mut self.show_graphs, "Graphs");
+                                    ui.end_row();
+                                });
+                            ui.add_space(4.0);
+                            if ui.button("Fit Scene to Screen").clicked() {
+                                self.need_fit = true;
+                                close = true;
+                            }
+                        });
+                });
+            if close
+                || (ctx.input(|i| i.pointer.any_pressed())
+                    && !resp.response.contains_pointer()
+                    && ctx.input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| p.y > 46.0)
+                    }))
+            {
+                self.phone_view_open = false;
+            }
+        }
+
+        if self.phone_menu_open {
+            let mut close = false;
+            let resp = egui::Area::new(egui::Id::new("phone_menu_popover"))
+                .anchor(egui::Align2::RIGHT_TOP, EguiVec2::new(-8.0, 46.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(215.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("Rusted Physics v{CURRENT_VERSION}"));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            close = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+
+                            ui.horizontal(|ui| {
+                                if ui.button("⏭ Step").clicked() {
+                                    if self.telemetry.sim_time == 0.0 {
+                                        self.initial_snapshot = self.scene.clone();
+                                    }
+                                    self.running = false;
+                                    step_scene(&mut self.scene, &mut self.telemetry, 1.0 / 60.0);
+                                }
+                                ui.label("Speed:");
+                                egui::ComboBox::from_id_salt("phone_speed_combo")
+                                    .width(58.0)
+                                    .selected_text(format!("{}x", self.time_scale))
+                                    .show_ui(ui, |ui| {
+                                        for &spd in &[0.1, 0.25, 0.5, 1.0, 2.0, 4.0] {
+                                            ui.selectable_value(
+                                                &mut self.time_scale,
+                                                spd,
+                                                format!("{spd}x"),
+                                            );
+                                        }
+                                    });
+                            });
+
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.undo_stack.is_empty(),
+                                        egui::Button::new("Undo"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.undo();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.redo_stack.is_empty(),
+                                        egui::Button::new("Redo"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.redo();
+                                }
+                            });
+
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("New").clicked() {
+                                    self.load_scene(build_preset(PresetId::BlankCanvas));
+                                    close = true;
+                                }
+                                if ui.button("Open").clicked() {
+                                    self.load_dialog();
+                                    close = true;
+                                }
+                                if ui.button("Save").clicked() {
+                                    self.save_dialog();
+                                    close = true;
+                                }
+                                if ui.button("SVG").clicked() {
+                                    self.export_svg_dialog();
+                                    close = true;
+                                }
+                                if ui.button("CSV").clicked() {
+                                    self.export_csv_dialog();
+                                    close = true;
+                                }
+                            });
+
+                            ui.separator();
+                            let e_tot = self.telemetry.total_energy();
+                            ui.monospace(format!(
+                                "Ek={:.1}J  Ep={:.1}J  Etot={:.1}J",
+                                self.telemetry.total_ek, self.telemetry.total_ep_grav, e_tot
+                            ));
+
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(format!("Theme: {}", self.view.theme.label()))
+                                    .clicked()
+                                {
+                                    self.view.theme = self.view.theme.next();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("About & Updates").clicked() {
+                                    self.show_about = true;
+                                    close = true;
+                                }
+                                if ui.button("Help").clicked() {
+                                    self.show_shortcuts = true;
+                                    close = true;
+                                }
+                            });
+                        });
+                });
+            if close
+                || (ctx.input(|i| i.pointer.any_pressed())
+                    && !resp.response.contains_pointer()
+                    && ctx.input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| p.y > 46.0)
+                    }))
+            {
+                self.phone_menu_open = false;
+            }
+        }
     }
 
     fn ui_inspector_tab(&mut self, ui: &mut egui::Ui) {
@@ -2693,7 +3461,7 @@ impl RustedPhysicsApp {
             });
     }
 
-    fn ui_canvas(&mut self, ctx: &egui::Context) {
+    fn ui_canvas(&mut self, ctx: &egui::Context, phone_mode: bool) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -2706,17 +3474,30 @@ impl RustedPhysicsApp {
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
 
-                if response.hovered() {
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll.abs() > 0.1 {
-                        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                            let factor = (1.0 + scroll as f64 * 0.0022).clamp(0.7, 1.4);
-                            self.camera.zoom_at(pos, rect, factor);
+                let multi_touch = ui.input(|i| i.multi_touch());
+                if let Some(mt) = multi_touch {
+                    if rect.contains(mt.center_pos) {
+                        self.drag = DragState::None;
+                        self.camera.center.x -= mt.translation_delta.x as f64 / self.camera.ppm;
+                        self.camera.center.y += mt.translation_delta.y as f64 / self.camera.ppm;
+                        if (mt.zoom_delta - 1.0).abs() > 1e-4 {
+                            self.camera
+                                .zoom_at(mt.center_pos, rect, (mt.zoom_delta as f64).clamp(0.7, 1.4));
                         }
                     }
-                }
+                } else {
+                    if response.hovered() {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.1 {
+                            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                                let factor = (1.0 + scroll as f64 * 0.0022).clamp(0.7, 1.4);
+                                self.camera.zoom_at(pos, rect, factor);
+                            }
+                        }
+                    }
 
-                self.handle_canvas_input(ui, rect, &response);
+                    self.handle_canvas_input(ui, rect, &response);
+                }
 
                 draw_scene(
                     &painter,
@@ -2750,13 +3531,17 @@ impl RustedPhysicsApp {
                 let cursor_world = hover_screen.map(|hs| self.camera.screen_to_world(hs, rect));
                 draw_scale_bar(&painter, rect, &self.camera, cursor_world, self.view.theme);
 
-                // Floating top-left HUD pill bar on canvas!
-                self.ui_canvas_hud(ctx, rect);
+                if phone_mode {
+                    self.ui_phone_canvas_overlay(ctx, rect);
+                } else {
+                    self.ui_canvas_hud(ctx, rect);
+                }
             });
     }
 
     fn ui_canvas_hud(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
-        let hud_pos = canvas_rect.min + EguiVec2::new(12.0, 10.0);
+        let hud_pos = canvas_rect.min + EguiVec2::new(8.0, 8.0);
+        let inner_max_w = (canvas_rect.width() - 36.0).max(140.0);
         egui::Area::new(egui::Id::new("canvas_hud_pills"))
             .fixed_pos(hud_pos)
             .order(egui::Order::Foreground)
@@ -2775,7 +3560,8 @@ impl RustedPhysicsApp {
                     ))
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.set_max_width(inner_max_w);
+                        ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.toggle_value(&mut self.view.show_fbd, "FBD")
                                 .on_hover_text("Show Free-Body Diagram force vectors");
@@ -2793,7 +3579,7 @@ impl RustedPhysicsApp {
                             ui.toggle_value(&mut self.show_graphs, "📈 Graphs")
                                 .on_hover_text("Toggle live telemetry & phase-space drawer (G)");
                             if ui
-                                .small_button("⊡ Fit")
+                                .small_button("Fit")
                                 .on_hover_text("Auto-frame entire scene (0 / Home)")
                                 .clicked()
                             {
@@ -2824,7 +3610,8 @@ impl RustedPhysicsApp {
                         ))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.set_max_width(inner_max_w);
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if matches!(self.tool, Tool::Polygon) {
                                     ui.label(RichText::new("Body:").weak().size(11.0));
@@ -3066,11 +3853,12 @@ impl RustedPhysicsApp {
         }
         let mut open = self.show_about;
         let mut close_clicked = false;
+        let dlg_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 390.0);
         egui::Window::new("Rusted Physics — About & Updates")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(390.0)
+            .default_width(dlg_w)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.logo_tex {
@@ -3090,100 +3878,222 @@ impl RustedPhysicsApp {
                 });
 
                 ui.separator();
-                ui.strong("GitHub Auto-Updater");
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    ui.strong("GitHub Auto-Updater");
 
-                let status = self.update_status.clone();
-                match status {
-                    UpdateStatus::Idle => {
-                        ui.label("Click below to check GitHub for updates.");
-                    }
-                    UpdateStatus::Checking => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Checking GitHub releases...");
-                        });
-                    }
-                    UpdateStatus::UpToDate { latest } => {
-                        ui.colored_label(
-                            Color32::from_rgb(34, 197, 94),
-                            format!("You are up to date (v{latest})."),
-                        );
-                    }
-                    UpdateStatus::Available(rel) => {
-                        ui.colored_label(
-                            Color32::from_rgb(249, 115, 22),
-                            format!("New release available: {} ({})", rel.title, rel.tag_name),
-                        );
-                        if !rel.notes.is_empty() {
-                            egui::ScrollArea::vertical()
-                                .max_height(110.0)
-                                .show(ui, |ui| {
-                                    ui.label(&rel.notes);
-                                });
+                    let status = self.update_status.clone();
+                    match status {
+                        UpdateStatus::Idle => {
+                            ui.label("Click below to check GitHub for updates.");
                         }
+                        UpdateStatus::Checking => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Checking GitHub releases...");
+                            });
+                        }
+                        UpdateStatus::UpToDate { latest } => {
+                            ui.colored_label(
+                                Color32::from_rgb(34, 197, 94),
+                                format!("You are up to date (v{latest})."),
+                            );
+                        }
+                        UpdateStatus::Available(rel) => {
+                            ui.colored_label(
+                                Color32::from_rgb(249, 115, 22),
+                                format!("New release available: {} ({})", rel.title, rel.tag_name),
+                            );
+                            if !rel.notes.is_empty() {
+                                egui::ScrollArea::vertical()
+                                    .max_height(110.0)
+                                    .show(ui, |ui| {
+                                        ui.label(&rel.notes);
+                                    });
+                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(format!("⬇ Download & Install {}", rel.tag_name))
+                                    .clicked()
+                                {
+                                    self.update_status = UpdateStatus::Downloading {
+                                        downloaded: 0,
+                                        total: rel.asset_size,
+                                    };
+                                    self.update_rx = Some(spawn_install(rel.clone()));
+                                }
+                                ui.hyperlink_to("Release notes", &rel.html_url);
+                            });
+                        }
+                        UpdateStatus::Downloading { downloaded, total } => {
+                            let frac = if total > 0 {
+                                (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                            let text = if total > 0 {
+                                let mb_tot = total as f64 / (1024.0 * 1024.0);
+                                format!("Downloading update: {mb_done:.2} / {mb_tot:.2} MB")
+                            } else {
+                                format!("Downloading update: {mb_done:.2} MB")
+                            };
+                            ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+                        }
+                        UpdateStatus::ReadyToRestart { version, path } => {
+                            ui.colored_label(
+                                Color32::from_rgb(34, 197, 94),
+                                format!("Installed Rusted Physics v{version}."),
+                            );
+                            if ui.button("↻ Restart Now").clicked() {
+                                match relaunch(&path) {
+                                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                    Err(e) => self.update_status = UpdateStatus::Error(e),
+                                }
+                            }
+                        }
+                        UpdateStatus::Error(err) => {
+                            ui.colored_label(Color32::from_rgb(239, 68, 68), err);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    let busy = matches!(
+                        self.update_status,
+                        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                            .clicked()
+                        {
+                            self.update_status = UpdateStatus::Checking;
+                            self.update_rx = Some(spawn_check());
+                        }
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if self.has_android_updater {
+                        ui.strong("Android APK GitHub Auto-Updater");
+                        let snap = self.android_update.clone().unwrap_or_default();
+                        match snap.state.as_str() {
+                            "checking" => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Checking GitHub releases...");
+                                });
+                            }
+                            "up_to_date" => {
+                                let ver = if snap.latest.is_empty() {
+                                    CURRENT_VERSION
+                                } else {
+                                    snap.latest.as_str()
+                                };
+                                ui.colored_label(
+                                    Color32::from_rgb(34, 197, 94),
+                                    format!("You are up to date (v{ver})."),
+                                );
+                            }
+                            "available" => {
+                                ui.colored_label(
+                                    Color32::from_rgb(249, 115, 22),
+                                    format!(
+                                        "New APK available: {} ({})",
+                                        snap.title, snap.tag_name
+                                    ),
+                                );
+                                if !snap.notes.is_empty() {
+                                    egui::ScrollArea::vertical()
+                                        .max_height(110.0)
+                                        .show(ui, |ui| {
+                                            ui.label(&snap.notes);
+                                        });
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(format!(
+                                            "⬇ Download & Install {}",
+                                            snap.tag_name
+                                        ))
+                                        .clicked()
+                                    {
+                                        crate::web::android_install_update();
+                                    }
+                                    if !snap.html_url.is_empty() {
+                                        ui.hyperlink_to("Release notes", &snap.html_url);
+                                    }
+                                });
+                            }
+                            "downloading" => {
+                                let frac = if snap.asset_size > 0 {
+                                    (snap.downloaded as f32 / snap.asset_size as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let mb_done = snap.downloaded as f64 / (1024.0 * 1024.0);
+                                let text = if snap.asset_size > 0 {
+                                    let mb_tot = snap.asset_size as f64 / (1024.0 * 1024.0);
+                                    format!("Downloading APK: {mb_done:.2} / {mb_tot:.2} MB")
+                                } else {
+                                    format!("Downloading APK: {mb_done:.2} MB")
+                                };
+                                ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+                            }
+                            "need_permission" => {
+                                ui.colored_label(
+                                    Color32::from_rgb(245, 158, 11),
+                                    "Allow 'Install unknown apps' for Rusted Physics in Android Settings, then tap Install APK.",
+                                );
+                                if ui.button("⬇ Install APK").clicked() {
+                                    crate::web::android_install_update();
+                                }
+                            }
+                            "ready" => {
+                                ui.colored_label(
+                                    Color32::from_rgb(34, 197, 94),
+                                    format!("APK {} downloaded and ready.", snap.tag_name),
+                                );
+                                if ui.button("⬇ Install APK Now").clicked() {
+                                    crate::web::android_install_update();
+                                }
+                            }
+                            "error" => {
+                                ui.colored_label(Color32::from_rgb(239, 68, 68), &snap.error);
+                            }
+                            _ => {
+                                ui.label("Check GitHub Releases for newer Rusted Physics APKs.");
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        let busy = matches!(snap.state.as_str(), "checking" | "downloading");
                         ui.horizontal(|ui| {
                             if ui
-                                .button(format!("⬇ Download & Install {}", rel.tag_name))
+                                .add_enabled(!busy, egui::Button::new("Check for Updates"))
                                 .clicked()
                             {
-                                self.update_status = UpdateStatus::Downloading {
-                                    downloaded: 0,
-                                    total: rel.asset_size,
-                                };
-                                self.update_rx = Some(spawn_install(rel.clone()));
+                                crate::web::android_check_updates();
                             }
-                            ui.hyperlink_to("Release notes", &rel.html_url);
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
                         });
-                    }
-                    UpdateStatus::Downloading { downloaded, total } => {
-                        let frac = if total > 0 {
-                            (downloaded as f32 / total as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-                        let text = if total > 0 {
-                            let mb_tot = total as f64 / (1024.0 * 1024.0);
-                            format!("Downloading update: {mb_done:.2} / {mb_tot:.2} MB")
-                        } else {
-                            format!("Downloading update: {mb_done:.2} MB")
-                        };
-                        ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
-                    }
-                    UpdateStatus::ReadyToRestart { version, path } => {
-                        ui.colored_label(
-                            Color32::from_rgb(34, 197, 94),
-                            format!("Installed Rusted Physics v{version}."),
+                    } else {
+                        ui.label("Web Studio (WebAssembly + WebGL2).");
+                        ui.label(
+                            "Pinch to zoom · Two-finger drag or drag empty space to pan.",
                         );
-                        if ui.button("↻ Restart Now").clicked() {
-                            match relaunch(&path) {
-                                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                                Err(e) => self.update_status = UpdateStatus::Error(e),
-                            }
+                        ui.add_space(6.0);
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
                         }
                     }
-                    UpdateStatus::Error(err) => {
-                        ui.colored_label(Color32::from_rgb(239, 68, 68), err);
-                    }
                 }
-
-                ui.add_space(6.0);
-                let busy = matches!(
-                    self.update_status,
-                    UpdateStatus::Checking | UpdateStatus::Downloading { .. }
-                );
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Check for Updates"))
-                        .clicked()
-                    {
-                        self.update_status = UpdateStatus::Checking;
-                        self.update_rx = Some(spawn_check());
-                    }
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
-                    }
-                });
             });
         self.show_about = open && !close_clicked;
     }
@@ -3197,13 +4107,15 @@ impl RustedPhysicsApp {
         let pan_down = ui.input(|i| {
             i.pointer.button_down(egui::PointerButton::Middle) || i.pointer.secondary_down()
         });
+        let canvas_hit = response.hovered() || response.is_pointer_button_down_on();
 
-        if (mid_pressed || sec_pressed) && response.hovered() {
+        if (mid_pressed || sec_pressed) && canvas_hit {
             if let Some(pos) = pointer_pos {
                 self.drag = DragState::Pan {
                     start_screen: pos,
                     last_screen: pos,
                     right_btn: sec_pressed,
+                    primary_btn: false,
                 };
                 return;
             }
@@ -3212,9 +4124,15 @@ impl RustedPhysicsApp {
             start_screen,
             last_screen,
             right_btn,
+            primary_btn,
         } = self.drag
         {
-            if pan_down {
+            let still_down = if primary_btn {
+                ui.input(|i| i.pointer.primary_down())
+            } else {
+                pan_down
+            };
+            if still_down {
                 if let Some(pos) = pointer_pos {
                     let delta = pos - last_screen;
                     self.camera.center.x -= delta.x as f64 / self.camera.ppm;
@@ -3223,6 +4141,7 @@ impl RustedPhysicsApp {
                         start_screen,
                         last_screen: pos,
                         right_btn,
+                        primary_btn,
                     };
                 }
             } else {
@@ -3268,7 +4187,7 @@ impl RustedPhysicsApp {
                 dragged = true;
             }
             let should_finish_drag = primary_released && dragged && pulleys.is_empty();
-            let clicked_next = primary_down && response.hovered();
+            let clicked_next = primary_down && canvas_hit;
 
             if clicked_next || should_finish_drag {
                 if clicked_next {
@@ -3358,11 +4277,11 @@ impl RustedPhysicsApp {
 
         // Multi-step custom polygon drawing.
         if let DragState::DrawPolygon { mut vertices } = self.drag.clone() {
-            if primary_down && response.hovered() {
+            if primary_down && canvas_hit {
                 let double_clicked =
                     ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
                 let pt = self.snap_point(world_pos);
-                let close_tol = 14.0 / self.camera.ppm;
+                let close_tol = 18.0 / self.camera.ppm;
                 let clicked_start = vertices.len() >= 3
                     && world_pos.distance(vertices[0]) <= close_tol;
 
@@ -3381,14 +4300,14 @@ impl RustedPhysicsApp {
             return;
         }
 
-        if primary_down && response.hovered() && self.context_menu.is_none() {
+        if primary_down && canvas_hit && self.context_menu.is_none() {
             match self.tool {
                 Tool::Select => {
                     // Check manipulation handles of currently selected body first!
                     if !self.running {
                         if let Some(Selection::Body(sel_id)) = self.selection {
                             if let Some(b) = self.scene.body(sel_id) {
-                                let handle_tol = 11.0 / self.camera.ppm;
+                                let handle_tol = 16.0 / self.camera.ppm;
                                 if let Shape::Polygon { vertices } = &b.shape {
                                     for (vi, &lv) in vertices.iter().enumerate() {
                                         if world_pos.distance(b.local_to_world(lv)) <= handle_tol {
@@ -3447,6 +4366,15 @@ impl RustedPhysicsApp {
                                     pushed_undo: false,
                                 };
                             }
+                        }
+                        None => {
+                            // Dragging empty canvas in Select tool smoothly pans (ideal for phones/tablets/trackpads).
+                            self.drag = DragState::Pan {
+                                start_screen: screen_pos,
+                                last_screen: screen_pos,
+                                right_btn: false,
+                                primary_btn: true,
+                            };
                         }
                         _ => {}
                     }
@@ -4386,7 +5314,9 @@ impl RustedPhysicsApp {
 
 impl eframe::App for RustedPhysicsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.applied_theme != Some(self.view.theme) {
+        if self.applied_theme != Some(self.view.theme)
+            || ctx.style().visuals.dark_mode != self.view.theme.is_dark()
+        {
             apply_studio_theme(ctx, self.view.theme);
             self.applied_theme = Some(self.view.theme);
         }
@@ -4417,12 +5347,22 @@ impl eframe::App for RustedPhysicsApp {
             ctx.request_repaint();
         }
 
-        self.ui_top_bar(ctx);
-        self.ui_status_bar(ctx);
-        self.ui_tool_dock(ctx);
-        self.ui_right_panel(ctx);
-        self.ui_graph_drawer(ctx);
-        self.ui_canvas(ctx);
+        let phone_mode = self.is_phone_ui(ctx);
+        if phone_mode {
+            self.ui_phone_top_bar(ctx);
+            self.ui_phone_tool_bar(ctx);
+            self.ui_phone_inspector_sheet(ctx);
+            self.ui_graph_drawer(ctx);
+            self.ui_canvas(ctx, true);
+            self.ui_phone_popovers(ctx);
+        } else {
+            self.ui_top_bar(ctx);
+            self.ui_status_bar(ctx);
+            self.ui_tool_dock(ctx);
+            self.ui_right_panel(ctx);
+            self.ui_graph_drawer(ctx);
+            self.ui_canvas(ctx, false);
+        }
         self.ui_context_menu(ctx);
         self.ui_shortcuts_modal(ctx);
         self.ui_about_and_updater(ctx);
