@@ -54,8 +54,8 @@ pub fn format_cli_report(scene: &Scene, telemetry: &SimTelemetry) -> String {
     let _ = writeln!(out, "\nDynamic Bodies:");
     let _ = writeln!(
         out,
-        "  {:<18} {:>8} {:>18} {:>18} {:>10} {:>10} {:>10}",
-        "Label", "Mass(kg)", "Pos (x,y) m", "Vel (vx,vy) m/s", "|a| m/s²", "|N| N", "|T| N"
+        "  {:<18} {:>8} {:>9} {:>18} {:>18} {:>10} {:>10} {:>10}",
+        "Label", "Mass(kg)", "ρ(kg/m²)", "Pos (x,y) m", "Vel (vx,vy) m/s", "|a| m/s²", "|N| N", "|T| N"
     );
     for b in &scene.bodies {
         if b.is_static {
@@ -64,9 +64,10 @@ pub fn format_cli_report(scene: &Scene, telemetry: &SimTelemetry) -> String {
         let bt = telemetry.bodies.get(&b.id).cloned().unwrap_or_default();
         let _ = writeln!(
             out,
-            "  {:<18} {:>8.2} ({:>7.3}, {:>7.3}) ({:>7.3}, {:>7.3}) {:>10.3} {:>10.2} {:>10.2}",
+            "  {:<18} {:>8.2} {:>9.2} ({:>7.3}, {:>7.3}) ({:>7.3}, {:>7.3}) {:>10.3} {:>10.2} {:>10.2}",
             b.label,
             b.mass,
+            b.density(),
             b.pos.x,
             b.pos.y,
             b.vel.x,

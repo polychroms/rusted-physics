@@ -52,6 +52,14 @@ pub struct Cli {
     #[arg(short, long, value_name = "G")]
     pub gravity: Option<f64>,
 
+    /// Set body area density in kg/m² (`RHO` for all dynamic bodies, or `LABEL=RHO`)
+    #[arg(long = "density", value_name = "[LABEL=]RHO")]
+    pub density: Vec<String>,
+
+    /// Override density (kg/m²) of all liquid/fluid buoyancy tanks
+    #[arg(long = "fluid-density", value_name = "RHO")]
+    pub fluid_density: Option<f64>,
+
     /// Override physics substeps per 1/60 s frame
     #[arg(long, value_name = "N")]
     pub substeps: Option<u32>,
@@ -124,6 +132,14 @@ pub enum Commands {
         #[arg(short, long, value_name = "G")]
         gravity: Option<f64>,
 
+        /// Set body area density (`RHO` or `LABEL=RHO` in kg/m²)
+        #[arg(long = "density", value_name = "[LABEL=]RHO")]
+        density: Vec<String>,
+
+        /// Override density (kg/m²) of fluid buoyancy tanks
+        #[arg(long = "fluid-density", value_name = "RHO")]
+        fluid_density: Option<f64>,
+
         /// Override physics substeps per frame
         #[arg(long, value_name = "N")]
         substeps: Option<u32>,
@@ -166,6 +182,14 @@ pub enum Commands {
         /// Hide Free-Body Diagram force vectors in exported SVG
         #[arg(long)]
         no_fbd: bool,
+
+        /// Set body area density (`RHO` or `LABEL=RHO` in kg/m²)
+        #[arg(long = "density", value_name = "[LABEL=]RHO")]
+        density: Vec<String>,
+
+        /// Override density (kg/m²) of fluid buoyancy tanks
+        #[arg(long = "fluid-density", value_name = "RHO")]
+        fluid_density: Option<f64>,
     },
 
     /// Run solver performance and SHM energy-conservation benchmark
@@ -191,11 +215,65 @@ pub struct HeadlessParams {
     pub fps: u32,
     pub gravity: Option<f64>,
     pub substeps: Option<u32>,
+    pub density: Vec<String>,
+    pub fluid_density: Option<f64>,
     pub csv_out: Option<PathBuf>,
     pub svg_out: Option<PathBuf>,
     pub scene_out: Option<PathBuf>,
     pub show_fbd_in_svg: bool,
     pub quiet: bool,
+}
+
+pub fn apply_density_overrides(
+    scene: &mut Scene,
+    density_specs: &[String],
+    fluid_density: Option<f64>,
+) -> Result<(), String> {
+    if let Some(rho) = fluid_density {
+        if !rho.is_finite() || rho <= 0.0 {
+            return Err(format!("Fluid density must be > 0, got {rho}"));
+        }
+        for fz in &mut scene.fluids {
+            fz.density = rho.clamp(0.05, 500.0);
+        }
+    }
+    for spec in density_specs {
+        if let Some((target_lbl, val_str)) = spec.split_once('=') {
+            let rho: f64 = val_str
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid density value in '{spec}'"))?;
+            if !rho.is_finite() || rho <= 0.0 {
+                return Err(format!("Density must be > 0 in '{spec}'"));
+            }
+            let needle = target_lbl.trim().to_ascii_lowercase();
+            let mut matched = false;
+            for b in &mut scene.bodies {
+                if !b.is_static && b.label.to_ascii_lowercase().contains(&needle) {
+                    b.set_density(rho);
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(format!("No dynamic body label matches '{target_lbl}'"));
+            }
+        } else {
+            let rho: f64 = spec
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid density value '{spec}'"))?;
+            if !rho.is_finite() || rho <= 0.0 {
+                return Err(format!("Density must be > 0, got {rho}"));
+            }
+            scene.settings.default_density = rho.clamp(0.01, 2000.0);
+            for b in &mut scene.bodies {
+                if !b.is_static {
+                    b.set_density(rho);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn load_scene_from_args(
@@ -251,6 +329,7 @@ pub fn execute_headless(params: &HeadlessParams) -> Result<(Scene, SimTelemetry)
     if let Some(sub) = params.substeps {
         scene.settings.substeps = sub.clamp(1, 256);
     }
+    apply_density_overrides(&mut scene, &params.density, params.fluid_density)?;
 
     let fps = params.fps.clamp(10, 1000);
     let dt = 1.0 / (fps as f64);
@@ -408,8 +487,12 @@ pub fn run_entry() -> Result<(), String> {
         output,
         time,
         no_fbd,
+        density,
+        fluid_density,
     }) = cli.command
     {
+        let mut combined_density = cli.density;
+        combined_density.extend(density);
         let params = HeadlessParams {
             scene_path: scene,
             preset,
@@ -417,6 +500,8 @@ pub fn run_entry() -> Result<(), String> {
             fps: 60,
             gravity: cli.gravity,
             substeps: cli.substeps,
+            density: combined_density,
+            fluid_density: fluid_density.or(cli.fluid_density),
             csv_out: None,
             svg_out: Some(output),
             scene_out: None,
@@ -438,12 +523,16 @@ pub fn run_entry() -> Result<(), String> {
         fps,
         gravity,
         substeps,
+        density,
+        fluid_density,
         csv,
         svg,
         save_scene,
         quiet,
     }) = cli.command
     {
+        let mut combined_density = cli.density;
+        combined_density.extend(density);
         let params = HeadlessParams {
             scene_path: scene,
             preset,
@@ -451,6 +540,8 @@ pub fn run_entry() -> Result<(), String> {
             fps,
             gravity: gravity.or(cli.gravity),
             substeps: substeps.or(cli.substeps),
+            density: combined_density,
+            fluid_density: fluid_density.or(cli.fluid_density),
             csv_out: csv,
             svg_out: svg,
             scene_out: save_scene,
@@ -484,6 +575,8 @@ pub fn run_entry() -> Result<(), String> {
             fps: cli.fps,
             gravity: cli.gravity,
             substeps: cli.substeps,
+            density: cli.density,
+            fluid_density: cli.fluid_density,
             csv_out: cli.export_csv,
             svg_out: cli.export_svg,
             scene_out: cli.save_scene,
@@ -496,13 +589,19 @@ pub fn run_entry() -> Result<(), String> {
 
     // Launch graphical studio.
     let mut initial_scene = load_scene_from_args(cli.scene.as_deref(), cli.preset.as_deref())?;
-    if let Some(g) = cli.gravity {
+    if cli.gravity.is_some()
+        || cli.substeps.is_some()
+        || !cli.density.is_empty()
+        || cli.fluid_density.is_some()
+    {
         let sc = initial_scene.get_or_insert_with(|| build_preset(PresetId::InclinedPlanePulley));
-        sc.settings.gravity = g.max(0.0);
-    }
-    if let Some(sub) = cli.substeps {
-        let sc = initial_scene.get_or_insert_with(|| build_preset(PresetId::InclinedPlanePulley));
-        sc.settings.substeps = sub.clamp(1, 256);
+        if let Some(g) = cli.gravity {
+            sc.settings.gravity = g.max(0.0);
+        }
+        if let Some(sub) = cli.substeps {
+            sc.settings.substeps = sub.clamp(1, 256);
+        }
+        apply_density_overrides(sc, &cli.density, cli.fluid_density)?;
     }
 
     let theme = match cli.theme.as_deref() {
@@ -569,6 +668,8 @@ mod tests {
             fps: 60,
             gravity: None,
             substeps: None,
+            density: Vec::new(),
+            fluid_density: None,
             csv_out: None,
             svg_out: None,
             scene_out: None,
@@ -578,6 +679,33 @@ mod tests {
         let (scene, tel) = execute_headless(&params).unwrap();
         assert!((tel.sim_time - 0.5).abs() < 1e-6);
         assert_eq!(scene.name, "Atwood Machine");
+    }
+
+    #[test]
+    fn cli_applies_body_and_fluid_density_overrides() {
+        let params = HeadlessParams {
+            scene_path: None,
+            preset: Some("archimedes".into()),
+            duration_s: 0.2,
+            fps: 60,
+            gravity: None,
+            substeps: None,
+            density: vec!["Wood=1.8".into()],
+            fluid_density: Some(3.6),
+            csv_out: None,
+            svg_out: None,
+            scene_out: None,
+            show_fbd_in_svg: true,
+            quiet: true,
+        };
+        let (scene, _) = execute_headless(&params).unwrap();
+        let wood = scene
+            .bodies
+            .iter()
+            .find(|b| b.label.contains("Wood"))
+            .unwrap();
+        assert!((wood.density() - 1.8).abs() < 1e-6);
+        assert!((scene.fluids[0].density - 3.6).abs() < 1e-6);
     }
 
     #[test]

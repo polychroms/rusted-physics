@@ -18,6 +18,10 @@ fn default_gravity() -> f64 {
     9.81
 }
 
+fn default_body_density() -> f64 {
+    2.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaterialPreset {
     Ice,
@@ -56,6 +60,17 @@ impl MaterialPreset {
             Self::Concrete => (0.65, 0.55, 0.05, [108, 120, 134]),
         }
     }
+
+    /// 2D area density in kg/m² scaled consistently with water (`2.5 kg/m²`).
+    pub fn density(self) -> f64 {
+        match self {
+            Self::Ice => 2.30,
+            Self::Wood => 1.25,
+            Self::Steel => 7.80,
+            Self::Rubber => 2.85,
+            Self::Concrete => 6.00,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +87,9 @@ pub struct WorldSettings {
     /// Constraint solver iterations per substep.
     #[serde(default = "default_solver_iters")]
     pub solver_iters: u32,
+    /// Default area density (kg/m²) assigned to newly drawn dynamic bodies.
+    #[serde(default = "default_body_density")]
+    pub default_density: f64,
 }
 
 impl Default for WorldSettings {
@@ -81,6 +99,7 @@ impl Default for WorldSettings {
             air_drag: 0.0,
             substeps: 32,
             solver_iters: 6,
+            default_density: default_body_density(),
         }
     }
 }
@@ -639,6 +658,9 @@ pub struct Body {
     pub is_static: bool,
     #[serde(default)]
     pub lock_rotation: bool,
+    /// When enabled, editing body dimensions scales mass to preserve `density()`.
+    #[serde(default)]
+    pub lock_density: bool,
     #[serde(default)]
     pub mu_s: f64,
     #[serde(default)]
@@ -673,6 +695,7 @@ impl Body {
             mass: 2.0,
             is_static,
             lock_rotation,
+            lock_density: false,
             mu_s: 0.30,
             mu_k: 0.25,
             restitution,
@@ -690,6 +713,21 @@ impl Body {
         if !self.is_static {
             self.color = col;
         }
+    }
+
+    #[inline]
+    pub fn area(&self) -> f64 {
+        self.shape.area()
+    }
+
+    #[inline]
+    pub fn density(&self) -> f64 {
+        self.mass / self.area().max(1e-9)
+    }
+
+    pub fn set_density(&mut self, rho: f64) {
+        let clamped = rho.clamp(0.01, 2000.0);
+        self.mass = (clamped * self.area()).clamp(0.01, 10000.0);
     }
 
     #[inline]
@@ -1348,5 +1386,35 @@ mod tests {
         );
         assert!(polygon_contains_point(&l_verts, Vec2::new(-0.4, -0.4)));
         assert!(!polygon_contains_point(&l_verts, Vec2::new(0.4, 0.4)));
+    }
+
+    #[test]
+    fn body_density_and_mass_stay_coupled_across_shapes() {
+        let mut box_body = Body::new(
+            1,
+            "Block",
+            Shape::Box {
+                width: 2.0,
+                height: 1.5,
+            },
+            Vec2::ZERO,
+        );
+        box_body.set_density(4.0);
+        assert!((box_body.area() - 3.0).abs() < 1e-9);
+        assert!((box_body.mass - 12.0).abs() < 1e-9);
+        assert!((box_body.density() - 4.0).abs() < 1e-9);
+
+        let poly_body = Body::new(
+            2,
+            "Hex",
+            Shape::Polygon {
+                vertices: regular_polygon_vertices(6, 1.0, 0.0),
+            },
+            Vec2::ZERO,
+        );
+        let mut pb = poly_body;
+        pb.set_density(2.5);
+        assert!((pb.mass - 2.5 * pb.area()).abs() < 1e-9);
+        assert!((pb.density() - 2.5).abs() < 1e-9);
     }
 }

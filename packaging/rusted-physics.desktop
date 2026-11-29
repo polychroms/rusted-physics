@@ -11,4 +11,4 @@ StartupNotify=true
 StartupWMClass=rusted-physics
 Categories=Science;Physics;
 Keywords=physics;simulation;mechanics;forces;springs;resorts;cables;pulleys;buoyancy;school;rusted-physics;
-X-AppImage-Version=0.4.0
+X-AppImage-Version=0.5.0

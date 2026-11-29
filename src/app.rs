@@ -617,7 +617,7 @@ impl RustedPhysicsApp {
     }
 
     fn commit_custom_polygon(&mut self, world_verts: &[Vec2], is_static: bool) {
-        let Some((local_ccw, centroid, area)) = normalize_polygon_ccw_and_centroid(world_verts)
+        let Some((local_ccw, centroid, _area)) = normalize_polygon_ccw_and_centroid(world_verts)
         else {
             self.set_status("Polygon needs ≥ 3 non-collinear points with non-zero area");
             return;
@@ -643,7 +643,7 @@ impl RustedPhysicsApp {
             body.restitution = 0.05;
             body.color = [100, 116, 139];
         } else {
-            body.mass = (area * 1.5).clamp(0.4, 25.0);
+            body.set_density(self.scene.settings.default_density);
             body.color = [168, 85, 247];
         }
         self.scene.bodies.push(body);
@@ -1110,6 +1110,9 @@ impl RustedPhysicsApp {
         match sel {
             Selection::Body(id) => {
                 if let Some(b) = self.scene.body_mut(id) {
+                    let prev_rho = b.density();
+                    let mut shape_resized = false;
+
                     ui.horizontal(|ui| {
                         ui.heading(format!("Body: {}", b.label));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1129,18 +1132,22 @@ impl RustedPhysicsApp {
                         edited |= ui.checkbox(&mut b.is_static, "Fixed").changed();
                         if !b.is_static {
                             edited |= ui.checkbox(&mut b.lock_rotation, "Lock Rot").changed();
+                            edited |= ui
+                                .checkbox(&mut b.lock_density, "Keep ρ")
+                                .on_hover_text("Automatically scale mass to keep density constant when resizing shape")
+                                .changed();
                         }
                         edited |= ui.checkbox(&mut b.collidable, "Collide").changed();
                     });
 
-                    // 1-Click Material Presets!
+                    // 1-Click Material Presets (surface friction, restitution & tint).
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Material:").weak());
                         for &mat in MaterialPreset::ALL {
                             let (ms, mk, e, _) = mat.params();
                             if ui
                                 .small_button(mat.name())
-                                .on_hover_text(format!("μs={ms:.2}, μk={mk:.2}, e={e:.2}"))
+                                .on_hover_text(format!("Surface: μs={ms:.2}, μk={mk:.2}, e={e:.2}"))
                                 .clicked()
                             {
                                 b.apply_material(mat);
@@ -1148,6 +1155,29 @@ impl RustedPhysicsApp {
                             }
                         }
                     });
+
+                    if !b.is_static {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Density ρ:").weak());
+                            for (name, rho) in [
+                                ("Cork", 0.6),
+                                ("Wood", 1.25),
+                                ("Ice", 2.30),
+                                ("Water", 2.50),
+                                ("Brick", 4.50),
+                                ("Steel", 7.80),
+                            ] {
+                                if ui
+                                    .small_button(name)
+                                    .on_hover_text(format!("Set ρ = {rho:.2} kg/m² (mass = ρ × area)"))
+                                    .clicked()
+                                {
+                                    b.set_density(rho);
+                                    edited = true;
+                                }
+                            }
+                        });
+                    }
 
                     egui::Grid::new("body_props")
                         .num_columns(2)
@@ -1159,11 +1189,30 @@ impl RustedPhysicsApp {
                                     .add(
                                         egui::DragValue::new(&mut b.mass)
                                             .speed(0.1)
-                                            .range(0.05..=500.0),
+                                            .range(0.01..=10000.0),
                                     )
                                     .changed();
                                 ui.end_row();
+
+                                let mut rho = b.density();
+                                ui.label("Density ρ (kg/m²)");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut rho)
+                                            .speed(0.05)
+                                            .range(0.01..=2000.0),
+                                    )
+                                    .on_hover_text("2D area density m / A (water tank default = 2.5 kg/m²)")
+                                    .changed()
+                                {
+                                    b.set_density(rho);
+                                    edited = true;
+                                }
+                                ui.end_row();
                             }
+                            ui.label("Area A (m²)");
+                            ui.monospace(format!("{:.3}", b.area()));
+                            ui.end_row();
                             ui.label("Position X (m)");
                             edited |= ui.add(egui::DragValue::new(&mut b.pos.x).speed(0.05)).changed();
                             ui.end_row();
@@ -1223,53 +1272,73 @@ impl RustedPhysicsApp {
                             match &mut b.shape {
                                 Shape::Box { width, height } => {
                                     ui.label("Width (m)");
-                                    edited |= ui
+                                    if ui
                                         .add(
                                             egui::DragValue::new(width)
                                                 .speed(0.05)
                                                 .range(0.15..=40.0),
                                         )
-                                        .changed();
+                                        .changed()
+                                    {
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
                                     ui.end_row();
                                     ui.label("Height (m)");
-                                    edited |= ui
+                                    if ui
                                         .add(
                                             egui::DragValue::new(height)
                                                 .speed(0.05)
                                                 .range(0.15..=40.0),
                                         )
-                                        .changed();
+                                        .changed()
+                                    {
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
                                     ui.end_row();
                                 }
                                 Shape::Circle { radius } | Shape::Pulley { radius } => {
                                     ui.label("Radius (m)");
-                                    edited |= ui
+                                    if ui
                                         .add(
                                             egui::DragValue::new(radius)
                                                 .speed(0.03)
                                                 .range(0.1..=10.0),
                                         )
-                                        .changed();
+                                        .changed()
+                                    {
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
                                     ui.end_row();
                                 }
                                 Shape::Ramp { base, height, flip } => {
                                     ui.label("Base (m)");
-                                    edited |= ui
+                                    if ui
                                         .add(
                                             egui::DragValue::new(base)
                                                 .speed(0.1)
                                                 .range(0.4..=30.0),
                                         )
-                                        .changed();
+                                        .changed()
+                                    {
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
                                     ui.end_row();
                                     ui.label("Height (m)");
-                                    edited |= ui
+                                    if ui
                                         .add(
                                             egui::DragValue::new(height)
                                                 .speed(0.1)
                                                 .range(0.2..=20.0),
                                         )
-                                        .changed();
+                                        .changed()
+                                    {
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
                                     ui.end_row();
                                     let mut alpha = height.atan2(*base).to_degrees();
                                     ui.label("Slope α (°)");
@@ -1283,17 +1352,14 @@ impl RustedPhysicsApp {
                                     {
                                         *height = *base * alpha.to_radians().tan();
                                         edited = true;
+                                        shape_resized = true;
                                     }
                                     ui.end_row();
                                     ui.label("Flip Slope");
                                     edited |= ui.checkbox(flip, "").changed();
                                     ui.end_row();
                                 }
-                                Shape::Polygon { .. } => {
-                                    ui.label("Area (m²)");
-                                    ui.monospace(format!("{:.3}", b.shape.area()));
-                                    ui.end_row();
-                                }
+                                Shape::Polygon { .. } => {}
                             }
                         });
 
@@ -1331,12 +1397,14 @@ impl RustedPhysicsApp {
                                     *v = *v * 0.9;
                                 }
                                 edited = true;
+                                shape_resized = true;
                             }
                             if ui.small_button("Scale +10%").clicked() {
                                 for v in vertices.iter_mut() {
                                     *v = *v * 1.1;
                                 }
                                 edited = true;
+                                shape_resized = true;
                             }
                             if ui
                                 .small_button("+ Split Edge")
@@ -1391,12 +1459,20 @@ impl RustedPhysicsApp {
                                         let can_del = vertices.len() > 3;
                                         for (vi, v) in vertices.iter_mut().enumerate() {
                                             ui.monospace(format!("v{vi}"));
-                                            edited |= ui
+                                            if ui
                                                 .add(egui::DragValue::new(&mut v.x).speed(0.05))
-                                                .changed();
-                                            edited |= ui
+                                                .changed()
+                                            {
+                                                edited = true;
+                                                shape_resized = true;
+                                            }
+                                            if ui
                                                 .add(egui::DragValue::new(&mut v.y).speed(0.05))
-                                                .changed();
+                                                .changed()
+                                            {
+                                                edited = true;
+                                                shape_resized = true;
+                                            }
                                             if can_del && ui.small_button("✕").clicked() {
                                                 del_idx = Some(vi);
                                             } else {
@@ -1409,7 +1485,12 @@ impl RustedPhysicsApp {
                         if let Some(di) = del_idx {
                             vertices.remove(di);
                             edited = true;
+                            shape_resized = true;
                         }
+                    }
+
+                    if shape_resized && !b.is_static && b.lock_density {
+                        b.set_density(prev_rho);
                     }
 
                     ui.horizontal(|ui| {
@@ -1877,6 +1958,17 @@ impl RustedPhysicsApp {
                     .changed();
                 ui.end_row();
 
+                ui.label("Default ρ0 (kg/m²)");
+                edited |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.scene.settings.default_density)
+                            .speed(0.05)
+                            .range(0.02..=2000.0),
+                    )
+                    .on_hover_text("Area density assigned to newly drawn dynamic shapes (mass = ρ0 × area)")
+                    .changed();
+                ui.end_row();
+
                 ui.label("Substeps / frame");
                 edited |= ui
                     .add(egui::DragValue::new(&mut self.scene.settings.substeps).range(8..=128))
@@ -1914,6 +2006,20 @@ impl RustedPhysicsApp {
                 if ui.small_button(lbl).clicked() {
                     self.scene.settings.gravity = g;
                     edited = true;
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("New ρ0:").weak());
+            for (lbl, rho) in [
+                ("Wood 1.25", 1.25),
+                ("Default 2.0", 2.0),
+                ("Water 2.5", 2.5),
+                ("Steel 7.8", 7.8),
+            ] {
+                if ui.small_button(lbl).clicked() {
+                    self.scene.settings.default_density = rho;
                 }
             }
         });
@@ -2163,10 +2269,28 @@ impl RustedPhysicsApp {
                     let p_lin = b.mass * b.vel.length();
                     let l_ang = inertia * b.omega;
                     ui.monospace(format!("Weight      G = mg = {:.3} N", b.mass * g));
-                    ui.monospace(format!("Area (2D)   V = {:.3} m²", b.shape.area()));
+                    ui.monospace(format!("Area (2D)   A = {:.3} m²", b.area()));
+                    ui.monospace(format!("Density     ρ = m/A = {:.3} kg/m²", b.density()));
                     ui.monospace(format!("Inertia     I = {:.4} kg·m²", inertia));
                     ui.monospace(format!("Momentum   |p| = mv = {:.3} kg·m/s", p_lin));
                     ui.monospace(format!("Ang. Mom.   L = Iω = {:+.3} kg·m²/s", l_ang));
+                    if !b.is_static {
+                        if let Some(fz) = self.scene.fluids.first() {
+                            let ratio = b.density() / fz.density.max(1e-9);
+                            if ratio < 1.0 {
+                                ui.monospace(format!(
+                                    "Buoyancy    Floats (~{:.0}% sub in {})",
+                                    ratio * 100.0,
+                                    fz.label
+                                ));
+                            } else {
+                                ui.monospace(format!(
+                                    "Buoyancy    Sinks in {} (ρ_f={:.2})",
+                                    fz.label, fz.density
+                                ));
+                            }
+                        }
+                    }
                     if b.angle.abs() > 0.02 && !b.is_static {
                         let a = b.angle.abs();
                         ui.separator();
@@ -2686,8 +2810,10 @@ impl RustedPhysicsApp {
                         });
                     });
 
-                // Sub-bar when Polygon tool is active: pick Free Draw vs N-gon / Star / L-Bar & Dynamic vs Static Rigid!
-                if matches!(self.tool, Tool::Polygon) {
+                // Sub-bar when Box/Circle/Polygon tool is active: pick New Density ρ0 and Polygon builder options!
+                let show_density_hud = matches!(self.tool, Tool::Box | Tool::Circle)
+                    || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
+                if matches!(self.tool, Tool::Polygon) || show_density_hud {
                     ui.add_space(5.0);
                     egui::Frame::NONE
                         .fill(bg)
@@ -2700,57 +2826,85 @@ impl RustedPhysicsApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(RichText::new("Body:").weak().size(11.0));
-                                ui.selectable_value(&mut self.poly_static, false, "● Dynamic")
-                                    .on_hover_text("Create moving/falling/rotating custom polygon body");
-                                ui.selectable_value(&mut self.poly_static, true, "⚓ Static (Rigid)")
-                                    .on_hover_text("Create fixed static rigid obstacle, ramp, or bowl");
-                                ui.separator();
-                                ui.label(RichText::new("Shape:").weak().size(11.0));
-                                for (mode, lbl) in [
-                                    (PolyDrawMode::FreeDraw, "Free Draw"),
-                                    (PolyDrawMode::Regular(3), "3-gon"),
-                                    (PolyDrawMode::Regular(5), "5-gon"),
-                                    (PolyDrawMode::Regular(6), "6-gon"),
-                                    (PolyDrawMode::Regular(8), "8-gon"),
-                                    (PolyDrawMode::Star, "Star"),
-                                    (PolyDrawMode::LBracket, "L-Bar"),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.poly_mode == mode, lbl)
-                                        .clicked()
-                                    {
-                                        self.poly_mode = mode;
-                                        self.drag = DragState::None;
+                                if matches!(self.tool, Tool::Polygon) {
+                                    ui.label(RichText::new("Body:").weak().size(11.0));
+                                    ui.selectable_value(&mut self.poly_static, false, "● Dynamic")
+                                        .on_hover_text("Create moving/falling/rotating custom polygon body");
+                                    ui.selectable_value(&mut self.poly_static, true, "⚓ Static (Rigid)")
+                                        .on_hover_text("Create fixed static rigid obstacle, ramp, or bowl");
+                                    ui.separator();
+                                    ui.label(RichText::new("Shape:").weak().size(11.0));
+                                    for (mode, lbl) in [
+                                        (PolyDrawMode::FreeDraw, "Free Draw"),
+                                        (PolyDrawMode::Regular(3), "3-gon"),
+                                        (PolyDrawMode::Regular(5), "5-gon"),
+                                        (PolyDrawMode::Regular(6), "6-gon"),
+                                        (PolyDrawMode::Regular(8), "8-gon"),
+                                        (PolyDrawMode::Star, "Star"),
+                                        (PolyDrawMode::LBracket, "L-Bar"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.poly_mode == mode, lbl)
+                                            .clicked()
+                                        {
+                                            self.poly_mode = mode;
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+
+                                    let pt_count = match &self.drag {
+                                        DragState::DrawPolygon { vertices } => vertices.len(),
+                                        _ => 0,
+                                    };
+                                    if pt_count > 0 {
+                                        ui.separator();
+                                        ui.monospace(format!("{pt_count} pts"));
+                                        if pt_count >= 3 && ui.small_button("✓ Finish").clicked() {
+                                            if let DragState::DrawPolygon { vertices } =
+                                                std::mem::replace(&mut self.drag, DragState::None)
+                                            {
+                                                self.commit_custom_polygon(
+                                                    &vertices,
+                                                    self.poly_static,
+                                                );
+                                            }
+                                        }
+                                        if ui.small_button("↶ Undo").clicked() {
+                                            if let DragState::DrawPolygon { ref mut vertices } =
+                                                self.drag
+                                            {
+                                                vertices.pop();
+                                                if vertices.is_empty() {
+                                                    self.drag = DragState::None;
+                                                }
+                                            }
+                                        }
+                                        if ui.small_button("✕").clicked() {
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                    if !self.poly_static {
+                                        ui.separator();
                                     }
                                 }
 
-                                let pt_count = match &self.drag {
-                                    DragState::DrawPolygon { vertices } => vertices.len(),
-                                    _ => 0,
-                                };
-                                if pt_count > 0 {
-                                    ui.separator();
-                                    ui.monospace(format!("{pt_count} pts"));
-                                    if pt_count >= 3 && ui.small_button("✓ Finish").clicked() {
-                                        if let DragState::DrawPolygon { vertices } =
-                                            std::mem::replace(&mut self.drag, DragState::None)
-                                        {
-                                            self.commit_custom_polygon(&vertices, self.poly_static);
+                                if show_density_hud {
+                                    ui.label(RichText::new("New ρ:").weak().size(11.0));
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.scene.settings.default_density,
+                                        )
+                                        .speed(0.05)
+                                        .range(0.02..=2000.0)
+                                        .suffix(" kg/m²"),
+                                    )
+                                    .on_hover_text("Density for newly created dynamic shapes");
+                                    for (lbl, rho) in
+                                        [("Wood", 1.25), ("Ice", 2.3), ("Water", 2.5), ("Steel", 7.8)]
+                                    {
+                                        if ui.small_button(lbl).clicked() {
+                                            self.scene.settings.default_density = rho;
                                         }
-                                    }
-                                    if ui.small_button("↶ Undo").clicked() {
-                                        if let DragState::DrawPolygon { ref mut vertices } =
-                                            self.drag
-                                        {
-                                            vertices.pop();
-                                            if vertices.is_empty() {
-                                                self.drag = DragState::None;
-                                            }
-                                        }
-                                    }
-                                    if ui.small_button("✕").clicked() {
-                                        self.drag = DragState::None;
                                     }
                                 }
                             });
@@ -2819,6 +2973,29 @@ impl RustedPhysicsApp {
                             }
                             self.commit_edit();
                             close_menu = true;
+                        }
+                    }
+                    if !self
+                        .scene
+                        .body(body_id)
+                        .is_none_or(|b| b.is_static)
+                    {
+                        ui.separator();
+                        ui.label(RichText::new("Set Density ρ (kg/m²)").weak().size(11.0));
+                        for (lbl, rho) in [
+                            ("Cork (0.6)", 0.6),
+                            ("Wood (1.25)", 1.25),
+                            ("Ice (2.3)", 2.30),
+                            ("Steel (7.8)", 7.80),
+                        ] {
+                            if ui.button(lbl).clicked() {
+                                self.push_undo();
+                                if let Some(b) = self.scene.body_mut(body_id) {
+                                    b.set_density(rho);
+                                }
+                                self.commit_edit();
+                                close_menu = true;
+                            }
                         }
                     }
                     ui.separator();
@@ -3607,6 +3784,7 @@ impl RustedPhysicsApp {
                                         }
                                         let new_pos = Vec2::new(cx / (3.0 * area2), cy / (3.0 * area2));
                                         if let Some(bm) = self.scene.body_mut(body_id) {
+                                            let prev_rho = bm.density();
                                             bm.pos = new_pos;
                                             bm.vel = Vec2::ZERO;
                                             bm.omega = 0.0;
@@ -3615,6 +3793,9 @@ impl RustedPhysicsApp {
                                                     .into_iter()
                                                     .map(|w| (w - new_pos).rotate_inv(bm.angle))
                                                     .collect();
+                                            }
+                                            if !bm.is_static && bm.lock_density {
+                                                bm.set_density(prev_rho);
                                             }
                                         }
                                         self.commit_edit();
@@ -3677,6 +3858,8 @@ impl RustedPhysicsApp {
                         body.is_static = true;
                         body.restitution = 0.0;
                         body.color = [108, 120, 134];
+                    } else {
+                        body.set_density(self.scene.settings.default_density);
                     }
                     self.scene.bodies.push(body);
                     self.selection = Some(Selection::Body(id));
@@ -3709,12 +3892,13 @@ impl RustedPhysicsApp {
                     let r = center.distance(end).max(0.35);
                     self.push_undo();
                     let id = self.scene.alloc_id();
-                    let body = Body::new(
+                    let mut body = Body::new(
                         id,
                         format!("B{}", self.scene.bodies.len() + 1),
                         Shape::Circle { radius: r },
                         center,
                     );
+                    body.set_density(self.scene.settings.default_density);
                     self.scene.bodies.push(body);
                     self.selection = Some(Selection::Body(id));
                     self.commit_edit();
