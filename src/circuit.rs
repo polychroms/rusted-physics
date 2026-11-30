@@ -11,7 +11,7 @@ pub enum PortInputMode {
 impl PortInputMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Generator => "Dynamo Spin",
+            Self::Generator => "Power IN (Dynamo)",
             Self::LightSensor => "Light Sensor",
             Self::SwitchGate => "Trigger Switch",
         }
@@ -422,10 +422,10 @@ impl CircuitSchematic {
             CircuitTemplate::DynamoLab => {
                 let mut s = Self::empty("Dynamo Power Unit");
                 s.add_component(
-                    CircuitCompKind::Dynamo {
-                        k_emf: 2.2,
-                        r_internal: 0.35,
-                        manual_omega: 6.0,
+                    CircuitCompKind::PortInput {
+                        port_name: "Dynamo".to_string(),
+                        mode: PortInputMode::Generator,
+                        k_scale: 2.2,
                     },
                     -4,
                     0,
@@ -561,6 +561,8 @@ pub struct ExternalPortInput {
     pub omega: f64,
     pub light: f64,
     pub trigger: bool,
+    pub ext_voltage: Option<f64>,
+    pub ext_resistance: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -897,8 +899,8 @@ pub fn solve_schematic(
             } => {
                 let ext = external_inputs.get(&comp.id).copied().unwrap_or_default();
                 let omega = if ext.linked { ext.omega } else { *manual_omega };
-                let e = *k_emf * omega.abs();
-                let r = r_internal.max(0.08);
+                let e = ext.ext_voltage.unwrap_or_else(|| *k_emf * omega.abs());
+                let r = ext.ext_resistance.unwrap_or(*r_internal).max(0.08);
                 let g = 1.0 / r;
                 stamp_resistor(&mut base_g, n, u, v, g, gnd);
                 stamp_current(&mut base_rhs, v, u, e * g, gnd);
@@ -917,8 +919,8 @@ pub fn solve_schematic(
                 let ext = external_inputs.get(&comp.id).copied().unwrap_or_default();
                 match mode {
                     PortInputMode::Generator => {
-                        let e = *k_scale * ext.omega.abs();
-                        let r = 0.35;
+                        let e = ext.ext_voltage.unwrap_or_else(|| *k_scale * ext.omega.abs());
+                        let r = ext.ext_resistance.unwrap_or(0.35).max(0.08);
                         let g = 1.0 / r;
                         stamp_resistor(&mut base_g, n, u, v, g, gnd);
                         stamp_current(&mut base_rhs, v, u, e * g, gnd);

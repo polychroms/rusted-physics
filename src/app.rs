@@ -146,7 +146,7 @@ impl Tool {
             Tool::Wheel => "Click center and drag outward to draw a wheel with selectable tire grip (auto-pins onto dynamic body)",
             Tool::Pulley => "Click to place a pulley wheel (toggle Fixed/Movable in Inspector)",
             Tool::Fluid => "Click and drag to create a liquid buoyancy tank (Archimedes FA = ρVg)",
-            Tool::Electric => "Place Lamp, Pump, Magnet, Motor, or drag wire between Circuit Box IN/OUT pins and devices",
+            Tool::Electric => "Place Dynamo (on cogwheel), Motor, Lamp, Pump, Magnet, or wire Circuit Box IN/OUT pins",
             Tool::Spring => "Click anchor A and drag to anchor B to attach a Hookean spring (resort)",
             Tool::Cable => "Click start anchor, optionally click pulleys to route around, then click end anchor (Esc cancels)",
             Tool::Rod => "Click anchor A and drag to anchor B to attach a rigid massless rod",
@@ -250,6 +250,10 @@ enum DragState {
         port_comp_id: u64,
         start_world: Vec2,
     },
+    WireFromDynamo {
+        dynamo_id: u64,
+        start_world: Vec2,
+    },
     CreatePump {
         start: Vec2,
     },
@@ -264,6 +268,7 @@ enum WorkspaceTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ElectricPlaceMode {
     Wire,
+    Dynamo,
     Motor,
     Light,
     Pump,
@@ -274,6 +279,7 @@ impl ElectricPlaceMode {
     fn label(self) -> &'static str {
         match self {
             Self::Wire => "Wire Pin",
+            Self::Dynamo => "Dynamo",
             Self::Motor => "Motor",
             Self::Light => "Light",
             Self::Pump => "Pump",
@@ -890,7 +896,12 @@ impl RustedPhysicsApp {
         self.commit_edit();
     }
 
-    fn attach_motor_to_body_or_pin(&mut self, world_pos: Vec2, source: Option<(u64, u64)>) -> Option<u64> {
+    fn attach_rotary_device_to_body_or_pin(
+        &mut self,
+        world_pos: Vec2,
+        kind: ElectricDeviceKind,
+        source: Option<(u64, u64)>,
+    ) -> Option<u64> {
         let tol = 18.0 / self.camera.ppm;
         let existing_pin = self
             .scene
@@ -916,30 +927,50 @@ impl RustedPhysicsApp {
                 .find(|b| !b.is_static && b.contains_world_point(world_pos))?;
             let bid = b.id;
             let center = b.pos;
-            let pid = self.scene.alloc_id();
-            self.scene.pins.push(PinJoint::new(
-                pid,
-                format!("Axle {}", self.scene.pins.len() + 1),
-                Anchor::Body {
-                    body_id: bid,
-                    local: Vec2::ZERO,
-                },
-                Anchor::World(center),
-            ));
-            (pid, center)
+            // Reuse an existing center axle pin on this cogwheel/wheel/body instead of duplicating pins.
+            if let Some(axle) = self.scene.pins.iter().rev().find(|p| {
+                matches!(
+                    (p.a, p.b),
+                    (Anchor::Body { body_id: id, local }, _)
+                        | (_, Anchor::Body { body_id: id, local })
+                        if id == bid && local.length() < 0.25
+                )
+            }) {
+                let pos = self.scene.anchor_world(axle.a).unwrap_or(center);
+                (axle.id, pos)
+            } else {
+                let pid = self.scene.alloc_id();
+                self.scene.pins.push(PinJoint::new(
+                    pid,
+                    format!("Axle {}", self.scene.pins.len() + 1),
+                    Anchor::Body {
+                        body_id: bid,
+                        local: Vec2::ZERO,
+                    },
+                    Anchor::World(center),
+                ));
+                (pid, center)
+            }
         };
 
         let id = self.scene.alloc_id();
+        let prefix = if kind == ElectricDeviceKind::Dynamo {
+            "Dynamo"
+        } else {
+            "Motor"
+        };
         let mut dev = ElectricDevice::new(
             id,
-            format!("Motor {}", self.scene.electric_devices.len() + 1),
-            ElectricDeviceKind::Motor,
+            format!("{prefix} {}", self.scene.electric_devices.len() + 1),
+            kind,
             pin_pos,
         );
         dev.target_pin_id = Some(pin_id);
-        if let Some((cid, pid)) = source {
-            dev.source_circuit_id = Some(cid);
-            dev.source_port_id = Some(pid);
+        if kind == ElectricDeviceKind::Motor {
+            if let Some((cid, pid)) = source {
+                dev.source_circuit_id = Some(cid);
+                dev.source_port_id = Some(pid);
+            }
         }
         self.scene.electric_devices.push(dev);
         Some(id)
@@ -1819,6 +1850,7 @@ impl RustedPhysicsApp {
                                 if matches!(self.tool, Tool::Electric) {
                                     for mode in [
                                         ElectricPlaceMode::Wire,
+                                        ElectricPlaceMode::Dynamo,
                                         ElectricPlaceMode::Motor,
                                         ElectricPlaceMode::Light,
                                         ElectricPlaceMode::Pump,
@@ -3227,6 +3259,13 @@ impl RustedPhysicsApp {
                     .iter()
                     .map(|b| (b.id, b.label.clone()))
                     .collect();
+                let dynamo_opts: Vec<(u64, String)> = self
+                    .scene
+                    .electric_devices
+                    .iter()
+                    .filter(|d| d.kind == ElectricDeviceKind::Dynamo)
+                    .map(|d| (d.id, d.label.clone()))
+                    .collect();
                 let c_tel = self.telemetry.circuits.get(&id).cloned();
 
                 if let Some(cm) = self.scene.circuits.iter_mut().find(|x| x.id == id) {
@@ -3278,6 +3317,11 @@ impl RustedPhysicsApp {
                             let cur = cm.link_for(pid);
                             let cur_lbl = match cur {
                                 None => "Unlinked".to_string(),
+                                Some(CircuitInSource::Dynamo(did)) => dynamo_opts
+                                    .iter()
+                                    .find(|x| x.0 == did)
+                                    .map(|x| format!("⚡ Dynamo: {}", x.1))
+                                    .unwrap_or_else(|| format!("Dynamo #{did}")),
                                 Some(CircuitInSource::BodySpin(bid)) => body_opts
                                     .iter()
                                     .find(|x| x.0 == bid)
@@ -3298,6 +3342,15 @@ impl RustedPhysicsApp {
                                     .show_ui(ui, |ui| {
                                         if ui.selectable_label(cur.is_none(), "Unlinked").clicked() {
                                             bind_requests.push((pid, None));
+                                        }
+                                        for (did, dlbl) in &dynamo_opts {
+                                            let src = CircuitInSource::Dynamo(*did);
+                                            if ui
+                                                .selectable_label(cur == Some(src), format!("⚡ Dynamo: {dlbl}"))
+                                                .clicked()
+                                            {
+                                                bind_requests.push((pid, Some(src)));
+                                            }
                                         }
                                         if ui
                                             .selectable_label(
@@ -3407,6 +3460,29 @@ impl RustedPhysicsApp {
                             .map(move |(pid, plbl)| (cid, clbl.clone(), pid, plbl))
                     })
                     .collect();
+                let circuit_in_ports: Vec<(u64, String, u64, String)> = self
+                    .scene
+                    .circuits
+                    .iter()
+                    .flat_map(|cm| {
+                        let clbl = cm.label.clone();
+                        let cid = cm.id;
+                        cm.input_ports()
+                            .into_iter()
+                            .map(move |(pid, plbl, _)| (cid, clbl.clone(), pid, plbl))
+                    })
+                    .collect();
+                let current_dyn_target: Option<(u64, u64)> = self
+                    .scene
+                    .circuits
+                    .iter()
+                    .find_map(|cm| {
+                        cm.in_links
+                            .iter()
+                            .find(|l| l.source == Some(CircuitInSource::Dynamo(id)))
+                            .map(|l| (cm.id, l.port_comp_id))
+                    });
+                let mut set_dyn_target: Option<Option<(u64, u64)>> = None;
                 let dtel = self.telemetry.electric_devices.get(&id).cloned();
 
                 if let Some(dev) = self.scene.electric_devices.iter_mut().find(|x| x.id == id) {
@@ -3414,49 +3490,83 @@ impl RustedPhysicsApp {
                     ui.separator();
                     edited |= ui.text_edit_singleline(&mut dev.label).changed();
 
-                    let cur_src = match (dev.source_circuit_id, dev.source_port_id) {
-                        (Some(cid), Some(pid)) => circuit_ports
-                            .iter()
-                            .find(|x| x.0 == cid && x.2 == pid)
-                            .map(|x| format!("{} → {}", x.1, x.3))
-                            .unwrap_or_else(|| "Unwired".to_string()),
-                        _ => "Unwired".to_string(),
-                    };
-                    egui::ComboBox::from_label("Power Source")
-                        .selected_text(cur_src)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(dev.source_circuit_id.is_none(), "Unwired")
-                                .clicked()
-                            {
-                                dev.source_circuit_id = None;
-                                dev.source_port_id = None;
-                                edited = true;
-                            }
-                            for (cid, clbl, pid, plbl) in &circuit_ports {
-                                let sel_this =
-                                    dev.source_circuit_id == Some(*cid) && dev.source_port_id == Some(*pid);
+                    if dev.kind == ElectricDeviceKind::Dynamo {
+                        let cur_dst = match current_dyn_target {
+                            Some((cid, pid)) => circuit_in_ports
+                                .iter()
+                                .find(|x| x.0 == cid && x.2 == pid)
+                                .map(|x| format!("{} → IN:{}", x.1, x.3))
+                                .unwrap_or_else(|| "Unwired".to_string()),
+                            None => "Unwired".to_string(),
+                        };
+                        egui::ComboBox::from_label("Feeds Circuit IN")
+                            .selected_text(cur_dst)
+                            .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(sel_this, format!("{clbl} → OUT:{plbl}"))
+                                    .selectable_label(current_dyn_target.is_none(), "Unwired")
                                     .clicked()
                                 {
-                                    dev.source_circuit_id = Some(*cid);
-                                    dev.source_port_id = Some(*pid);
+                                    set_dyn_target = Some(None);
+                                }
+                                for (cid, clbl, pid, plbl) in &circuit_in_ports {
+                                    let sel_this = current_dyn_target == Some((*cid, *pid));
+                                    if ui
+                                        .selectable_label(sel_this, format!("{clbl} → IN:{plbl}"))
+                                        .clicked()
+                                    {
+                                        set_dyn_target = Some(Some((*cid, *pid)));
+                                    }
+                                }
+                            });
+                    } else {
+                        let cur_src = match (dev.source_circuit_id, dev.source_port_id) {
+                            (Some(cid), Some(pid)) => circuit_ports
+                                .iter()
+                                .find(|x| x.0 == cid && x.2 == pid)
+                                .map(|x| format!("{} → {}", x.1, x.3))
+                                .unwrap_or_else(|| "Unwired".to_string()),
+                            _ => "Unwired".to_string(),
+                        };
+                        egui::ComboBox::from_label("Power Source")
+                            .selected_text(cur_src)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(dev.source_circuit_id.is_none(), "Unwired")
+                                    .clicked()
+                                {
+                                    dev.source_circuit_id = None;
+                                    dev.source_port_id = None;
                                     edited = true;
                                 }
-                            }
-                        });
+                                for (cid, clbl, pid, plbl) in &circuit_ports {
+                                    let sel_this =
+                                        dev.source_circuit_id == Some(*cid) && dev.source_port_id == Some(*pid);
+                                    if ui
+                                        .selectable_label(sel_this, format!("{clbl} → OUT:{plbl}"))
+                                        .clicked()
+                                    {
+                                        dev.source_circuit_id = Some(*cid);
+                                        dev.source_port_id = Some(*pid);
+                                        edited = true;
+                                    }
+                                }
+                            });
+                    }
 
                     egui::Grid::new("elec_dev_props")
                         .num_columns(2)
                         .striped(true)
                         .show(ui, |ui| {
-                            ui.label("Resistance (Ω)");
+                            ui.label(if dev.kind == ElectricDeviceKind::Dynamo {
+                                "Internal R (Ω)"
+                            } else {
+                                "Resistance (Ω)"
+                            });
                             edited |= ui
                                 .add(
                                     egui::DragValue::new(&mut dev.resistance)
                                         .speed(0.1)
-                                        .range(0.4..=200.0),
+                                        .range(0.1..=200.0),
                                 )
                                 .changed();
                             ui.end_row();
@@ -3470,8 +3580,22 @@ impl RustedPhysicsApp {
                                     )
                                     .changed();
                                 ui.end_row();
+                            } else if dev.kind == ElectricDeviceKind::Dynamo {
+                                ui.label("Dynamo k_emf (V·s/rad)");
+                                edited |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut dev.kv)
+                                            .speed(0.1)
+                                            .range(0.2..=12.0),
+                                    )
+                                    .changed();
+                                ui.end_row();
                             }
-                            ui.label("Strength / Gain");
+                            ui.label(if dev.kind == ElectricDeviceKind::Dynamo {
+                                "Max Brake Torque (N·m)"
+                            } else {
+                                "Strength / Gain"
+                            });
                             edited |= ui
                                 .add(
                                     egui::DragValue::new(&mut dev.strength)
@@ -3522,6 +3646,21 @@ impl RustedPhysicsApp {
                     }
                 } else {
                     self.selection = None;
+                }
+                if let Some(new_target) = set_dyn_target {
+                    for cm in &mut self.scene.circuits {
+                        for link in &mut cm.in_links {
+                            if link.source == Some(CircuitInSource::Dynamo(id)) {
+                                link.source = None;
+                            }
+                        }
+                    }
+                    if let Some((cid, pid)) = new_target {
+                        if let Some(cm) = self.scene.circuits.iter_mut().find(|c| c.id == cid) {
+                            cm.set_link(pid, Some(CircuitInSource::Dynamo(id)));
+                        }
+                    }
+                    edited = true;
                 }
             }
         }
@@ -4526,6 +4665,7 @@ impl RustedPhysicsApp {
                                     ui.label(RichText::new("Mode:").weak().size(11.0));
                                     for mode in [
                                         ElectricPlaceMode::Wire,
+                                        ElectricPlaceMode::Dynamo,
                                         ElectricPlaceMode::Motor,
                                         ElectricPlaceMode::Light,
                                         ElectricPlaceMode::Pump,
@@ -5148,20 +5288,28 @@ impl RustedPhysicsApp {
                     };
                 }
             } else {
-                // Quick right-click without dragging opens body context menu!
+                // Quick right-click opens body context menu, or on empty space clears selection & returns to Select tool.
                 if right_btn {
                     if let Some(pos) = pointer_pos {
                         if pos.distance(start_screen) < 5.5 {
                             let wp = self.camera.screen_to_world(pos, rect);
-                            if let Some(Selection::Body(bid)) = hit_test(
+                            match hit_test(
                                 &self.scene,
                                 &self.telemetry,
                                 wp,
                                 &self.camera,
                                 &self.view,
                             ) {
-                                self.selection = Some(Selection::Body(bid));
-                                self.context_menu = Some((pos, bid));
+                                Some(Selection::Body(bid)) => {
+                                    self.selection = Some(Selection::Body(bid));
+                                    self.context_menu = Some((pos, bid));
+                                }
+                                None => {
+                                    self.selection = None;
+                                    self.context_menu = None;
+                                    self.tool = Tool::Select;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -5479,11 +5627,68 @@ impl RustedPhysicsApp {
                     });
                     match self.electric_mode {
                         ElectricPlaceMode::Wire => {
-                            self.set_status("Drag from a Circuit Box IN or OUT pin to wire!");
+                            if let Some(Selection::ElectricDevice(did)) = hit_test(
+                                &self.scene,
+                                &self.telemetry,
+                                world_pos,
+                                &self.camera,
+                                &self.view,
+                            ) {
+                                if let Some(dev) = self
+                                    .scene
+                                    .electric_devices
+                                    .iter()
+                                    .find(|d| d.id == did && d.kind == ElectricDeviceKind::Dynamo)
+                                {
+                                    self.selection = Some(Selection::ElectricDevice(did));
+                                    self.drag = DragState::WireFromDynamo {
+                                        dynamo_id: did,
+                                        start_world: dev.world_pos(&self.scene),
+                                    };
+                                    return;
+                                }
+                            }
+                            self.set_status("Drag from a Dynamo or Circuit Box IN/OUT pin to wire!");
+                        }
+                        ElectricPlaceMode::Dynamo => {
+                            self.push_undo();
+                            if let Some(did) = self.attach_rotary_device_to_body_or_pin(
+                                world_pos,
+                                ElectricDeviceKind::Dynamo,
+                                None,
+                            ) {
+                                // Auto-wire new Dynamo to the first unlinked Generator IN port if present.
+                                let first_open_in = self.scene.circuits.iter().find_map(|cm| {
+                                    cm.input_ports().into_iter().find_map(|(pid, _, mode)| {
+                                        (mode == crate::circuit::PortInputMode::Generator
+                                            && cm.link_for(pid).is_none())
+                                        .then_some((cm.id, pid))
+                                    })
+                                });
+                                if let Some((cid, pid)) = first_open_in {
+                                    if let Some(cm) =
+                                        self.scene.circuits.iter_mut().find(|c| c.id == cid)
+                                    {
+                                        cm.set_link(pid, Some(CircuitInSource::Dynamo(did)));
+                                    }
+                                    self.set_status("Attached Dynamo & wired to Circuit IN!");
+                                } else {
+                                    self.set_status("Attached Dynamo — wire to a Circuit Box IN pin!");
+                                }
+                                self.selection = Some(Selection::ElectricDevice(did));
+                                self.commit_edit();
+                            } else {
+                                self.undo_stack.pop();
+                                self.set_status("Click a Cogwheel, Wheel, Body, or PinJoint to attach a Dynamo");
+                            }
                         }
                         ElectricPlaceMode::Motor => {
                             self.push_undo();
-                            if let Some(did) = self.attach_motor_to_body_or_pin(world_pos, first_out) {
+                            if let Some(did) = self.attach_rotary_device_to_body_or_pin(
+                                world_pos,
+                                ElectricDeviceKind::Motor,
+                                first_out,
+                            ) {
                                 self.selection = Some(Selection::ElectricDevice(did));
                                 self.commit_edit();
                             } else {
@@ -6234,18 +6439,30 @@ impl RustedPhysicsApp {
                             &self.view,
                         );
                         if let Some(Selection::ElectricDevice(did)) = hit {
-                            self.push_undo();
-                            if let Some(d) =
-                                self.scene.electric_devices.iter_mut().find(|d| d.id == did)
-                            {
-                                d.source_circuit_id = Some(circuit_id);
-                                d.source_port_id = Some(port_comp_id);
+                            let is_dynamo = self
+                                .scene
+                                .electric_devices
+                                .iter()
+                                .find(|d| d.id == did)
+                                .is_some_and(|d| d.kind == ElectricDeviceKind::Dynamo);
+                            if !is_dynamo {
+                                self.push_undo();
+                                if let Some(d) =
+                                    self.scene.electric_devices.iter_mut().find(|d| d.id == did)
+                                {
+                                    d.source_circuit_id = Some(circuit_id);
+                                    d.source_port_id = Some(port_comp_id);
+                                }
+                                self.selection = Some(Selection::ElectricDevice(did));
+                                self.commit_edit();
+                            } else {
+                                self.set_status("Wire a Dynamo to a Circuit IN pin (not OUT)");
                             }
-                            self.selection = Some(Selection::ElectricDevice(did));
-                            self.commit_edit();
-                        } else if let Some(did) = self
-                            .attach_motor_to_body_or_pin(world_pos, Some((circuit_id, port_comp_id)))
-                        {
+                        } else if let Some(did) = self.attach_rotary_device_to_body_or_pin(
+                            world_pos,
+                            ElectricDeviceKind::Motor,
+                            Some((circuit_id, port_comp_id)),
+                        ) {
                             self.selection = Some(Selection::ElectricDevice(did));
                             self.commit_edit();
                         } else {
@@ -6278,10 +6495,62 @@ impl RustedPhysicsApp {
                             &self.camera,
                             &self.view,
                         );
+                        let port_mode = self
+                            .scene
+                            .circuits
+                            .iter()
+                            .find(|c| c.id == circuit_id)
+                            .and_then(|cm| {
+                                cm.input_ports()
+                                    .into_iter()
+                                    .find(|(pid, _, _)| *pid == port_comp_id)
+                                    .map(|(_, _, m)| m)
+                            });
                         let src = match hit {
-                            Some(Selection::Body(bid)) => Some(CircuitInSource::BodySpin(bid)),
-                            Some(Selection::Pin(pid)) => Some(CircuitInSource::PinSpin(pid)),
-                            Some(Selection::ElectricDevice(_)) => Some(CircuitInSource::LightLevel),
+                            Some(Selection::ElectricDevice(did)) => {
+                                let dev_kind = self
+                                    .scene
+                                    .electric_devices
+                                    .iter()
+                                    .find(|d| d.id == did)
+                                    .map(|d| d.kind);
+                                match dev_kind {
+                                    Some(ElectricDeviceKind::Dynamo) => {
+                                        Some(CircuitInSource::Dynamo(did))
+                                    }
+                                    Some(ElectricDeviceKind::Light) => {
+                                        Some(CircuitInSource::LightLevel)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            Some(Selection::Body(bid))
+                                if matches!(port_mode, Some(crate::circuit::PortInputMode::SwitchGate)) =>
+                            {
+                                Some(CircuitInSource::BodyContact(bid))
+                            }
+                            Some(Selection::Body(_)) | Some(Selection::Pin(_)) => {
+                                self.push_undo();
+                                if let Some(did) = self.attach_rotary_device_to_body_or_pin(
+                                    world_pos,
+                                    ElectricDeviceKind::Dynamo,
+                                    None,
+                                ) {
+                                    if let Some(cm) = self
+                                        .scene
+                                        .circuits
+                                        .iter_mut()
+                                        .find(|c| c.id == circuit_id)
+                                    {
+                                        cm.set_link(port_comp_id, Some(CircuitInSource::Dynamo(did)));
+                                    }
+                                    self.selection = Some(Selection::ElectricDevice(did));
+                                    self.commit_edit();
+                                    return;
+                                }
+                                self.undo_stack.pop();
+                                None
+                            }
                             _ => None,
                         };
                         if let Some(src) = src {
@@ -6293,6 +6562,44 @@ impl RustedPhysicsApp {
                             }
                             self.commit_edit();
                         }
+                    }
+                }
+                DragState::WireFromDynamo {
+                    dynamo_id,
+                    start_world,
+                } if start_world.distance(world_pos) > 0.25 => {
+                    let target_port = if let Some((cid, false, pid, _)) =
+                        hit_circuit_pin(&self.scene, world_pos, &self.camera)
+                    {
+                        Some((cid, pid))
+                    } else if let Some(Selection::Circuit(cid)) = hit_test(
+                        &self.scene,
+                        &self.telemetry,
+                        world_pos,
+                        &self.camera,
+                        &self.view,
+                    ) {
+                        self.scene
+                            .circuits
+                            .iter()
+                            .find(|c| c.id == cid)
+                            .and_then(|cm| {
+                                cm.input_ports()
+                                    .into_iter()
+                                    .find(|(_, _, m)| *m == crate::circuit::PortInputMode::Generator)
+                                    .or_else(|| cm.input_ports().into_iter().next())
+                                    .map(|(pid, _, _)| (cid, pid))
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some((cid, pid)) = target_port {
+                        self.push_undo();
+                        if let Some(cm) = self.scene.circuits.iter_mut().find(|c| c.id == cid) {
+                            cm.set_link(pid, Some(CircuitInSource::Dynamo(dynamo_id)));
+                        }
+                        self.commit_edit();
+                        self.set_status("Wired Dynamo into Circuit Box IN!");
                     }
                 }
                 _ => {}
@@ -6766,12 +7073,24 @@ impl RustedPhysicsApp {
                 let hint = if *is_output {
                     "Drop on Lamp/Pump/Magnet/Wheel or empty canvas"
                 } else {
-                    "Drop on spinning Wheel/Cog/Body or Light"
+                    "Drop on Dynamo, Cogwheel/Wheel, or Light"
                 };
                 draw_badge(
                     painter,
                     hover_screen + EguiVec2::new(14.0, -14.0),
                     hint,
+                    col,
+                    &pal,
+                );
+            }
+            DragState::WireFromDynamo { start_world, .. } => {
+                let sa = self.camera.world_to_screen(*start_world, rect);
+                let col = Color32::from_rgb(16, 185, 129);
+                draw_electric_wire_curve(painter, sa, hover_screen, col, 5.0, self.telemetry.sim_time);
+                draw_badge(
+                    painter,
+                    hover_screen + EguiVec2::new(14.0, -14.0),
+                    "Drop on Circuit Box IN pin",
                     col,
                     &pal,
                 );
@@ -7151,5 +7470,67 @@ mod tests {
         let (r64, t64, d64, _, _) = app.resolve_cogwheel_draft(Vec2::new(10.0, 0.0), 2.0);
         assert_eq!(t64, 64);
         assert_eq!(cogwheel_outline_vertices(r64, t64, d64).len(), 64 * 4);
+    }
+
+    #[test]
+    fn right_click_on_empty_space_deselects_and_returns_to_select_tool() {
+        let mut app = new_test_app();
+        app.scene = build_preset(PresetId::BlankCanvas);
+        app.need_fit = false;
+        app.camera.center = Vec2::new(0.0, 4.0);
+        app.camera.ppm = 40.0;
+        let first_body_id = app.scene.bodies[0].id;
+        app.selection = Some(Selection::Body(first_body_id));
+        app.tool = Tool::Cogwheel;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, EguiVec2::new(800.0, 600.0));
+        // Empty sky far below HUD pills (y ~ 0..130) and above ground (y ~ 460).
+        let empty_pos = Pos2::new(400.0, 260.0);
+
+        // Frame 1: initialize CentralPanel area rect; Frame 2: prime hover over empty sky.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |c| app.ui_canvas(c, false),
+        );
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(empty_pos)],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| app.ui_canvas(c, false));
+
+        // Right-click press on empty space.
+        raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerButton {
+                pos: empty_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| app.ui_canvas(c, false));
+
+        // Release at same spot -> quick right-click clears selection & returns to Tool::Select.
+        raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerButton {
+                pos: empty_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| app.ui_canvas(c, false));
+
+        assert!(app.selection.is_none(), "selection must clear on empty right-click");
+        assert_eq!(app.tool, Tool::Select, "tool must reset to Tool::Select on empty right-click");
+        assert!(app.context_menu.is_none());
     }
 }

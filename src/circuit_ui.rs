@@ -27,14 +27,13 @@ pub enum CircuitLabAction {
 const PALETTE_ITEMS: &[(usize, &str, &str)] = &[
     (0, "Battery", "DC cell"),
     (1, "Solar", "Photovoltaic cell"),
-    (2, "Dynamo", "Shaft generator"),
     (3, "Switch", "Toggle switch"),
     (4, "Resistor", "Fixed resistor"),
     (5, "Pot", "Variable resistor"),
     (6, "Diode", "One-way diode"),
     (7, "Capacitor", "Filter capacitor"),
     (8, "Lamp", "Indicator bulb"),
-    (9, "IN Port", "Box input pin"),
+    (9, "IN Port", "External Dynamo / sensor input pin"),
     (10, "OUT Port", "Box output pin"),
     (11, "Ground", "0V reference"),
 ];
@@ -703,7 +702,16 @@ impl CircuitLabState {
         if !self.multi_touch_lock {
             if let Some(pointer_pos) = resp.interact_pointer_pos().filter(|p| !zoom_rect.contains(*p)) {
                 let g = self.screen_to_grid(avail, pointer_pos);
-                if resp.clicked_by(egui::PointerButton::Primary) {
+                if resp.clicked_by(egui::PointerButton::Secondary) {
+                    if self.hit_component(g).is_none()
+                        && self.hit_wire(avail, pointer_pos, wire_tol).is_none()
+                    {
+                        self.selected_comp = None;
+                        self.selected_wire = None;
+                        self.wire_start = None;
+                        self.tool = LabTool::Select;
+                    }
+                } else if resp.clicked_by(egui::PointerButton::Primary) {
                     match self.tool {
                         LabTool::Place(idx) => {
                             let (_, kind) = CircuitCompKind::default_for_palette(idx);

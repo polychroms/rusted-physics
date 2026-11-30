@@ -422,6 +422,7 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
         let p = dev.world_pos(scene);
         let col = match dev.kind {
             ElectricDeviceKind::Motor => "#F59E0B",
+            ElectricDeviceKind::Dynamo => "#10B981",
             ElectricDeviceKind::Light => "#FACC15",
             ElectricDeviceKind::Pump => "#0EA5E9",
             ElectricDeviceKind::Electromagnet => "#A855F7",

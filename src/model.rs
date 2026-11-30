@@ -1301,6 +1301,7 @@ fn clip_poly_to_rect(poly: &[Vec2], min_p: Vec2, max_p: Vec2) -> Vec<Vec2> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CircuitInSource {
+    Dynamo(u64),
     BodySpin(u64),
     PinSpin(u64),
     LightLevel,
@@ -1401,6 +1402,7 @@ impl CircuitModule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ElectricDeviceKind {
     Motor,
+    Dynamo,
     Light,
     Pump,
     Electromagnet,
@@ -1410,6 +1412,7 @@ impl ElectricDeviceKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Motor => "Electric Motor",
+            Self::Dynamo => "Dynamo (Generator)",
             Self::Light => "Electric Light",
             Self::Pump => "Fluid Pump",
             Self::Electromagnet => "Electromagnet",
@@ -1419,6 +1422,7 @@ impl ElectricDeviceKind {
     pub fn short(self) -> &'static str {
         match self {
             Self::Motor => "Mtr",
+            Self::Dynamo => "Dyn",
             Self::Light => "Lamp",
             Self::Pump => "Pump",
             Self::Electromagnet => "Mag",
@@ -1473,6 +1477,7 @@ impl ElectricDevice {
     pub fn new(id: u64, label: impl Into<String>, kind: ElectricDeviceKind, pos: Vec2) -> Self {
         let (resistance, kv, strength, range) = match kind {
             ElectricDeviceKind::Motor => (4.0, 0.85, 65.0, 1.0),
+            ElectricDeviceKind::Dynamo => (0.5, 2.2, 35.0, 1.0),
             ElectricDeviceKind::Light => (12.0, 0.0, 1.2, 8.0),
             ElectricDeviceKind::Pump => (6.0, 0.0, 4.2, 6.5),
             ElectricDeviceKind::Electromagnet => (5.0, 0.0, 55.0, 5.5),
@@ -1741,6 +1746,13 @@ impl Scene {
 
     pub fn remove_electric_device(&mut self, dev_id: u64) {
         self.electric_devices.retain(|d| d.id != dev_id);
+        for cm in &mut self.circuits {
+            for link in &mut cm.in_links {
+                if link.source == Some(CircuitInSource::Dynamo(dev_id)) {
+                    link.source = None;
+                }
+            }
+        }
     }
 }
 

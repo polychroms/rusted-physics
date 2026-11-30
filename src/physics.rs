@@ -371,10 +371,35 @@ fn evaluate_electrical_step(
         };
     }
 
-    // Precompute motor back-EMFs and combine parallel load conductances per circuit output port.
+    // Precompute motor back-EMFs, external dynamo EMFs, and combine parallel load conductances per output port.
     let mut dev_back_emfs: HashMap<u64, f64> = HashMap::with_capacity(scene.electric_devices.len());
     let mut loads_by_port: HashMap<(u64, u64), (f64, f64)> = HashMap::new(); // (sum_g, sum_g_eb)
+    // Dynamo id -> (v_oc, r_int, body_id, omega, max_tau)
+    let mut dynamo_info: HashMap<u64, (f64, f64, Option<u64>, f64, f64)> = HashMap::new();
     for dev in &scene.electric_devices {
+        if dev.kind == ElectricDeviceKind::Dynamo {
+            let (omega, body_id) = if let Some(pid) = dev.target_pin_id {
+                let w = pin_relative_omega(scene, id_map, pid);
+                let bid = scene.pins.iter().find(|p| p.id == pid).and_then(|pin| {
+                    match (pin.a, pin.b) {
+                        (Anchor::Body { body_id: b, .. }, _)
+                        | (_, Anchor::Body { body_id: b, .. }) => Some(b),
+                        _ => None,
+                    }
+                });
+                (w, bid)
+            } else if let Some((bid, _)) = dev.mounted_body {
+                let w = id_map.get(&bid).map(|&i| scene.bodies[i].omega).unwrap_or(0.0);
+                (w, Some(bid))
+            } else {
+                (0.0, None)
+            };
+            let v_oc = dev.kv.abs() * omega.abs();
+            let r_int = dev.resistance.max(0.1);
+            let max_tau = dev.strength.max(0.1);
+            dynamo_info.insert(dev.id, (v_oc, r_int, body_id, omega, max_tau));
+            continue;
+        }
         let eb = if dev.kind == ElectricDeviceKind::Motor {
             if let Some(pid) = dev.target_pin_id {
                 if dev.kv.abs() > 1e-6 {
@@ -398,9 +423,15 @@ fn evaluate_electrical_step(
     }
 
     // Read external sensor inputs & snapshot schematic when `mutate_state == false`.
+    struct DynamoBinding {
+        port_id: u64,
+        dynamo_id: Option<u64>,
+        body_id: Option<u64>,
+        max_tau: f64,
+    }
     let n_circ = scene.circuits.len();
     let mut resolved_inputs: Vec<HashMap<u64, ExternalPortInput>> = Vec::with_capacity(n_circ);
-    let mut dyn_bindings: Vec<Vec<(u64, u64, f64)>> = Vec::with_capacity(n_circ); // (comp_id, body_id, omega)
+    let mut dyn_bindings: Vec<Vec<DynamoBinding>> = Vec::with_capacity(n_circ);
     for cm in &scene.circuits {
         let cm_pos = cm.world_center(scene);
         let light = light_intensity_at(scene, prev_dev_tel, cm_pos);
@@ -412,14 +443,34 @@ fn evaluate_electrical_step(
                 omega: 0.0,
                 light,
                 trigger: false,
+                ext_voltage: None,
+                ext_resistance: None,
             };
             if let Some(src) = cm.link_for(port_id) {
                 input.linked = true;
                 match src {
+                    CircuitInSource::Dynamo(did) => {
+                        if let Some(&(v_oc, r_int, bid, omega, max_tau)) = dynamo_info.get(&did) {
+                            input.omega = omega;
+                            input.ext_voltage = Some(v_oc);
+                            input.ext_resistance = Some(r_int);
+                            d_list.push(DynamoBinding {
+                                port_id,
+                                dynamo_id: Some(did),
+                                body_id: bid,
+                                max_tau,
+                            });
+                        }
+                    }
                     CircuitInSource::BodySpin(bid) => {
                         if let Some(&idx) = id_map.get(&bid) {
                             input.omega = scene.bodies[idx].omega;
-                            d_list.push((port_id, bid, input.omega));
+                            d_list.push(DynamoBinding {
+                                port_id,
+                                dynamo_id: None,
+                                body_id: Some(bid),
+                                max_tau: 35.0,
+                            });
                         }
                     }
                     CircuitInSource::PinSpin(pid) => {
@@ -431,7 +482,12 @@ fn evaluate_electrical_step(
                                 _ => None,
                             };
                             if let Some(bid) = target_bid {
-                                d_list.push((port_id, bid, input.omega));
+                                d_list.push(DynamoBinding {
+                                    port_id,
+                                    dynamo_id: None,
+                                    body_id: Some(bid),
+                                    max_tau: 35.0,
+                                });
                             }
                         }
                     }
@@ -449,6 +505,7 @@ fn evaluate_electrical_step(
         dyn_bindings.push(d_list);
     }
 
+    let mut dynamo_loads: HashMap<u64, (f64, f64, f64)> = HashMap::new(); // (v_term, i_sum, p_sum)
     for (idx, cm) in scene.circuits.iter_mut().enumerate() {
         let mut ext_loads = HashMap::new();
         for (&(cid, pid), &(sum_g, sum_g_eb)) in &loads_by_port {
@@ -471,12 +528,21 @@ fn evaluate_electrical_step(
         for out in &tel.outputs {
             port_outputs.insert((cm.id, out.comp_id), (out.voltage, out.current));
         }
-        for &(port_id, bid, omega) in &dyn_bindings[idx] {
-            if omega.abs() > 1e-2 {
-                if let Some(&(_, i_gen, p_gen)) = tel.comp_readings.get(&port_id) {
-                    if i_gen > 0.0 && p_gen > 1e-4 {
-                        let tau = -omega.signum() * (p_gen / omega.abs()).min(35.0);
-                        gen_brakes.push((bid, tau));
+        for db in &dyn_bindings[idx] {
+            if let Some(&(v_term, i_gen, p_gen)) = tel.comp_readings.get(&db.port_id) {
+                if let Some(did) = db.dynamo_id {
+                    let e = dynamo_loads.entry(did).or_insert((v_term, 0.0, 0.0));
+                    e.0 = v_term;
+                    e.1 += i_gen;
+                    e.2 += p_gen;
+                }
+                if let Some(bid) = db.body_id {
+                    if let Some(&b_idx) = id_map.get(&bid) {
+                        let bw = scene.bodies[b_idx].omega;
+                        if bw.abs() > 1e-2 && i_gen > 0.0 && p_gen > 1e-4 {
+                            let tau = -bw.signum() * (p_gen / bw.abs()).min(db.max_tau);
+                            gen_brakes.push((bid, tau));
+                        }
                     }
                 }
             }
@@ -487,6 +553,26 @@ fn evaluate_electrical_step(
     let mut dev_tels = HashMap::with_capacity(scene.electric_devices.len());
     let mut motor_drives: Vec<(u64, f64, f64)> = Vec::new();
     for dev in &scene.electric_devices {
+        if dev.kind == ElectricDeviceKind::Dynamo {
+            let (v_oc, _, _, omega, _) = dynamo_info
+                .get(&dev.id)
+                .copied()
+                .unwrap_or((0.0, 0.5, None, 0.0, 35.0));
+            let (v, i, power) = dynamo_loads
+                .get(&dev.id)
+                .copied()
+                .unwrap_or((v_oc, 0.0, 0.0));
+            dev_tels.insert(
+                dev.id,
+                ElectricDeviceTelemetry {
+                    voltage: v,
+                    current: i,
+                    power,
+                    output_value: omega.abs(),
+                },
+            );
+            continue;
+        }
         let v = match (dev.source_circuit_id, dev.source_port_id) {
             (Some(cid), Some(pid)) => port_outputs.get(&(cid, pid)).map(|&(v, _)| v).unwrap_or(0.0),
             _ => 0.0,
@@ -506,6 +592,7 @@ fn evaluate_electrical_step(
                 }
                 target_w
             }
+            ElectricDeviceKind::Dynamo => 0.0,
             ElectricDeviceKind::Light => (power * dev.strength * 0.04).clamp(0.0, 2.0),
             ElectricDeviceKind::Pump => power * dev.strength,
             ElectricDeviceKind::Electromagnet => i.abs() * dev.strength,
@@ -1077,7 +1164,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                         }
                     }
                 }
-                ElectricDeviceKind::Motor | ElectricDeviceKind::Light => {}
+                ElectricDeviceKind::Motor | ElectricDeviceKind::Dynamo | ElectricDeviceKind::Light => {}
             }
         }
 
@@ -2519,5 +2606,91 @@ mod tests {
             .unwrap();
         let lamp_tel = &tel.electric_devices[&lamp.id];
         assert!(lamp_tel.power > 2.0, "lamp should consume real power: {:?}", lamp_tel);
+    }
+
+    #[test]
+    fn external_dynamo_on_cogwheel_pushes_power_into_circuit_input() {
+        let mut scene = Scene::default();
+        let cog_id = scene.alloc_id();
+        let depth = crate::model::default_cogwheel_tooth_depth(1.0, 12);
+        let mut cog = Body::new(
+            cog_id,
+            "Drive Cog",
+            Shape::Cogwheel {
+                radius: 1.0,
+                teeth: 12,
+                tooth_depth: depth,
+            },
+            Vec2::ZERO,
+        );
+        cog.mass = 4.0;
+        cog.omega = 8.0;
+        scene.bodies.push(cog);
+
+        let pin_id = scene.alloc_id();
+        scene.pins.push(crate::model::PinJoint::new(
+            pin_id,
+            "Cog Axle",
+            Anchor::Body {
+                body_id: cog_id,
+                local: Vec2::ZERO,
+            },
+            Anchor::World(Vec2::ZERO),
+        ));
+
+        let dyn_id = scene.alloc_id();
+        let mut dyn_dev =
+            crate::model::ElectricDevice::new(dyn_id, "Cog Dynamo", ElectricDeviceKind::Dynamo, Vec2::ZERO);
+        dyn_dev.target_pin_id = Some(pin_id);
+        scene.electric_devices.push(dyn_dev);
+
+        // DynamoLab template has an IN:Dynamo port feeding diode + cap + lamp + OUT port (no battery!).
+        let schematic =
+            crate::circuit::CircuitSchematic::from_template(crate::circuit::CircuitTemplate::DynamoLab);
+        let in_port_id = schematic.workspace_input_ports()[0].0;
+        let out_port_id = schematic.workspace_output_ports()[0].0;
+        let cm_id = scene.alloc_id();
+        let mut cm = crate::model::CircuitModule {
+            id: cm_id,
+            label: "Dynamo Box".to_string(),
+            pos: Vec2::new(3.5, 0.0),
+            schematic,
+            in_links: Vec::new(),
+            mounted_body: None,
+        };
+        cm.set_link(in_port_id, Some(CircuitInSource::Dynamo(dyn_id)));
+        scene.circuits.push(cm);
+
+        let lamp_id = scene.alloc_id();
+        let mut lamp = crate::model::ElectricDevice::new(
+            lamp_id,
+            "Ext Lamp",
+            ElectricDeviceKind::Light,
+            Vec2::new(6.5, 0.0),
+        );
+        lamp.source_circuit_id = Some(cm_id);
+        lamp.source_port_id = Some(out_port_id);
+        scene.electric_devices.push(lamp);
+
+        let mut tel = SimTelemetry::default();
+        for _ in 0..30 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+
+        let dyn_tel = &tel.electric_devices[&dyn_id];
+        let lamp_tel = &tel.electric_devices[&lamp_id];
+        assert!(
+            dyn_tel.voltage > 8.0 && dyn_tel.power > 5.0,
+            "external dynamo should push real power from spinning cogwheel: {dyn_tel:?}"
+        );
+        assert!(
+            lamp_tel.power > 5.0,
+            "circuit box should deliver dynamo input power to output lamp: {lamp_tel:?}"
+        );
+        assert!(
+            scene.body(cog_id).unwrap().omega < 7.95,
+            "electrical load should apply real braking torque to cogwheel: omega={}",
+            scene.body(cog_id).unwrap().omega
+        );
     }
 }

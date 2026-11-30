@@ -1658,6 +1658,12 @@ fn electric_circuit_lab() -> Scene {
         Anchor::World(gen_pos),
     ));
 
+    // External Dynamo mounted on the spinning flywheel cogwheel, pushing power into Circuit Box IN.
+    let dyn_id = s.alloc_id();
+    let mut dynamo = ElectricDevice::new(dyn_id, "Flywheel Dynamo", ElectricDeviceKind::Dynamo, gen_pos);
+    dynamo.target_pin_id = Some(gpin_id);
+    s.electric_devices.push(dynamo);
+
     // Imported Circuit Module box in the center-left with IN & OUT ports.
     let cm_id = s.alloc_id();
     let mut cm = CircuitModule {
@@ -1671,7 +1677,7 @@ fn electric_circuit_lab() -> Scene {
     if in_id > 0 {
         cm.in_links.push(CircuitInLink {
             port_comp_id: in_id,
-            source: Some(CircuitInSource::BodySpin(gen_id)),
+            source: Some(CircuitInSource::Dynamo(dyn_id)),
         });
     }
     s.circuits.push(cm);

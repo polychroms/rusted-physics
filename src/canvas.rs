@@ -1921,6 +1921,11 @@ fn draw_electrical_layer(
                 continue;
             };
             let src_w = match src {
+                CircuitInSource::Dynamo(did) => scene
+                    .electric_devices
+                    .iter()
+                    .find(|d| d.id == did)
+                    .map(|d| d.world_pos(scene)),
                 CircuitInSource::BodySpin(bid) | CircuitInSource::BodyContact(bid) => {
                     scene.body(bid).map(|b| b.pos)
                 }
@@ -2146,6 +2151,40 @@ fn draw_electric_device(
                     center - EguiVec2::new(0.0, r_px.clamp(10.0, 24.0) + 12.0),
                     &format!("{} {:.1}W", dev.label, dtel.power),
                     Color32::from_rgb(245, 158, 11),
+                    pal,
+                );
+            }
+        }
+        ElectricDeviceKind::Dynamo => {
+            let r_px = (0.36 * cam.ppm).clamp(11.0, 25.0) as f32;
+            let spinning = dtel.output_value.abs() > 0.05 || dtel.voltage.abs() > 0.2;
+            let fill = if active {
+                Color32::from_rgba_unmultiplied(16, 185, 129, 215)
+            } else if spinning {
+                Color32::from_rgba_unmultiplied(20, 148, 136, 195)
+            } else {
+                Color32::from_rgba_unmultiplied(51, 80, 92, 195)
+            };
+            painter.circle(center, r_px, fill, border);
+            let rotor_ang = (telemetry.sim_time * dtel.output_value.max(0.0)) as f32;
+            let spoke = EguiVec2::new(rotor_ang.cos(), rotor_ang.sin()) * (r_px * 0.72);
+            painter.line_segment(
+                [center - spoke, center + spoke],
+                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(253, 224, 71, 200)),
+            );
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "G",
+                FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+            if active || spinning || selected {
+                draw_badge(
+                    painter,
+                    center - EguiVec2::new(0.0, r_px + 12.0),
+                    &format!("{} {:.1}V {:.1}W", dev.label, dtel.voltage, dtel.power),
+                    Color32::from_rgb(16, 185, 129),
                     pal,
                 );
             }
