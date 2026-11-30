@@ -76,10 +76,11 @@ from PIL import Image
 
 src = Image.open(sys.argv[1]).convert("RGBA")
 res_dir = sys.argv[2]
+resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 for bucket, size in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)]:
     out_dir = os.path.join(res_dir, f"mipmap-{bucket}")
     os.makedirs(out_dir, exist_ok=True)
-    src.resize((size, size), Image.Resampling.LANCZOS).save(os.path.join(out_dir, "ic_launcher.png"))
+    src.resize((size, size), resample).save(os.path.join(out_dir, "ic_launcher.png"))
 PY
 
 echo "==> Compiling Android resources with aapt2..."
