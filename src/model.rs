@@ -128,6 +128,23 @@ pub enum Shape {
         teeth: u32,
         tooth_depth: f64,
     },
+    /// Rolling wheel with selectable tire grip (traction coefficient `0.0..=2.5`).
+    Wheel { radius: f64, grip: f64 },
+}
+
+/// Named tire grip presets `(label, grip_value)` from slick/drift to off-road traction.
+pub const WHEEL_GRIP_PRESETS: &[(&str, f64)] = &[
+    ("Drift", 0.08),
+    ("Wet", 0.45),
+    ("Road", 1.00),
+    ("Sport", 1.60),
+    ("Off-Road", 2.40),
+];
+
+/// Converts a wheel's `grip` coefficient (`0.0..=2.5`) into `(mu_s, mu_k)`.
+pub fn wheel_friction_from_grip(grip: f64) -> (f64, f64) {
+    let g = grip.clamp(0.0, 2.5);
+    (g, (g * 0.85).clamp(0.0, g))
 }
 
 /// Convex sub-polygon with per-edge outer-boundary flags for exact concave collision.
@@ -667,7 +684,7 @@ impl Shape {
                 teeth,
                 tooth_depth,
             } => Some(cogwheel_outline_vertices(*radius, *teeth, *tooth_depth)),
-            Shape::Circle { .. } | Shape::Pulley { .. } => None,
+            Shape::Circle { .. } | Shape::Pulley { .. } | Shape::Wheel { .. } => None,
         }
     }
 
@@ -695,7 +712,7 @@ impl Shape {
     pub fn area(&self) -> f64 {
         match self {
             Shape::Box { width, height } => width * height,
-            Shape::Circle { radius } | Shape::Pulley { radius } => {
+            Shape::Circle { radius } | Shape::Pulley { radius } | Shape::Wheel { radius, .. } => {
                 std::f64::consts::PI * radius * radius
             }
             Shape::Ramp { base, height, .. } => 0.5 * base * height,
@@ -712,7 +729,9 @@ impl Shape {
     pub fn bounding_radius(&self) -> f64 {
         match self {
             Shape::Box { width, height } => 0.5 * (width * width + height * height).sqrt(),
-            Shape::Circle { radius } | Shape::Pulley { radius } => *radius,
+            Shape::Circle { radius } | Shape::Pulley { radius } | Shape::Wheel { radius, .. } => {
+                *radius
+            }
             Shape::Ramp { base, height, .. } => {
                 let b = (2.0 / 3.0) * base;
                 let h = (2.0 / 3.0) * height;
@@ -734,7 +753,9 @@ impl Shape {
     pub fn inertia(&self, mass: f64) -> f64 {
         match self {
             Shape::Box { width, height } => mass * (width * width + height * height) / 12.0,
-            Shape::Circle { radius } | Shape::Pulley { radius } => 0.5 * mass * radius * radius,
+            Shape::Circle { radius } | Shape::Pulley { radius } | Shape::Wheel { radius, .. } => {
+                0.5 * mass * radius * radius
+            }
             Shape::Ramp { base, height, .. } => mass * (base * base + height * height) / 18.0,
             Shape::Polygon { vertices } => polygon_inertia(vertices, mass),
             Shape::Cogwheel {
@@ -749,7 +770,9 @@ impl Shape {
     pub fn bottom_offset(&self) -> f64 {
         match self {
             Shape::Box { height, .. } => height * 0.5,
-            Shape::Circle { radius } | Shape::Pulley { radius } => *radius,
+            Shape::Circle { radius } | Shape::Pulley { radius } | Shape::Wheel { radius, .. } => {
+                *radius
+            }
             Shape::Ramp { height, .. } => height / 3.0,
             Shape::Polygon { vertices } => -vertices
                 .iter()
@@ -815,6 +838,10 @@ impl Body {
             Shape::Pulley { .. } => (true, true, [82, 95, 112], 0.0, 0.30, 0.25),
             Shape::Polygon { .. } => (false, true, [168, 85, 247], 0.15, 0.30, 0.25),
             Shape::Cogwheel { .. } => (false, true, [217, 155, 56], 0.05, 0.10, 0.06),
+            Shape::Wheel { grip, .. } => {
+                let (ms, mk) = wheel_friction_from_grip(*grip);
+                (false, true, [55, 65, 81], 0.12, ms, mk)
+            }
         };
         let lock_rotation = matches!(&shape, Shape::Pulley { .. });
         Self {
@@ -843,9 +870,23 @@ impl Body {
         self.mu_s = mu_s;
         self.mu_k = mu_k;
         self.restitution = e;
+        if let Shape::Wheel { grip, .. } = &mut self.shape {
+            *grip = self.mu_s.clamp(0.0, 2.5);
+        }
         if !self.is_static {
             self.color = col;
         }
+    }
+
+    /// Updates wheel tire grip (`0.0..=2.5`) and syncs `mu_s`/`mu_k`.
+    pub fn set_wheel_grip(&mut self, new_grip: f64) {
+        let g = new_grip.clamp(0.0, 2.5);
+        let (ms, mk) = wheel_friction_from_grip(g);
+        if let Shape::Wheel { grip, .. } = &mut self.shape {
+            *grip = g;
+        }
+        self.mu_s = ms;
+        self.mu_k = mk;
     }
 
     #[inline]
@@ -941,7 +982,7 @@ impl Body {
             Shape::Box { width, height } => {
                 local.x.abs() <= width * 0.5 && local.y.abs() <= height * 0.5
             }
-            Shape::Circle { radius } | Shape::Pulley { radius } => {
+            Shape::Circle { radius } | Shape::Pulley { radius } | Shape::Wheel { radius, .. } => {
                 local.length_sq() <= radius * radius
             }
             Shape::Ramp { .. } | Shape::Polygon { .. } => self
@@ -1148,7 +1189,7 @@ impl FluidZone {
         }
 
         match &body.shape {
-            Shape::Circle { radius } | Shape::Pulley { radius } => {
+            Shape::Circle { radius } | Shape::Pulley { radius } | Shape::Wheel { radius, .. } => {
                 // Exact circular segment area for horizontal surface y = f_max.y when horizontally inside.
                 let h_frac = ((ox1 - ox0) / (2.0 * radius).max(1e-9)).clamp(0.0, 1.0);
                 let top_sub = (f_max.y - (body.pos.y - radius)).clamp(0.0, 2.0 * radius);

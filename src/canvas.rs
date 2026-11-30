@@ -1189,6 +1189,84 @@ fn draw_body(
                 );
             }
         }
+        Shape::Wheel { radius, grip } => {
+            let radius = *radius;
+            let grip = *grip;
+            let center = cam.world_to_screen(body.pos, rect);
+            let r_px = (radius * cam.ppm) as f32;
+
+            // Tire wall tint + accent ring reflect traction/grip at a glance.
+            let (tire_col, grip_accent) = if grip < 0.25 {
+                (Color32::from_rgb(71, 95, 122), Color32::from_rgb(56, 189, 248))
+            } else if grip < 0.75 {
+                (Color32::from_rgb(52, 63, 78), Color32::from_rgb(96, 165, 250))
+            } else if grip < 1.35 {
+                (Color32::from_rgb(38, 44, 54), Color32::from_rgb(245, 158, 11))
+            } else {
+                (Color32::from_rgb(28, 33, 41), Color32::from_rgb(34, 197, 94))
+            };
+            let tire_fill = if selected {
+                Color32::from_rgba_unmultiplied(tire_col.r(), tire_col.g(), tire_col.b(), 245)
+            } else {
+                Color32::from_rgba_unmultiplied(tire_col.r(), tire_col.g(), tire_col.b(), 230)
+            };
+
+            // Outer rubber tire + optional tread lugs for medium/high grip.
+            painter.circle(center, r_px, tire_fill, border);
+            if r_px > 10.0 && grip >= 0.30 {
+                let lug_count = if grip >= 1.35 { 16 } else { 12 };
+                let lug_len = if grip >= 1.35 { 0.16 } else { 0.09 };
+                let lug_w = if grip >= 1.35 { 2.4_f32 } else { 1.4_f32 };
+                let lug_col = Color32::from_rgba_unmultiplied(
+                    grip_accent.r(),
+                    grip_accent.g(),
+                    grip_accent.b(),
+                    if grip >= 1.35 { 215 } else { 130 },
+                );
+                for k in 0..lug_count {
+                    let a = (k as f64) * std::f64::consts::TAU / (lug_count as f64);
+                    let p0 = cam.world_to_screen(
+                        body.local_to_world(Vec2::from_angle(a) * (radius * (1.0 - lug_len))),
+                        rect,
+                    );
+                    let p1 = cam.world_to_screen(
+                        body.local_to_world(Vec2::from_angle(a) * radius),
+                        rect,
+                    );
+                    painter.line_segment([p0, p1], Stroke::new(lug_w, lug_col));
+                }
+            }
+
+            // Inner metallic alloy rim + grip-colored sidewall stripe.
+            let rim_r = (r_px * 0.62).max(2.0);
+            let rim_fill = Color32::from_rgb(203, 213, 225);
+            painter.circle(center, rim_r, rim_fill, Stroke::new(2.0_f32, grip_accent));
+
+            // 5 rotating spokes (spoke 0 highlighted so rolling vs wheel-spin slip is obvious).
+            if rim_r > 7.0 {
+                let spoke_r = radius * 0.58;
+                for k in 0..5 {
+                    let a = (k as f64) * std::f64::consts::TAU / 5.0;
+                    let p = cam.world_to_screen(
+                        body.local_to_world(Vec2::from_angle(a) * spoke_r),
+                        rect,
+                    );
+                    let (sw, sc) = if k == 0 {
+                        (2.2_f32, grip_accent)
+                    } else {
+                        (1.4_f32, Color32::from_rgb(51, 65, 85))
+                    };
+                    painter.line_segment([center, p], Stroke::new(sw, sc));
+                }
+            }
+            // Center axle hub cap.
+            painter.circle(
+                center,
+                (r_px * 0.19).clamp(2.5, 8.0),
+                Color32::from_rgb(30, 41, 59),
+                Stroke::new(1.5_f32, grip_accent),
+            );
+        }
     }
 }
 

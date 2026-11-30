@@ -337,6 +337,45 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
                     r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{bore_r:.1}" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8"/>"##
                 );
             }
+            Shape::Wheel { radius, grip } => {
+                let cx_s = to_sx(b.pos.x);
+                let cy_s = to_sy(b.pos.y);
+                let r_s = radius * ppm;
+                let rim_s = r_s * 0.62;
+                let accent = if *grip < 0.25 {
+                    "#38BDF8"
+                } else if *grip < 0.75 {
+                    "#60A5FA"
+                } else if *grip < 1.35 {
+                    "#F59E0B"
+                } else {
+                    "#22C55E"
+                };
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{r_s:.1}" fill="#262C36" stroke="#0F172A" stroke-width="2"/>"##
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{rim_s:.1}" fill="#CBD5E1" stroke="{accent}" stroke-width="2"/>"##
+                );
+                for k in 0..5 {
+                    let a = (k as f64) * std::f64::consts::TAU / 5.0;
+                    let sp = b.local_to_world(Vec2::from_angle(a) * (radius * 0.58));
+                    let stroke = if k == 0 { accent } else { "#334155" };
+                    let _ = writeln!(
+                        svg,
+                        r##"  <line x1="{cx_s:.1}" y1="{cy_s:.1}" x2="{:.1}" y2="{:.1}" stroke="{stroke}" stroke-width="1.8"/>"##,
+                        to_sx(sp.x),
+                        to_sy(sp.y)
+                    );
+                }
+                let hub_s = (r_s * 0.19).clamp(3.0, 8.0);
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{hub_s:.1}" fill="#1E293B" stroke="{accent}" stroke-width="1.5"/>"##
+                );
+            }
         }
     }
 

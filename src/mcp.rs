@@ -356,6 +356,11 @@ impl McpServer {
                 let flip = args.get("flip").and_then(Value::as_bool).unwrap_or(false);
                 (Shape::Ramp { base, height, flip }, true, "Ramp")
             }
+            "wheel" | "tire" => {
+                let r = opt_f64(args, "radius")?.unwrap_or(0.45).clamp(0.1, 10.0);
+                let grip = opt_f64(args, "grip")?.unwrap_or(1.0).clamp(0.0, 2.5);
+                (Shape::Wheel { radius: r, grip }, false, "W")
+            }
             "pulley" => {
                 let r = opt_f64(args, "radius")?.unwrap_or(0.45).clamp(0.1, 10.0);
                 (Shape::Pulley { radius: r }, true, "P")
@@ -418,7 +423,7 @@ impl McpServer {
             }
             _ => {
                 return Err(format!(
-                    "Unknown body kind '{kind}'. Expected box, wall, circle, ramp, pulley, cogwheel, or polygon."
+                    "Unknown body kind '{kind}'. Expected box, wall, circle, ramp, pulley, cogwheel, wheel, or polygon."
                 ));
             }
         };
@@ -478,10 +483,10 @@ impl McpServer {
             body.lock_density = ld;
         }
         if let Some(mu_s) = opt_f64(args, "mu_s")? {
-            body.mu_s = mu_s.clamp(0.0, 2.0);
+            body.mu_s = mu_s.clamp(0.0, 2.5);
         }
         if let Some(mu_k) = opt_f64(args, "mu_k")? {
-            body.mu_k = mu_k.clamp(0.0, body.mu_s.max(mu_k).min(2.0));
+            body.mu_k = mu_k.clamp(0.0, body.mu_s.max(mu_k).min(2.5));
         }
         if let Some(e) = opt_f64(args, "restitution")? {
             body.restitution = e.clamp(0.0, 1.0);
@@ -549,11 +554,14 @@ impl McpServer {
         if let Some(ld) = args.get("lock_density").and_then(Value::as_bool) {
             body.lock_density = ld;
         }
+        if let Some(grip) = opt_f64(args, "grip")? {
+            body.set_wheel_grip(grip);
+        }
         if let Some(mu_s) = opt_f64(args, "mu_s")? {
-            body.mu_s = mu_s.clamp(0.0, 2.0);
+            body.mu_s = mu_s.clamp(0.0, 2.5);
         }
         if let Some(mu_k) = opt_f64(args, "mu_k")? {
-            body.mu_k = mu_k.clamp(0.0, 2.0);
+            body.mu_k = mu_k.clamp(0.0, 2.5);
         }
         if let Some(e) = opt_f64(args, "restitution")? {
             body.restitution = e.clamp(0.0, 1.0);
@@ -1343,17 +1351,18 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "add_body",
-            "description": "Add a rigid body to the scene: box, wall, circle, ramp, pulley, cogwheel, or custom convex/concave polygon.",
+            "description": "Add a rigid body to the scene: box, wall, circle, ramp, pulley, cogwheel, wheel, or custom convex/concave polygon.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["box", "wall", "circle", "ramp", "pulley", "cogwheel", "polygon"] },
+                    "kind": { "type": "string", "enum": ["box", "wall", "circle", "ramp", "pulley", "cogwheel", "wheel", "polygon"] },
                     "label": { "type": "string" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "width": { "type": "number" },
                     "height": { "type": "number" },
                     "radius": { "type": "number" },
+                    "grip": { "type": "number", "description": "Tire grip coefficient for wheel (0.0..=2.5, default 1.0)" },
                     "teeth": { "type": "integer", "description": "Tooth count for cogwheel (4..=48, default 12)" },
                     "tooth_depth": { "type": "number", "description": "Optional tooth height in meters for cogwheel" },
                     "base": { "type": "number" },
@@ -1403,6 +1412,7 @@ fn tool_definitions() -> Value {
                     "is_static": { "type": "boolean" },
                     "lock_rotation": { "type": "boolean" },
                     "lock_density": { "type": "boolean" },
+                    "grip": { "type": "number", "description": "Update wheel tire grip (0.0..=2.5)" },
                     "mu_s": { "type": "number" },
                     "mu_k": { "type": "number" },
                     "restitution": { "type": "number" }
@@ -1716,6 +1726,23 @@ mod tests {
             json!({ "kind": "cogwheel", "label": "GearA", "x": 0.0, "y": 2.0, "radius": 1.0, "teeth": 12 }),
         );
         assert_eq!(cog["body"]["shape"]["Cogwheel"]["teeth"], 12);
+
+        let wheel = call_tool(
+            &mut srv,
+            16,
+            "add_body",
+            json!({ "kind": "wheel", "label": "TireA", "x": 3.0, "y": 1.0, "radius": 0.5, "grip": 1.6 }),
+        );
+        let wid = wheel["body"]["id"].as_u64().unwrap();
+        assert!((wheel["body"]["shape"]["Wheel"]["grip"].as_f64().unwrap() - 1.6).abs() < 1e-6);
+        let upd = call_tool(
+            &mut srv,
+            17,
+            "update_body",
+            json!({ "id": wid, "grip": 0.12 }),
+        );
+        assert!((upd["body"]["shape"]["Wheel"]["grip"].as_f64().unwrap() - 0.12).abs() < 1e-6);
+        assert!((upd["body"]["mu_s"].as_f64().unwrap() - 0.12).abs() < 1e-6);
 
         let reimported = call_tool(
             &mut srv,

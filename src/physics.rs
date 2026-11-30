@@ -319,7 +319,24 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     let mut total_ep_grav = 0.0;
     let mut total_ep_elastic = 0.0;
 
-    let contacts = detect_contacts(&scene.bodies);
+    let mut contacts = detect_contacts(&scene.bodies);
+    let pinned_pairs: Vec<(u64, u64)> = scene
+        .pins
+        .iter()
+        .filter_map(|p| match (p.a, p.b) {
+            (Anchor::Body { body_id: a, .. }, Anchor::Body { body_id: b, .. }) => Some((a, b)),
+            _ => None,
+        })
+        .collect();
+    if !pinned_pairs.is_empty() {
+        contacts.retain(|c| {
+            let ida = scene.bodies[c.body_a].id;
+            let idb = scene.bodies[c.body_b].id;
+            !pinned_pairs
+                .iter()
+                .any(|&(x, y)| (x == ida && y == idb) || (x == idb && y == ida))
+        });
+    }
     let mut contact_dirs: HashMap<u64, Vec2> = HashMap::new();
     for c in &contacts {
         let id_a = scene.bodies[c.body_a].id;
@@ -618,6 +635,14 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     let mut torques = vec![0.0f64; n_bodies];
 
     let start_vels: Vec<Vec2> = scene.bodies.iter().map(|b| b.vel).collect();
+    let pinned_pairs: Vec<(u64, u64)> = scene
+        .pins
+        .iter()
+        .filter_map(|p| match (p.a, p.b) {
+            (Anchor::Body { body_id: a, .. }, Anchor::Body { body_id: b, .. }) => Some((a, b)),
+            _ => None,
+        })
+        .collect();
 
     for sub in 0..substeps {
         let sub_time = base_time + (sub as f64) * h;
@@ -749,8 +774,17 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             }
         }
 
-        // 3. Collision detection at predicted poses.
+        // 3. Collision detection at predicted poses (ignore direct pin-joint pairs like wheel + chassis).
         let mut contacts: Vec<Contact> = detect_contacts(&scene.bodies);
+        if !pinned_pairs.is_empty() {
+            contacts.retain(|c| {
+                let ida = scene.bodies[c.body_a].id;
+                let idb = scene.bodies[c.body_b].id;
+                !pinned_pairs
+                    .iter()
+                    .any(|&(x, y)| (x == ida && y == idb) || (x == idb && y == ida))
+            });
+        }
 
         // Split-impulse pre-overlap separation (> 2 mm before substep).
         for c in &mut contacts {
@@ -2032,6 +2066,31 @@ mod tests {
         assert!(
             (ratio_13 - 1.0).abs() < 0.03,
             "expected integrated G3/G1 angle ratio ~ 1.0, got {ratio_13:.4} (d1={d1:.3}, d3={d3:.3})"
+        );
+    }
+
+    #[test]
+    fn wheel_grip_controls_hill_climbing_traction() {
+        let run_cart_with_grip = |grip: f64| -> (f64, f64) {
+            let mut scene = crate::presets::build_preset(crate::presets::PresetId::MotorizedCart);
+            for b in &mut scene.bodies {
+                if matches!(b.shape, Shape::Wheel { .. }) {
+                    b.set_wheel_grip(grip);
+                }
+            }
+            let mut tel = SimTelemetry::default();
+            for _ in 0..240 {
+                step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+            }
+            let chassis = scene.bodies.iter().find(|b| b.label == "Chassis").unwrap();
+            (chassis.pos.x, chassis.pos.y)
+        };
+
+        let (x_low, y_low) = run_cart_with_grip(0.05);
+        let (x_high, y_high) = run_cart_with_grip(1.60);
+        assert!(
+            x_high > x_low + 2.0 && y_high > y_low + 0.5,
+            "high-grip wheels should climb much farther than slick wheels: low=({x_low:.2}, {y_low:.2}) high=({x_high:.2}, {y_high:.2})"
         );
     }
 }

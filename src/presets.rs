@@ -1323,8 +1323,15 @@ fn motorized_cart() -> Scene {
     for (lbl, dx) in [("Rear Wheel", -0.75), ("Front Wheel", 0.75)] {
         let wid = s.alloc_id();
         let wpos = Vec2::new(chassis_pos.x + dx, 0.45);
-        let mut wheel = Body::new(wid, lbl, Shape::Circle { radius: 0.45 }, wpos);
-        wheel.apply_material(MaterialPreset::Rubber);
+        let mut wheel = Body::new(
+            wid,
+            lbl,
+            Shape::Wheel {
+                radius: 0.45,
+                grip: 1.40,
+            },
+            wpos,
+        );
         wheel.restitution = 0.1;
         wheel.mass = 0.8;
         s.bodies.push(wheel);

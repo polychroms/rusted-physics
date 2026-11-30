@@ -14,8 +14,9 @@ use crate::model::{
     cogwheel_mesh_angle, cogwheel_outline_vertices, decode_preset_file,
     default_cogwheel_tooth_depth, l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid,
     polygon_is_convex, polygon_self_intersects, polygon_signed_area, preset_filename,
-    regular_polygon_vertices, star_polygon_vertices, Anchor, AppliedForce, Body, Cable, FluidZone,
-    MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring,
+    regular_polygon_vertices, star_polygon_vertices, wheel_friction_from_grip, Anchor,
+    AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene,
+    Shape, SimTelemetry, Spring, WHEEL_GRIP_PRESETS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::PRESET_FILE_EXT;
@@ -95,6 +96,7 @@ enum Tool {
     Wall,
     Polygon,
     Cogwheel,
+    Wheel,
     Pulley,
     Fluid,
     Spring,
@@ -115,6 +117,7 @@ impl Tool {
         (Tool::Wall, "Wall", "W", ToolIconKind::Wall),
         (Tool::Polygon, "Polygon", "O", ToolIconKind::Polygon),
         (Tool::Cogwheel, "Cog", "K", ToolIconKind::Cogwheel),
+        (Tool::Wheel, "Wheel", "T", ToolIconKind::Wheel),
         (Tool::Pulley, "Pulley", "P", ToolIconKind::Pulley),
         (Tool::Fluid, "Water", "U", ToolIconKind::Fluid),
         (Tool::Spring, "Spring", "S", ToolIconKind::Spring),
@@ -135,6 +138,7 @@ impl Tool {
             Tool::Wall => "Click and drag to draw a fixed static wall, shelf, or platform",
             Tool::Polygon => "Click vertices then click start / double-click / Enter to close (or pick N-gon/Star/L-Bar + Dynamic/Static in HUD)",
             Tool::Cogwheel => "Click center and drag outward to draw a cogwheel (snaps & meshes automatically near another gear)",
+            Tool::Wheel => "Click center and drag outward to draw a wheel with selectable tire grip (auto-pins onto dynamic body)",
             Tool::Pulley => "Click to place a pulley wheel (toggle Fixed/Movable in Inspector)",
             Tool::Fluid => "Click and drag to create a liquid buoyancy tank (Archimedes FA = ρVg)",
             Tool::Spring => "Click anchor A and drag to anchor B to attach a Hookean spring (resort)",
@@ -185,6 +189,9 @@ enum DragState {
         center: Vec2,
     },
     CreateCogwheel {
+        center: Vec2,
+    },
+    CreateWheel {
         center: Vec2,
     },
     CreateRamp {
@@ -256,6 +263,7 @@ pub struct RustedPhysicsApp {
     poly_static: bool,
     cog_teeth: u32,
     cog_pin_axle: bool,
+    wheel_grip: f64,
     drag: DragState,
     multi_touch_lock: bool,
     selection: Option<Selection>,
@@ -353,6 +361,7 @@ impl RustedPhysicsApp {
             poly_static: false,
             cog_teeth: 12,
             cog_pin_axle: true,
+            wheel_grip: 1.0,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,
@@ -701,6 +710,9 @@ impl RustedPhysicsApp {
                 }
                 if i.key_pressed(Key::K) {
                     set_tool(Tool::Cogwheel, &mut self.tool, &mut self.drag);
+                }
+                if i.key_pressed(Key::T) {
+                    set_tool(Tool::Wheel, &mut self.tool, &mut self.drag);
                 }
                 if i.key_pressed(Key::P) {
                     set_tool(Tool::Pulley, &mut self.tool, &mut self.drag);
@@ -1544,10 +1556,11 @@ impl RustedPhysicsApp {
                     });
             });
 
-        // Contextual single-row sub-strip ONLY when Polygon, Cogwheel, Block, or Ball tool is active.
-        let show_density = matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel)
-            || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-        if matches!(self.tool, Tool::Polygon | Tool::Cogwheel) || show_density {
+        // Contextual single-row sub-strip ONLY when Polygon, Cogwheel, Wheel, Block, or Ball tool is active.
+        let show_density =
+            matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel | Tool::Wheel)
+                || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
+        if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel) || show_density {
             egui::TopBottomPanel::bottom("phone_tool_opts")
                 .frame(
                     egui::Frame::side_top_panel(&ctx.style())
@@ -1567,6 +1580,23 @@ impl RustedPhysicsApp {
                                             .range(4..=48),
                                     );
                                     ui.checkbox(&mut self.cog_pin_axle, "Pin axle");
+                                    ui.separator();
+                                }
+                                if matches!(self.tool, Tool::Wheel) {
+                                    ui.label(RichText::new("Grip:").weak().size(11.5));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.wheel_grip)
+                                            .speed(0.05)
+                                            .range(0.0..=2.5),
+                                    );
+                                    for &(lbl, g) in WHEEL_GRIP_PRESETS {
+                                        if ui
+                                            .selectable_label((self.wheel_grip - g).abs() < 0.05, lbl)
+                                            .clicked()
+                                        {
+                                            self.wheel_grip = g;
+                                        }
+                                    }
                                     ui.separator();
                                 }
                                 if matches!(self.tool, Tool::Polygon) {
@@ -2098,20 +2128,26 @@ impl RustedPhysicsApp {
                             }
 
                             ui.label("Static μs");
-                            edited |= ui
+                            if ui
                                 .add(
                                     egui::DragValue::new(&mut b.mu_s)
                                         .speed(0.01)
-                                        .range(0.0..=2.0),
+                                        .range(0.0..=2.5),
                                 )
-                                .changed();
+                                .changed()
+                            {
+                                if let Shape::Wheel { grip, .. } = &mut b.shape {
+                                    *grip = b.mu_s.clamp(0.0, 2.5);
+                                }
+                                edited = true;
+                            }
                             ui.end_row();
                             ui.label("Kinetic μk");
                             edited |= ui
                                 .add(
                                     egui::DragValue::new(&mut b.mu_k)
                                         .speed(0.01)
-                                        .range(0.0..=2.0),
+                                        .range(0.0..=2.5),
                                 )
                                 .changed();
                             ui.end_row();
@@ -2275,8 +2311,53 @@ impl RustedPhysicsApp {
                                     });
                                     ui.end_row();
                                 }
+                                Shape::Wheel { radius, grip } => {
+                                    ui.label("Radius (m)");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(radius)
+                                                .speed(0.03)
+                                                .range(0.1..=10.0),
+                                        )
+                                        .changed()
+                                    {
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
+                                    ui.end_row();
+                                    ui.label("Tire Grip");
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(grip, 0.0..=2.5)
+                                                .step_by(0.05)
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        let (ms, mk) = wheel_friction_from_grip(*grip);
+                                        b.mu_s = ms;
+                                        b.mu_k = mk;
+                                        edited = true;
+                                    }
+                                    ui.end_row();
+                                }
                             }
                         });
+
+                    if let Shape::Wheel { grip, .. } = b.shape {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Grip:").weak().size(11.0));
+                            for &(lbl, g) in WHEEL_GRIP_PRESETS {
+                                if ui
+                                    .selectable_label((grip - g).abs() < 0.05, lbl)
+                                    .clicked()
+                                {
+                                    b.set_wheel_grip(g);
+                                    edited = true;
+                                }
+                            }
+                        });
+                    }
 
                     if matches!(b.shape, Shape::Box { .. } | Shape::Ramp { .. })
                         && ui
@@ -3749,10 +3830,11 @@ impl RustedPhysicsApp {
                         });
                     });
 
-                // Sub-bar when Box/Circle/Cogwheel/Polygon tool is active: pick New Density ρ0 and shape options!
-                let show_density_hud = matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel)
-                    || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-                if matches!(self.tool, Tool::Polygon | Tool::Cogwheel) || show_density_hud {
+                // Sub-bar when Box/Circle/Cogwheel/Wheel/Polygon tool is active: pick New Density ρ0 and shape options!
+                let show_density_hud =
+                    matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel | Tool::Wheel)
+                        || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
+                if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel) || show_density_hud {
                     ui.add_space(5.0);
                     egui::Frame::NONE
                         .fill(bg)
@@ -3781,6 +3863,24 @@ impl RustedPhysicsApp {
                                     ui.separator();
                                     ui.checkbox(&mut self.cog_pin_axle, "Pin axle")
                                         .on_hover_text("Automatically attach a fixed center axle pin joint");
+                                    ui.separator();
+                                }
+                                if matches!(self.tool, Tool::Wheel) {
+                                    ui.label(RichText::new("Grip:").weak().size(11.0));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.wheel_grip)
+                                            .speed(0.05)
+                                            .range(0.0..=2.5),
+                                    )
+                                    .on_hover_text("Tire grip traction coefficient (0 = slick, 1 = road, 2.4 = off-road)");
+                                    for &(lbl, g) in WHEEL_GRIP_PRESETS {
+                                        if ui
+                                            .selectable_label((self.wheel_grip - g).abs() < 0.05, lbl)
+                                            .clicked()
+                                        {
+                                            self.wheel_grip = g;
+                                        }
+                                    }
                                     ui.separator();
                                 }
                                 if matches!(self.tool, Tool::Polygon) {
@@ -4001,7 +4101,7 @@ impl RustedPhysicsApp {
                             ("G", "Toggle telemetry & phase-space drawer"),
                             ("0 / Home", "Auto-fit camera to scene"),
                             ("V / M", "Select & Handles / Ruler & Protractor"),
-                            ("B / C / R / W / O / K / P / U", "Block / Ball / Ramp / Wall / Polygon / Cog / Pulley / Water"),
+                            ("B / C / R / W / O / K / T / P / U", "Block / Ball / Ramp / Wall / Polygon / Cog / Wheel / Pulley / Water"),
                             ("S / L / D / H / F / I", "Spring / Cable / Rod / Pin / Force / Launch v0"),
                             ("Enter / Backspace (Poly)", "Finish / Undo point while drawing custom polygon"),
                             ("Right-Click Body", "Quick material & body context menu"),
@@ -4596,6 +4696,11 @@ impl RustedPhysicsApp {
                         center: self.snap_point(world_pos),
                     };
                 }
+                Tool::Wheel => {
+                    self.drag = DragState::CreateWheel {
+                        center: self.snap_point(world_pos),
+                    };
+                }
                 Tool::Ramp => {
                     self.drag = DragState::CreateRamp {
                         start: self.snap_point(world_pos),
@@ -5057,6 +5162,54 @@ impl RustedPhysicsApp {
                         self.set_status(format!("Meshed {teeth}T cogwheel (r = {r:.2} m)"));
                     }
                 }
+                DragState::CreateWheel { center } => {
+                    let end = self.snap_point(world_pos);
+                    let r = center.distance(end).max(0.35);
+                    let grip = self.wheel_grip.clamp(0.0, 2.5);
+                    // If drawn over a dynamic body (e.g. cart chassis), auto-attach wheel via center axle pin.
+                    let host_body = self
+                        .scene
+                        .bodies
+                        .iter()
+                        .rev()
+                        .find(|b| {
+                            !b.is_static
+                                && !matches!(b.shape, Shape::Wheel { .. })
+                                && b.contains_world_point(center)
+                        })
+                        .map(|b| (b.id, b.world_to_local(center), b.label.clone()));
+
+                    self.push_undo();
+                    let id = self.scene.alloc_id();
+                    let mut body = Body::new(
+                        id,
+                        format!("W{}", self.scene.bodies.len() + 1),
+                        Shape::Wheel { radius: r, grip },
+                        center,
+                    );
+                    body.set_density(self.scene.settings.default_density);
+                    self.scene.bodies.push(body);
+                    if let Some((host_id, host_local, host_lbl)) = host_body {
+                        let pid = self.scene.alloc_id();
+                        self.scene.pins.push(PinJoint::new(
+                            pid,
+                            format!("Wheel Axle {}", self.scene.pins.len() + 1),
+                            Anchor::Body {
+                                body_id: host_id,
+                                local: host_local,
+                            },
+                            Anchor::Body {
+                                body_id: id,
+                                local: Vec2::ZERO,
+                            },
+                        ));
+                        self.set_status(format!(
+                            "Attached wheel (grip {grip:.2}) to {host_lbl}"
+                        ));
+                    }
+                    self.selection = Some(Selection::Body(id));
+                    self.commit_edit();
+                }
                 DragState::CreateRamp { start } => {
                     let end = self.snap_point(world_pos);
                     let dx = end.x - start.x;
@@ -5298,6 +5451,46 @@ impl RustedPhysicsApp {
                     hover_screen + EguiVec2::new(14.0, -14.0),
                     &txt,
                     outline_col,
+                    &pal,
+                );
+            }
+            DragState::CreateWheel { center } => {
+                let end = self.snap_point(world_pos);
+                let rad = center.distance(end).max(0.35);
+                let grip = self.wheel_grip.clamp(0.0, 2.5);
+                let sc = self.camera.world_to_screen(*center, rect);
+                let r_px = (rad * self.camera.ppm) as f32;
+                let will_pin = self.scene.bodies.iter().any(|b| {
+                    !b.is_static
+                        && !matches!(b.shape, Shape::Wheel { .. })
+                        && b.contains_world_point(*center)
+                });
+                let accent = if grip < 0.25 {
+                    Color32::from_rgb(56, 189, 248)
+                } else if grip < 0.75 {
+                    Color32::from_rgb(96, 165, 250)
+                } else if grip < 1.35 {
+                    Color32::from_rgb(245, 158, 11)
+                } else {
+                    Color32::from_rgb(34, 197, 94)
+                };
+                painter.circle(
+                    sc,
+                    r_px,
+                    Color32::from_rgba_unmultiplied(38, 44, 54, 130),
+                    Stroke::new(2.0_f32, accent),
+                );
+                painter.circle_stroke(sc, (r_px * 0.62).max(2.0), Stroke::new(1.6_f32, accent));
+                let txt = if will_pin {
+                    format!("r = {rad:.2} m · Grip {grip:.2} · + Axle")
+                } else {
+                    format!("r = {rad:.2} m · Grip {grip:.2}")
+                };
+                draw_badge(
+                    painter,
+                    hover_screen + EguiVec2::new(14.0, -14.0),
+                    &txt,
+                    accent,
                     &pal,
                 );
             }
@@ -5669,6 +5862,7 @@ mod tests {
             poly_static: false,
             cog_teeth: 12,
             cog_pin_axle: true,
+            wheel_grip: 1.0,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,

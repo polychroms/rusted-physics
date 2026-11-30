@@ -48,17 +48,23 @@ fn collide_pair(idx_a: usize, a: &Body, idx_b: usize, b: &Body, out: &mut Vec<Co
     let start_idx = out.len();
     match (&a.shape, &b.shape) {
         (
-            Shape::Circle { radius: ra } | Shape::Pulley { radius: ra },
-            Shape::Circle { radius: rb } | Shape::Pulley { radius: rb },
+            Shape::Circle { radius: ra } | Shape::Pulley { radius: ra } | Shape::Wheel { radius: ra, .. },
+            Shape::Circle { radius: rb } | Shape::Pulley { radius: rb } | Shape::Wheel { radius: rb, .. },
         ) => {
             circle_vs_circle(idx_a, a, *ra, idx_b, b, *rb, out);
         }
-        (Shape::Circle { radius: ra } | Shape::Pulley { radius: ra }, _) => {
+        (
+            Shape::Circle { radius: ra } | Shape::Pulley { radius: ra } | Shape::Wheel { radius: ra, .. },
+            _,
+        ) => {
             for part_b in b.world_convex_parts() {
                 circle_vs_poly(idx_a, a, *ra, idx_b, b, &part_b, out);
             }
         }
-        (_, Shape::Circle { radius: rb } | Shape::Pulley { radius: rb }) => {
+        (
+            _,
+            Shape::Circle { radius: rb } | Shape::Pulley { radius: rb } | Shape::Wheel { radius: rb, .. },
+        ) => {
             for part_a in a.world_convex_parts() {
                 let start = out.len();
                 circle_vs_poly(idx_b, b, *rb, idx_a, a, &part_a, out);
