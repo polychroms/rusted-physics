@@ -1,3 +1,4 @@
+use crate::circuit::{CircuitEvalTelemetry, CircuitSchematic, PortInputMode};
 use crate::math::Vec2;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -1293,6 +1294,231 @@ fn clip_poly_to_rect(poly: &[Vec2], min_p: Vec2, max_p: Vec2) -> Vec<Vec2> {
     cur
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CircuitInSource {
+    BodySpin(u64),
+    PinSpin(u64),
+    LightLevel,
+    BodyContact(u64),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CircuitInLink {
+    pub port_comp_id: u64,
+    pub source: Option<CircuitInSource>,
+}
+
+/// An imported circuit module rendered in the main physics workspace as a box
+/// with left-side Inputs (`IN`) and right-side Outputs (`OUT`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CircuitModule {
+    pub id: u64,
+    pub label: String,
+    pub pos: Vec2,
+    pub schematic: CircuitSchematic,
+    #[serde(default)]
+    pub in_links: Vec<CircuitInLink>,
+    #[serde(default)]
+    pub mounted_body: Option<(u64, Vec2)>,
+}
+
+impl CircuitModule {
+    pub fn input_ports(&self) -> Vec<(u64, String, PortInputMode)> {
+        self.schematic.workspace_input_ports()
+    }
+
+    pub fn output_ports(&self) -> Vec<(u64, String)> {
+        self.schematic.workspace_output_ports()
+    }
+
+    /// World size `(width, height)` in meters scaled neatly to fit input/output terminals.
+    pub fn box_size(&self) -> (f64, f64) {
+        let rows = self
+            .input_ports()
+            .len()
+            .max(self.output_ports().len())
+            .max(1);
+        let h = (1.15 + rows as f64 * 0.56).clamp(1.65, 5.2);
+        (2.45, h)
+    }
+
+    pub fn world_center(&self, scene: &Scene) -> Vec2 {
+        if let Some((bid, local)) = self.mounted_body {
+            if let Some(b) = scene.body(bid) {
+                return b.local_to_world(local);
+            }
+        }
+        self.pos
+    }
+
+    pub fn pin_world_pos(&self, scene: &Scene, is_output: bool, idx: usize, count: usize) -> Vec2 {
+        let center = self.world_center(scene);
+        let (w, h) = self.box_size();
+        let x = center.x + if is_output { w * 0.5 } else { -w * 0.5 };
+        let usable_h = (h - 0.65).max(0.4);
+        let frac = if count <= 1 {
+            0.0
+        } else {
+            0.5 - (idx as f64) / ((count - 1) as f64)
+        };
+        Vec2::new(x, center.y - 0.10 + frac * usable_h)
+    }
+
+    pub fn contains_world_point(&self, scene: &Scene, p: Vec2) -> bool {
+        let c = self.world_center(scene);
+        let (w, h) = self.box_size();
+        (p.x - c.x).abs() <= w * 0.5 + 0.14 && (p.y - c.y).abs() <= h * 0.5
+    }
+
+    pub fn link_for(&self, port_comp_id: u64) -> Option<CircuitInSource> {
+        self.in_links
+            .iter()
+            .find(|l| l.port_comp_id == port_comp_id)
+            .and_then(|l| l.source)
+    }
+
+    pub fn set_link(&mut self, port_comp_id: u64, source: Option<CircuitInSource>) {
+        if let Some(link) = self
+            .in_links
+            .iter_mut()
+            .find(|l| l.port_comp_id == port_comp_id)
+        {
+            link.source = source;
+        } else {
+            self.in_links.push(CircuitInLink {
+                port_comp_id,
+                source,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ElectricDeviceKind {
+    Motor,
+    Light,
+    Pump,
+    Electromagnet,
+}
+
+impl ElectricDeviceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Motor => "Electric Motor",
+            Self::Light => "Electric Light",
+            Self::Pump => "Fluid Pump",
+            Self::Electromagnet => "Electromagnet",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Motor => "Mtr",
+            Self::Light => "Lamp",
+            Self::Pump => "Pump",
+            Self::Electromagnet => "Mag",
+        }
+    }
+}
+
+/// Physical electric device placed in the main workspace and powered by a `CircuitModule` output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElectricDevice {
+    pub id: u64,
+    pub label: String,
+    pub kind: ElectricDeviceKind,
+    pub pos: Vec2,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default)]
+    pub mounted_body: Option<(u64, Vec2)>,
+    #[serde(default)]
+    pub target_pin_id: Option<u64>,
+    #[serde(default)]
+    pub source_circuit_id: Option<u64>,
+    #[serde(default)]
+    pub source_port_id: Option<u64>,
+    #[serde(default = "default_device_r")]
+    pub resistance: f64,
+    #[serde(default = "default_motor_kv")]
+    pub kv: f64,
+    #[serde(default = "default_device_strength")]
+    pub strength: f64,
+    #[serde(default = "default_device_range")]
+    pub range: f64,
+}
+
+fn default_device_r() -> f64 {
+    6.0
+}
+
+fn default_motor_kv() -> f64 {
+    0.8
+}
+
+fn default_device_strength() -> f64 {
+    45.0
+}
+
+fn default_device_range() -> f64 {
+    5.5
+}
+
+impl ElectricDevice {
+    pub fn new(id: u64, label: impl Into<String>, kind: ElectricDeviceKind, pos: Vec2) -> Self {
+        let (resistance, kv, strength, range) = match kind {
+            ElectricDeviceKind::Motor => (4.0, 0.85, 65.0, 1.0),
+            ElectricDeviceKind::Light => (12.0, 0.0, 1.2, 8.0),
+            ElectricDeviceKind::Pump => (6.0, 0.0, 4.2, 6.5),
+            ElectricDeviceKind::Electromagnet => (5.0, 0.0, 55.0, 5.5),
+        };
+        Self {
+            id,
+            label: label.into(),
+            kind,
+            pos,
+            angle: if kind == ElectricDeviceKind::Pump {
+                std::f64::consts::FRAC_PI_2
+            } else {
+                0.0
+            },
+            mounted_body: None,
+            target_pin_id: None,
+            source_circuit_id: None,
+            source_port_id: None,
+            resistance,
+            kv,
+            strength,
+            range,
+        }
+    }
+
+    pub fn world_pos(&self, scene: &Scene) -> Vec2 {
+        if let Some(pid) = self.target_pin_id {
+            if let Some(pin) = scene.pins.iter().find(|p| p.id == pid) {
+                if let Some(wp) = scene.anchor_world(pin.a).or_else(|| scene.anchor_world(pin.b)) {
+                    return wp;
+                }
+            }
+        }
+        if let Some((bid, local)) = self.mounted_body {
+            if let Some(b) = scene.body(bid) {
+                return b.local_to_world(local);
+            }
+        }
+        self.pos
+    }
+
+    pub fn world_angle(&self, scene: &Scene) -> f64 {
+        if let Some((bid, _)) = self.mounted_body {
+            if let Some(b) = scene.body(bid) {
+                return self.angle + b.angle;
+            }
+        }
+        self.angle
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene {
     pub name: String,
@@ -1313,6 +1539,10 @@ pub struct Scene {
     pub forces: Vec<AppliedForce>,
     #[serde(default)]
     pub fluids: Vec<FluidZone>,
+    #[serde(default)]
+    pub circuits: Vec<CircuitModule>,
+    #[serde(default)]
+    pub electric_devices: Vec<ElectricDevice>,
 }
 
 /// Self-identifying container for saved `.rphys` preset/scene files.
@@ -1410,6 +1640,8 @@ impl Default for Scene {
             pins: Vec::new(),
             forces: Vec::new(),
             fluids: Vec::new(),
+            circuits: Vec::new(),
+            electric_devices: Vec::new(),
         }
     }
 }
@@ -1467,6 +1699,43 @@ impl Scene {
         self.rods.retain(|r| !uses_body(r.a) && !uses_body(r.b));
         self.pins.retain(|p| !uses_body(p.a) && !uses_body(p.b));
         self.forces.retain(|f| f.body_id != body_id);
+        let valid_pins: Vec<u64> = self.pins.iter().map(|p| p.id).collect();
+        for cm in &mut self.circuits {
+            if matches!(cm.mounted_body, Some((bid, _)) if bid == body_id) {
+                cm.mounted_body = None;
+            }
+            for link in &mut cm.in_links {
+                if matches!(
+                    link.source,
+                    Some(CircuitInSource::BodySpin(bid) | CircuitInSource::BodyContact(bid)) if bid == body_id
+                ) || matches!(link.source, Some(CircuitInSource::PinSpin(pid)) if !valid_pins.contains(&pid))
+                {
+                    link.source = None;
+                }
+            }
+        }
+        for dev in &mut self.electric_devices {
+            if matches!(dev.mounted_body, Some((bid, _)) if bid == body_id) {
+                dev.mounted_body = None;
+            }
+            if matches!(dev.target_pin_id, Some(pid) if !valid_pins.contains(&pid)) {
+                dev.target_pin_id = None;
+            }
+        }
+    }
+
+    pub fn remove_circuit(&mut self, circuit_id: u64) {
+        self.circuits.retain(|c| c.id != circuit_id);
+        for dev in &mut self.electric_devices {
+            if dev.source_circuit_id == Some(circuit_id) {
+                dev.source_circuit_id = None;
+                dev.source_port_id = None;
+            }
+        }
+    }
+
+    pub fn remove_electric_device(&mut self, dev_id: u64) {
+        self.electric_devices.retain(|d| d.id != dev_id);
     }
 }
 
@@ -1514,6 +1783,14 @@ pub struct PinTelemetry {
     pub motor_torque: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ElectricDeviceTelemetry {
+    pub voltage: f64,
+    pub current: f64,
+    pub power: f64,
+    pub output_value: f64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HistorySample {
     pub t: f64,
@@ -1535,6 +1812,8 @@ pub struct SimTelemetry {
     pub cables: HashMap<u64, CableTelemetry>,
     pub rods: HashMap<u64, RodTelemetry>,
     pub pins: HashMap<u64, PinTelemetry>,
+    pub circuits: HashMap<u64, CircuitEvalTelemetry>,
+    pub electric_devices: HashMap<u64, ElectricDeviceTelemetry>,
     pub total_ek: f64,
     pub total_ep_grav: f64,
     pub total_ep_elastic: f64,

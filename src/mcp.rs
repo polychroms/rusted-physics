@@ -1030,6 +1030,8 @@ impl McpServer {
             "pins": self.scene.pins,
             "forces": self.scene.forces,
             "fluids": self.scene.fluids,
+            "circuits": self.scene.circuits.len(),
+            "electric_devices": self.scene.electric_devices,
             "energy": self.energy_json()
         })
     }

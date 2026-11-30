@@ -1,5 +1,7 @@
 pub mod app;
 pub mod canvas;
+pub mod circuit;
+pub mod circuit_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
 pub mod collision;

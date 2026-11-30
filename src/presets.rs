@@ -1,11 +1,13 @@
 #![allow(clippy::field_reassign_with_default)]
 
+use crate::circuit::{CircuitSchematic, CircuitTemplate};
 use crate::math::Vec2;
 use crate::model::{
     cogwheel_mesh_angle, default_cogwheel_tooth_depth, l_shape_polygon_vertices,
     normalize_polygon_ccw_and_centroid, regular_polygon_vertices, star_polygon_vertices, Anchor,
-    AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene,
-    Shape, Spring,
+    AppliedForce, Body, Cable, CircuitInLink, CircuitInSource, CircuitModule, ElectricDevice,
+    ElectricDeviceKind, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape,
+    Spring,
 };
 use crate::physics::compute_cable_geometry;
 
@@ -27,6 +29,7 @@ pub enum PresetId {
     BilliardCollision,
     CustomPolygons,
     CogwheelGearTrain,
+    ElectricCircuitLab,
     BlankCanvas,
 }
 
@@ -48,6 +51,7 @@ impl PresetId {
         PresetId::BilliardCollision,
         PresetId::CustomPolygons,
         PresetId::CogwheelGearTrain,
+        PresetId::ElectricCircuitLab,
         PresetId::BlankCanvas,
     ];
 
@@ -69,6 +73,7 @@ impl PresetId {
             Self::BilliardCollision => "billiards",
             Self::CustomPolygons => "polygons",
             Self::CogwheelGearTrain => "gears",
+            Self::ElectricCircuitLab => "circuit-lab",
             Self::BlankCanvas => "blank",
         }
     }
@@ -91,6 +96,9 @@ impl PresetId {
                 "polygon" | "poly" | "shapes" => Some(Self::CustomPolygons),
                 "gear" | "cog" | "cogs" | "cogwheel" | "cogwheels" | "geartrain" => {
                     Some(Self::CogwheelGearTrain)
+                }
+                "circuit" | "circuits" | "electric" | "solar" | "pump" => {
+                    Some(Self::ElectricCircuitLab)
                 }
                 "empty" => Some(Self::BlankCanvas),
                 _ => None,
@@ -115,6 +123,7 @@ impl PresetId {
             Self::BilliardCollision => "2D Elastic Billiard Collision",
             Self::CustomPolygons => "Custom Polygons (Bowl & Tumblers)",
             Self::CogwheelGearTrain => "Cogwheel Gear Train (10T : 20T : 10T)",
+            Self::ElectricCircuitLab => "Electric Circuit (Motor, Lamp, Pump)",
             Self::BlankCanvas => "Blank Canvas (Ground Only)",
         }
     }
@@ -137,6 +146,7 @@ impl PresetId {
             Self::BilliardCollision => "Zero-gravity oblique elastic collision demonstrating 90° equal-mass scattering",
             Self::CustomPolygons => "Concave fixed catch-bowl and custom dynamic convex & concave polygons",
             Self::CogwheelGearTrain => "Motorized 10-tooth driver meshing with 20-tooth reducer and 10-tooth output cogwheel",
+            Self::ElectricCircuitLab => "Solar + Battery circuit box powering a motorized cogwheel, lamp, and fluid pump",
             Self::BlankCanvas => "Clean horizontal ground floor ready for custom problem drawing",
         }
     }
@@ -178,6 +188,7 @@ pub fn build_preset(preset: PresetId) -> Scene {
         PresetId::BilliardCollision => billiard_collision(),
         PresetId::CustomPolygons => custom_polygons(),
         PresetId::CogwheelGearTrain => cogwheel_gear_train(),
+        PresetId::ElectricCircuitLab => electric_circuit_lab(),
         PresetId::BlankCanvas => blank_canvas(),
     }
 }
@@ -1599,6 +1610,148 @@ fn cogwheel_gear_train() -> Scene {
         },
         Anchor::World(g3_pos),
     ));
+
+    s
+}
+
+fn electric_circuit_lab() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::ElectricCircuitLab.title().into();
+    add_ground(&mut s, 0.0, 26.0);
+
+    let schematic = CircuitSchematic::from_template(CircuitTemplate::DualPowerBox);
+    let in_id = schematic
+        .workspace_input_ports()
+        .first()
+        .map(|p| p.0)
+        .unwrap_or(0);
+    let outs = schematic.workspace_output_ports();
+    let out_mtr = outs[0].0;
+    let out_aux = outs[1].0;
+
+    // Spinning flywheel gear feeding Dynamo input + Motor-driven wheel.
+    let gen_pos = Vec2::new(-5.8, 3.6);
+    let gen_id = s.alloc_id();
+    let depth = default_cogwheel_tooth_depth(0.95, 10);
+    let mut gen_gear = Body::new(
+        gen_id,
+        "Flywheel",
+        Shape::Cogwheel {
+            radius: 0.95,
+            teeth: 10,
+            tooth_depth: depth,
+        },
+        gen_pos,
+    );
+    gen_gear.mass = 4.0;
+    gen_gear.omega = 6.0;
+    s.bodies.push(gen_gear);
+
+    let gpin_id = s.alloc_id();
+    s.pins.push(PinJoint::new(
+        gpin_id,
+        "Dynamo Axle",
+        Anchor::Body {
+            body_id: gen_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(gen_pos),
+    ));
+
+    // Imported Circuit Module box in the center-left with IN & OUT ports.
+    let cm_id = s.alloc_id();
+    let mut cm = CircuitModule {
+        id: cm_id,
+        label: "Solar + Gen Box".to_string(),
+        pos: Vec2::new(-1.8, 3.6),
+        schematic,
+        in_links: Vec::new(),
+        mounted_body: None,
+    };
+    if in_id > 0 {
+        cm.in_links.push(CircuitInLink {
+            port_comp_id: in_id,
+            source: Some(CircuitInSource::BodySpin(gen_id)),
+        });
+    }
+    s.circuits.push(cm);
+
+    // Motorized wheel driven by OUT1 ("Mtr").
+    let w_pos = Vec2::new(2.3, 4.4);
+    let wid = s.alloc_id();
+    let mut wheel = Body::new(
+        wid,
+        "Fan Wheel",
+        Shape::Wheel {
+            radius: 0.95,
+            grip: 1.0,
+        },
+        w_pos,
+    );
+    wheel.mass = 2.0;
+    s.bodies.push(wheel);
+    let wpin_id = s.alloc_id();
+    s.pins.push(PinJoint::new(
+        wpin_id,
+        "Drive Axle",
+        Anchor::Body {
+            body_id: wid,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(w_pos),
+    ));
+
+    let mtr_id = s.alloc_id();
+    let mut motor = ElectricDevice::new(mtr_id, "Drive Motor", ElectricDeviceKind::Motor, w_pos);
+    motor.target_pin_id = Some(wpin_id);
+    motor.source_circuit_id = Some(cm_id);
+    motor.source_port_id = Some(out_mtr);
+    motor.kv = 0.65;
+    s.electric_devices.push(motor);
+
+    // Electric Light + Pump powered in parallel from OUT2 ("Aux") lifting a buoyant ball!
+    let lamp_id = s.alloc_id();
+    let mut lamp = ElectricDevice::new(
+        lamp_id,
+        "Work Lamp",
+        ElectricDeviceKind::Light,
+        Vec2::new(2.3, 2.1),
+    );
+    lamp.source_circuit_id = Some(cm_id);
+    lamp.source_port_id = Some(out_aux);
+    s.electric_devices.push(lamp);
+
+    let tank_id = s.alloc_id();
+    s.fluids.push(FluidZone::new(
+        tank_id,
+        "Tank",
+        Vec2::new(5.6, 1.8),
+        3.0,
+        3.6,
+    ));
+
+    let pump_id = s.alloc_id();
+    let mut pump = ElectricDevice::new(
+        pump_id,
+        "Water Pump",
+        ElectricDeviceKind::Pump,
+        Vec2::new(5.6, 0.5),
+    );
+    pump.angle = std::f64::consts::FRAC_PI_2;
+    pump.source_circuit_id = Some(cm_id);
+    pump.source_port_id = Some(out_aux);
+    s.electric_devices.push(pump);
+
+    let ball_id = s.alloc_id();
+    let mut ball = Body::new(
+        ball_id,
+        "Float",
+        Shape::Circle { radius: 0.45 },
+        Vec2::new(5.6, 1.5),
+    );
+    ball.mass = 1.1;
+    ball.color = [234, 112, 52];
+    s.bodies.push(ball);
 
     s
 }

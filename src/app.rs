@@ -1,9 +1,11 @@
 use crate::canvas::{
     body_rotation_handle_world, body_velocity_handle_world, draw_arrow, draw_badge,
-    draw_cable_preview, draw_measurement_overlay, draw_scale_bar, draw_scene,
-    draw_selection_handles, draw_spring_coil, hit_test, palette, resolve_anchor, Camera, Selection,
-    ViewOptions,
+    draw_cable_preview, draw_electric_wire_curve, draw_measurement_overlay, draw_scale_bar,
+    draw_scene, draw_selection_handles, draw_spring_coil, hit_circuit_pin, hit_test, palette,
+    resolve_anchor, Camera, Selection, ViewOptions,
 };
+use crate::circuit::CircuitCompKind;
+use crate::circuit_ui::{CircuitLabAction, CircuitLabState};
 use crate::export::{export_scene_svg, export_telemetry_csv};
 use crate::math::Vec2;
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,8 +17,9 @@ use crate::model::{
     default_cogwheel_tooth_depth, l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid,
     polygon_is_convex, polygon_self_intersects, polygon_signed_area, preset_filename,
     regular_polygon_vertices, star_polygon_vertices, wheel_friction_from_grip, Anchor,
-    AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene,
-    Shape, SimTelemetry, Spring, WHEEL_GRIP_PRESETS,
+    AppliedForce, Body, Cable, CircuitInSource, CircuitModule, ElectricDevice, ElectricDeviceKind,
+    FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring,
+    WHEEL_GRIP_PRESETS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::PRESET_FILE_EXT;
@@ -99,6 +102,7 @@ enum Tool {
     Wheel,
     Pulley,
     Fluid,
+    Electric,
     Spring,
     Cable,
     Rod,
@@ -120,6 +124,7 @@ impl Tool {
         (Tool::Wheel, "Wheel", "T", ToolIconKind::Wheel),
         (Tool::Pulley, "Pulley", "P", ToolIconKind::Pulley),
         (Tool::Fluid, "Water", "U", ToolIconKind::Fluid),
+        (Tool::Electric, "Electric", "E", ToolIconKind::Electric),
         (Tool::Spring, "Spring", "S", ToolIconKind::Spring),
         (Tool::Cable, "Cable", "L", ToolIconKind::Cable),
         (Tool::Rod, "Rod", "D", ToolIconKind::Rod),
@@ -130,7 +135,7 @@ impl Tool {
 
     fn hint(self) -> &'static str {
         match self {
-            Tool::Select => "Click to select · Drag bodies, polygon vertices, or handles (Shift snaps angle 15°) · Right-click body for materials",
+            Tool::Select => "Click to select · Drag bodies, circuit boxes, pins, or handles · Drag from IN/OUT dots to wire!",
             Tool::Measure => "Click and drag between two points to measure distance d, Δx, Δy, and angle θ (Esc clears)",
             Tool::Box => "Click and drag to draw a dynamic rectangular block",
             Tool::Circle => "Click center and drag outward to draw a dynamic sphere/cylinder",
@@ -141,6 +146,7 @@ impl Tool {
             Tool::Wheel => "Click center and drag outward to draw a wheel with selectable tire grip (auto-pins onto dynamic body)",
             Tool::Pulley => "Click to place a pulley wheel (toggle Fixed/Movable in Inspector)",
             Tool::Fluid => "Click and drag to create a liquid buoyancy tank (Archimedes FA = ρVg)",
+            Tool::Electric => "Place Lamp, Pump, Magnet, Motor, or drag wire between Circuit Box IN/OUT pins and devices",
             Tool::Spring => "Click anchor A and drag to anchor B to attach a Hookean spring (resort)",
             Tool::Cable => "Click start anchor, optionally click pulleys to route around, then click end anchor (Esc cancels)",
             Tool::Rod => "Click anchor A and drag to anchor B to attach a rigid massless rod",
@@ -228,6 +234,52 @@ enum DragState {
     CreateMeasure {
         start_world: Vec2,
     },
+    MoveCircuit {
+        circuit_id: u64,
+        grab_offset: Vec2,
+        pushed_undo: bool,
+    },
+    MoveElectricDevice {
+        dev_id: u64,
+        grab_offset: Vec2,
+        pushed_undo: bool,
+    },
+    WireCircuitPin {
+        circuit_id: u64,
+        is_output: bool,
+        port_comp_id: u64,
+        start_world: Vec2,
+    },
+    CreatePump {
+        start: Vec2,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceTab {
+    Physics,
+    CircuitLab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElectricPlaceMode {
+    Wire,
+    Motor,
+    Light,
+    Pump,
+    Electromagnet,
+}
+
+impl ElectricPlaceMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wire => "Wire Pin",
+            Self::Motor => "Motor",
+            Self::Light => "Light",
+            Self::Pump => "Pump",
+            Self::Electromagnet => "Magnet",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +316,9 @@ pub struct RustedPhysicsApp {
     cog_teeth: u32,
     cog_pin_axle: bool,
     wheel_grip: f64,
+    workspace_tab: WorkspaceTab,
+    circuit_lab: CircuitLabState,
+    electric_mode: ElectricPlaceMode,
     drag: DragState,
     multi_touch_lock: bool,
     selection: Option<Selection>,
@@ -362,6 +417,9 @@ impl RustedPhysicsApp {
             cog_teeth: 12,
             cog_pin_axle: true,
             wheel_grip: 1.0,
+            workspace_tab: WorkspaceTab::Physics,
+            circuit_lab: CircuitLabState::default(),
+            electric_mode: ElectricPlaceMode::Wire,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,
@@ -518,6 +576,7 @@ impl RustedPhysicsApp {
         self.selection = None;
         self.context_menu = None;
         self.measurement = None;
+        self.circuit_lab.linked_module_id = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.scene = scene;
@@ -577,6 +636,8 @@ impl RustedPhysicsApp {
             Selection::Pin(id) => self.scene.pins.retain(|p| p.id != id),
             Selection::Force(id) => self.scene.forces.retain(|f| f.id != id),
             Selection::Fluid(id) => self.scene.fluids.retain(|fz| fz.id != id),
+            Selection::Circuit(id) => self.scene.remove_circuit(id),
+            Selection::ElectricDevice(id) => self.scene.remove_electric_device(id),
         }
         self.commit_edit();
     }
@@ -720,6 +781,9 @@ impl RustedPhysicsApp {
                 if i.key_pressed(Key::U) {
                     set_tool(Tool::Fluid, &mut self.tool, &mut self.drag);
                 }
+                if i.key_pressed(Key::E) {
+                    set_tool(Tool::Electric, &mut self.tool, &mut self.drag);
+                }
                 if i.key_pressed(Key::S) {
                     set_tool(Tool::Spring, &mut self.tool, &mut self.drag);
                 }
@@ -746,6 +810,103 @@ impl RustedPhysicsApp {
         if open_load {
             self.load_dialog();
         }
+    }
+
+    fn import_circuit_lab_into_scene(&mut self) {
+        self.push_undo();
+        let sch = self.circuit_lab.schematic.clone();
+        let target_id = if let Some(mid) = self.circuit_lab.linked_module_id {
+            if let Some(cm) = self.scene.circuits.iter_mut().find(|c| c.id == mid) {
+                cm.label = sch.name.clone();
+                cm.schematic = sch.clone();
+                Some(mid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let selected_id = if let Some(mid) = target_id {
+            self.set_status("Updated Circuit Box schematic in Physics workspace");
+            mid
+        } else {
+            let id = self.scene.alloc_id();
+            let offset = (self.scene.circuits.len() as f64) * 0.6;
+            let pos = Vec2::new(self.camera.center.x + offset, self.camera.center.y);
+            self.scene.circuits.push(CircuitModule {
+                id,
+                label: if sch.name.trim().is_empty() {
+                    format!("Circuit {}", self.scene.circuits.len() + 1)
+                } else {
+                    sch.name.clone()
+                },
+                pos,
+                schematic: sch,
+                in_links: Vec::new(),
+                mounted_body: None,
+            });
+            self.circuit_lab.linked_module_id = Some(id);
+            self.set_status("Imported Circuit Box into Physics workspace — wire IN/OUT pins!");
+            id
+        };
+        self.selection = Some(Selection::Circuit(selected_id));
+        self.workspace_tab = WorkspaceTab::Physics;
+        self.commit_edit();
+    }
+
+    fn attach_motor_to_body_or_pin(&mut self, world_pos: Vec2, source: Option<(u64, u64)>) -> Option<u64> {
+        let tol = 18.0 / self.camera.ppm;
+        let existing_pin = self
+            .scene
+            .pins
+            .iter()
+            .rev()
+            .find(|p| {
+                self.scene
+                    .anchor_world(p.a)
+                    .or_else(|| self.scene.anchor_world(p.b))
+                    .is_some_and(|wp| wp.distance(world_pos) <= tol)
+            })
+            .map(|p| (p.id, self.scene.anchor_world(p.a).unwrap_or(world_pos)));
+
+        let (pin_id, pin_pos) = if let Some(found) = existing_pin {
+            found
+        } else {
+            let b = self
+                .scene
+                .bodies
+                .iter()
+                .rev()
+                .find(|b| !b.is_static && b.contains_world_point(world_pos))?;
+            let bid = b.id;
+            let center = b.pos;
+            let pid = self.scene.alloc_id();
+            self.scene.pins.push(PinJoint::new(
+                pid,
+                format!("Axle {}", self.scene.pins.len() + 1),
+                Anchor::Body {
+                    body_id: bid,
+                    local: Vec2::ZERO,
+                },
+                Anchor::World(center),
+            ));
+            (pid, center)
+        };
+
+        let id = self.scene.alloc_id();
+        let mut dev = ElectricDevice::new(
+            id,
+            format!("Motor {}", self.scene.electric_devices.len() + 1),
+            ElectricDeviceKind::Motor,
+            pin_pos,
+        );
+        dev.target_pin_id = Some(pin_id);
+        if let Some((cid, pid)) = source {
+            dev.source_circuit_id = Some(cid);
+            dev.source_port_id = Some(pid);
+        }
+        self.scene.electric_devices.push(dev);
+        Some(id)
     }
 
     fn resolve_cogwheel_draft(&self, center: Vec2, raw_r: f64) -> (f64, u32, f64, f64, bool) {
@@ -977,6 +1138,20 @@ impl RustedPhysicsApp {
                                 .weak(),
                         );
                     });
+
+                    ui.separator();
+
+                    // Workspace tab switcher (Physics Studio | Circuit Lab).
+                    ui.selectable_value(
+                        &mut self.workspace_tab,
+                        WorkspaceTab::Physics,
+                        "⚙ Physics Studio",
+                    );
+                    ui.selectable_value(
+                        &mut self.workspace_tab,
+                        WorkspaceTab::CircuitLab,
+                        "⚡ Circuit Lab",
+                    );
 
                     ui.separator();
 
@@ -1359,6 +1534,8 @@ impl RustedPhysicsApp {
                                 + self.scene.pins.len()
                                 + self.scene.forces.len()
                                 + self.scene.fluids.len()
+                                + self.scene.circuits.len()
+                                + self.scene.electric_devices.len()
                         ),
                     );
                     ui.selectable_value(&mut self.right_tab, RightTab::Formulas, "Formulas");
@@ -1390,8 +1567,8 @@ impl RustedPhysicsApp {
         #[cfg(not(target_arch = "wasm32"))]
         let has_update_badge = false;
 
-        let reserved_w = if has_update_badge { 296.0 } else { 260.0 };
-        let preset_w = (screen_w - reserved_w).clamp(74.0, 220.0);
+        let reserved_w = if has_update_badge { 318.0 } else { 282.0 };
+        let preset_w = (screen_w - reserved_w).clamp(64.0, 200.0);
 
         egui::TopBottomPanel::top("phone_header")
             .frame(
@@ -1448,6 +1625,25 @@ impl RustedPhysicsApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
+
+                        let tab_lbl = if self.workspace_tab == WorkspaceTab::CircuitLab {
+                            "⚙ Sim"
+                        } else {
+                            "⚡"
+                        };
+                        if ui
+                            .add_sized(
+                                [if self.workspace_tab == WorkspaceTab::CircuitLab { 54.0 } else { 30.0 }, 28.0],
+                                egui::Button::new(RichText::new(tab_lbl).size(12.0)),
+                            )
+                            .clicked()
+                        {
+                            self.workspace_tab = if self.workspace_tab == WorkspaceTab::Physics {
+                                WorkspaceTab::CircuitLab
+                            } else {
+                                WorkspaceTab::Physics
+                            };
+                        }
 
                         let menu_btn = egui::Button::new(RichText::new("Menu").size(12.0))
                             .selected(self.phone_menu_open);
@@ -1556,11 +1752,13 @@ impl RustedPhysicsApp {
                     });
             });
 
-        // Contextual single-row sub-strip ONLY when Polygon, Cogwheel, Wheel, Block, or Ball tool is active.
+        // Contextual single-row sub-strip ONLY when Polygon, Cogwheel, Wheel, Electric, Block, or Ball tool is active.
         let show_density =
             matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel | Tool::Wheel)
                 || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-        if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel) || show_density {
+        if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric)
+            || show_density
+        {
             egui::TopBottomPanel::bottom("phone_tool_opts")
                 .frame(
                     egui::Frame::side_top_panel(&ctx.style())
@@ -1572,6 +1770,27 @@ impl RustedPhysicsApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
+                                if matches!(self.tool, Tool::Electric) {
+                                    for mode in [
+                                        ElectricPlaceMode::Wire,
+                                        ElectricPlaceMode::Motor,
+                                        ElectricPlaceMode::Light,
+                                        ElectricPlaceMode::Pump,
+                                        ElectricPlaceMode::Electromagnet,
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.electric_mode == mode, mode.label())
+                                            .clicked()
+                                        {
+                                            self.electric_mode = mode;
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.small_button("⚡ Circuit Lab").clicked() {
+                                        self.workspace_tab = WorkspaceTab::CircuitLab;
+                                    }
+                                }
                                 if matches!(self.tool, Tool::Cogwheel) {
                                     ui.label(RichText::new("Teeth:").weak().size(11.5));
                                     ui.add(
@@ -1708,6 +1927,8 @@ impl RustedPhysicsApp {
                                 + self.scene.pins.len()
                                 + self.scene.forces.len()
                                 + self.scene.fluids.len()
+                                + self.scene.circuits.len()
+                                + self.scene.electric_devices.len()
                         ),
                     );
                     ui.selectable_value(&mut self.right_tab, RightTab::Formulas, "Formulas");
@@ -2909,6 +3130,313 @@ impl RustedPhysicsApp {
                     self.selection = None;
                 }
             }
+            Selection::Circuit(id) => {
+                let mut edit_in_lab = false;
+                let mut bind_requests: Vec<(u64, Option<CircuitInSource>)> = Vec::new();
+                let mut spawn_out_dev: Option<(u64, ElectricDeviceKind)> = None;
+                let body_opts: Vec<(u64, String)> = self
+                    .scene
+                    .bodies
+                    .iter()
+                    .map(|b| (b.id, b.label.clone()))
+                    .collect();
+                let c_tel = self.telemetry.circuits.get(&id).cloned();
+
+                if let Some(cm) = self.scene.circuits.iter_mut().find(|x| x.id == id) {
+                    ui.heading(format!("Circuit Box: {}", cm.label));
+                    ui.separator();
+                    edited |= ui.text_edit_singleline(&mut cm.label).changed();
+                    if ui.button("⚡ Edit Schematic in Circuit Lab").clicked() {
+                        edit_in_lab = true;
+                    }
+                    ui.separator();
+
+                    // Live switches & sources inside schematic.
+                    ui.strong("Schematic Controls");
+                    for comp in &mut cm.schematic.components {
+                        match &mut comp.kind {
+                            CircuitCompKind::Switch { closed } => {
+                                let txt = format!(
+                                    "Switch {} ({})",
+                                    comp.label,
+                                    if *closed { "ON" } else { "OFF" }
+                                );
+                                edited |= ui.checkbox(closed, txt).changed();
+                            }
+                            CircuitCompKind::SolarPanel { irradiance, .. } => {
+                                edited |= ui
+                                    .add(
+                                        egui::Slider::new(irradiance, 0.0..=1.5)
+                                            .text(format!("{} Sun", comp.label)),
+                                    )
+                                    .changed();
+                            }
+                            CircuitCompKind::Battery { voltage, soc, .. } => {
+                                ui.monospace(format!(
+                                    "{}: {:.1}V · SOC {:.0}%",
+                                    comp.label,
+                                    voltage,
+                                    *soc * 100.0
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let ins = cm.input_ports();
+                    if !ins.is_empty() {
+                        ui.separator();
+                        ui.strong("Inputs (IN Pins)");
+                        for (pid, pname, pmode) in ins {
+                            let cur = cm.link_for(pid);
+                            let cur_lbl = match cur {
+                                None => "Unlinked".to_string(),
+                                Some(CircuitInSource::BodySpin(bid)) => body_opts
+                                    .iter()
+                                    .find(|x| x.0 == bid)
+                                    .map(|x| format!("Spin: {}", x.1))
+                                    .unwrap_or_else(|| format!("Body #{bid}")),
+                                Some(CircuitInSource::PinSpin(pid2)) => format!("Pin #{pid2}"),
+                                Some(CircuitInSource::LightLevel) => "Workspace Light".to_string(),
+                                Some(CircuitInSource::BodyContact(bid)) => body_opts
+                                    .iter()
+                                    .find(|x| x.0 == bid)
+                                    .map(|x| format!("Touch: {}", x.1))
+                                    .unwrap_or_else(|| format!("Body #{bid}")),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{pname} ({}):", pmode.label()));
+                                egui::ComboBox::from_id_salt(("in_link", id, pid))
+                                    .selected_text(cur_lbl)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(cur.is_none(), "Unlinked").clicked() {
+                                            bind_requests.push((pid, None));
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                matches!(cur, Some(CircuitInSource::LightLevel)),
+                                                "Workspace Light",
+                                            )
+                                            .clicked()
+                                        {
+                                            bind_requests.push((pid, Some(CircuitInSource::LightLevel)));
+                                        }
+                                        for (bid, blbl) in &body_opts {
+                                            let src = if matches!(pmode, crate::circuit::PortInputMode::SwitchGate) {
+                                                CircuitInSource::BodyContact(*bid)
+                                            } else {
+                                                CircuitInSource::BodySpin(*bid)
+                                            };
+                                            if ui
+                                                .selectable_label(cur == Some(src), format!("Body: {blbl}"))
+                                                .clicked()
+                                            {
+                                                bind_requests.push((pid, Some(src)));
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                    }
+
+                    let outs = cm.output_ports();
+                    if !outs.is_empty() {
+                        ui.separator();
+                        ui.strong("Outputs (OUT Pins)");
+                        for (pid, pname) in outs {
+                            let reading = c_tel
+                                .as_ref()
+                                .and_then(|t| t.outputs.iter().find(|o| o.comp_id == pid));
+                            let (v, i, p) = reading.map(|o| (o.voltage, o.current, o.power)).unwrap_or((0.0, 0.0, 0.0));
+                            ui.monospace(format!("OUT:{pname}  {v:.2}V  {i:.2}A  {p:.1}W"));
+                            ui.horizontal_wrapped(|ui| {
+                                for (kind, lbl) in [
+                                    (ElectricDeviceKind::Light, "+ Lamp"),
+                                    (ElectricDeviceKind::Pump, "+ Pump"),
+                                    (ElectricDeviceKind::Electromagnet, "+ Magnet"),
+                                ] {
+                                    if ui.small_button(lbl).clicked() {
+                                        spawn_out_dev = Some((pid, kind));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("🗑 Delete Circuit Box").clicked() {
+                        want_delete = true;
+                    }
+                } else {
+                    self.selection = None;
+                }
+
+                if !bind_requests.is_empty() {
+                    if let Some(cm) = self.scene.circuits.iter_mut().find(|x| x.id == id) {
+                        for (pid, src) in bind_requests {
+                            cm.set_link(pid, src);
+                        }
+                    }
+                    edited = true;
+                }
+                if let Some((out_pid, kind)) = spawn_out_dev {
+                    self.push_undo();
+                    let box_pos = self
+                        .scene
+                        .circuits
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|c| c.world_center(&self.scene))
+                        .unwrap_or(Vec2::ZERO);
+                    let dev_id = self.scene.alloc_id();
+                    let mut dev = ElectricDevice::new(
+                        dev_id,
+                        format!("{} {}", kind.short(), self.scene.electric_devices.len() + 1),
+                        kind,
+                        box_pos + Vec2::new(3.2, 0.0),
+                    );
+                    dev.source_circuit_id = Some(id);
+                    dev.source_port_id = Some(out_pid);
+                    self.scene.electric_devices.push(dev);
+                    self.selection = Some(Selection::ElectricDevice(dev_id));
+                    self.commit_edit();
+                }
+                if edit_in_lab {
+                    if let Some(cm) = self.scene.circuits.iter().find(|x| x.id == id) {
+                        self.circuit_lab.load_module_for_edit(cm.id, cm.schematic.clone());
+                        self.workspace_tab = WorkspaceTab::CircuitLab;
+                    }
+                }
+            }
+            Selection::ElectricDevice(id) => {
+                let circuit_ports: Vec<(u64, String, u64, String)> = self
+                    .scene
+                    .circuits
+                    .iter()
+                    .flat_map(|cm| {
+                        let clbl = cm.label.clone();
+                        let cid = cm.id;
+                        cm.output_ports()
+                            .into_iter()
+                            .map(move |(pid, plbl)| (cid, clbl.clone(), pid, plbl))
+                    })
+                    .collect();
+                let dtel = self.telemetry.electric_devices.get(&id).cloned();
+
+                if let Some(dev) = self.scene.electric_devices.iter_mut().find(|x| x.id == id) {
+                    ui.heading(format!("{}: {}", dev.kind.label(), dev.label));
+                    ui.separator();
+                    edited |= ui.text_edit_singleline(&mut dev.label).changed();
+
+                    let cur_src = match (dev.source_circuit_id, dev.source_port_id) {
+                        (Some(cid), Some(pid)) => circuit_ports
+                            .iter()
+                            .find(|x| x.0 == cid && x.2 == pid)
+                            .map(|x| format!("{} → {}", x.1, x.3))
+                            .unwrap_or_else(|| "Unwired".to_string()),
+                        _ => "Unwired".to_string(),
+                    };
+                    egui::ComboBox::from_label("Power Source")
+                        .selected_text(cur_src)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(dev.source_circuit_id.is_none(), "Unwired")
+                                .clicked()
+                            {
+                                dev.source_circuit_id = None;
+                                dev.source_port_id = None;
+                                edited = true;
+                            }
+                            for (cid, clbl, pid, plbl) in &circuit_ports {
+                                let sel_this =
+                                    dev.source_circuit_id == Some(*cid) && dev.source_port_id == Some(*pid);
+                                if ui
+                                    .selectable_label(sel_this, format!("{clbl} → OUT:{plbl}"))
+                                    .clicked()
+                                {
+                                    dev.source_circuit_id = Some(*cid);
+                                    dev.source_port_id = Some(*pid);
+                                    edited = true;
+                                }
+                            }
+                        });
+
+                    egui::Grid::new("elec_dev_props")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label("Resistance (Ω)");
+                            edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut dev.resistance)
+                                        .speed(0.1)
+                                        .range(0.4..=200.0),
+                                )
+                                .changed();
+                            ui.end_row();
+                            if dev.kind == ElectricDeviceKind::Motor {
+                                ui.label("Motor kV (rad/s·V)");
+                                edited |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut dev.kv)
+                                            .speed(0.05)
+                                            .range(-6.0..=6.0),
+                                    )
+                                    .changed();
+                                ui.end_row();
+                            }
+                            ui.label("Strength / Gain");
+                            edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut dev.strength)
+                                        .speed(0.5)
+                                        .range(0.1..=500.0),
+                                )
+                                .changed();
+                            ui.end_row();
+                            if matches!(
+                                dev.kind,
+                                ElectricDeviceKind::Light
+                                    | ElectricDeviceKind::Pump
+                                    | ElectricDeviceKind::Electromagnet
+                            ) {
+                                ui.label("Range (m)");
+                                edited |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut dev.range)
+                                            .speed(0.1)
+                                            .range(0.5..=25.0),
+                                    )
+                                    .changed();
+                                ui.end_row();
+                            }
+                            if dev.kind == ElectricDeviceKind::Pump {
+                                let mut deg = dev.angle.to_degrees();
+                                ui.label("Jet Angle (°)");
+                                if ui
+                                    .add(egui::DragValue::new(&mut deg).speed(2.0).range(-180.0..=180.0))
+                                    .changed()
+                                {
+                                    dev.angle = deg.to_radians();
+                                    edited = true;
+                                }
+                                ui.end_row();
+                            }
+                        });
+
+                    if let Some(dt) = dtel {
+                        ui.separator();
+                        ui.monospace(format!("V = {:+.2} V", dt.voltage));
+                        ui.monospace(format!("I = {:+.3} A", dt.current));
+                        ui.monospace(format!("P = {:.2} W", dt.power));
+                    }
+                    ui.separator();
+                    if ui.button("🗑 Delete Device").clicked() {
+                        want_delete = true;
+                    }
+                } else {
+                    self.selection = None;
+                }
+            }
         }
 
         if want_duplicate {
@@ -3178,6 +3706,63 @@ impl RustedPhysicsApp {
                     let tag = if p.motor_enabled { "⚙" } else { "⊙" };
                     if ui
                         .selectable_label(to_select == Some(s), format!("{tag} {}", p.label))
+                        .clicked()
+                    {
+                        to_select = Some(s);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            del_sel = Some(s);
+                        }
+                    });
+                });
+            }
+            ui.separator();
+        }
+
+        if !self.scene.circuits.is_empty() {
+            ui.strong("Circuit Boxes");
+            for cm in &self.scene.circuits {
+                let s = Selection::Circuit(cm.id);
+                let w = self
+                    .telemetry
+                    .circuits
+                    .get(&cm.id)
+                    .map(|t| t.total_power_w)
+                    .unwrap_or(0.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(to_select == Some(s), format!("⚡ {} ({w:.1}W)", cm.label))
+                        .clicked()
+                    {
+                        to_select = Some(s);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            del_sel = Some(s);
+                        }
+                    });
+                });
+            }
+            ui.separator();
+        }
+
+        if !self.scene.electric_devices.is_empty() {
+            ui.strong("Electric Devices");
+            for d in &self.scene.electric_devices {
+                let s = Selection::ElectricDevice(d.id);
+                let w = self
+                    .telemetry
+                    .electric_devices
+                    .get(&d.id)
+                    .map(|t| t.power)
+                    .unwrap_or(0.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            to_select == Some(s),
+                            format!("🔌 {} ({w:.1}W)", d.label),
+                        )
                         .clicked()
                     {
                         to_select = Some(s);
@@ -3830,11 +4415,13 @@ impl RustedPhysicsApp {
                         });
                     });
 
-                // Sub-bar when Box/Circle/Cogwheel/Wheel/Polygon tool is active: pick New Density ρ0 and shape options!
+                // Sub-bar when Box/Circle/Cogwheel/Wheel/Electric/Polygon tool is active: pick New Density ρ0 and shape options!
                 let show_density_hud =
                     matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel | Tool::Wheel)
                         || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-                if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel) || show_density_hud {
+                if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric)
+                    || show_density_hud
+                {
                     ui.add_space(5.0);
                     egui::Frame::NONE
                         .fill(bg)
@@ -3848,6 +4435,28 @@ impl RustedPhysicsApp {
                             ui.set_max_width(inner_max_w);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                if matches!(self.tool, Tool::Electric) {
+                                    ui.label(RichText::new("Mode:").weak().size(11.0));
+                                    for mode in [
+                                        ElectricPlaceMode::Wire,
+                                        ElectricPlaceMode::Motor,
+                                        ElectricPlaceMode::Light,
+                                        ElectricPlaceMode::Pump,
+                                        ElectricPlaceMode::Electromagnet,
+                                    ] {
+                                        if ui
+                                            .selectable_label(self.electric_mode == mode, mode.label())
+                                            .clicked()
+                                        {
+                                            self.electric_mode = mode;
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.small_button("⚡ Open Circuit Lab").clicked() {
+                                        self.workspace_tab = WorkspaceTab::CircuitLab;
+                                    }
+                                }
                                 if matches!(self.tool, Tool::Cogwheel) {
                                     ui.label(RichText::new("Teeth:").weak().size(11.0));
                                     ui.add(
@@ -4101,7 +4710,7 @@ impl RustedPhysicsApp {
                             ("G", "Toggle telemetry & phase-space drawer"),
                             ("0 / Home", "Auto-fit camera to scene"),
                             ("V / M", "Select & Handles / Ruler & Protractor"),
-                            ("B / C / R / W / O / K / T / P / U", "Block / Ball / Ramp / Wall / Polygon / Cog / Wheel / Pulley / Water"),
+                            ("B / C / R / W / O / K / T / P / U / E", "Block / Ball / Ramp / Wall / Poly / Cog / Wheel / Pulley / Water / Electric"),
                             ("S / L / D / H / F / I", "Spring / Cable / Rod / Pin / Force / Launch v0"),
                             ("Enter / Backspace (Poly)", "Finish / Undo point while drawing custom polygon"),
                             ("Right-Click Body", "Quick material & body context menu"),
@@ -4587,6 +5196,18 @@ impl RustedPhysicsApp {
         if primary_down && canvas_hit && self.context_menu.is_none() {
             match self.tool {
                 Tool::Select => {
+                    if let Some((cid, is_out, port_id, pin_w)) =
+                        hit_circuit_pin(&self.scene, world_pos, &self.camera)
+                    {
+                        self.selection = Some(Selection::Circuit(cid));
+                        self.drag = DragState::WireCircuitPin {
+                            circuit_id: cid,
+                            is_output: is_out,
+                            port_comp_id: port_id,
+                            start_world: pin_w,
+                        };
+                        return;
+                    }
                     // Check manipulation handles of currently selected body first!
                     if !self.running {
                         if let Some(Selection::Body(sel_id)) = self.selection {
@@ -4627,6 +5248,8 @@ impl RustedPhysicsApp {
                         }
                     }
 
+                    let double_clicked =
+                        ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
                     let hit =
                         hit_test(&self.scene, &self.telemetry, world_pos, &self.camera, &self.view);
                     self.selection = hit;
@@ -4646,6 +5269,39 @@ impl RustedPhysicsApp {
                             {
                                 self.drag = DragState::MoveFluid {
                                     fluid_id: id,
+                                    grab_offset: pos - world_pos,
+                                    pushed_undo: false,
+                                };
+                            }
+                        }
+                        Some(Selection::Circuit(id)) => {
+                            if double_clicked {
+                                if let Some(cm) = self.scene.circuits.iter().find(|c| c.id == id) {
+                                    self.circuit_lab.load_module_for_edit(cm.id, cm.schematic.clone());
+                                    self.workspace_tab = WorkspaceTab::CircuitLab;
+                                    return;
+                                }
+                            }
+                            if let Some(pos) =
+                                self.scene.circuits.iter().find(|c| c.id == id).map(|c| c.pos)
+                            {
+                                self.drag = DragState::MoveCircuit {
+                                    circuit_id: id,
+                                    grab_offset: pos - world_pos,
+                                    pushed_undo: false,
+                                };
+                            }
+                        }
+                        Some(Selection::ElectricDevice(id)) => {
+                            if let Some(pos) = self
+                                .scene
+                                .electric_devices
+                                .iter()
+                                .find(|d| d.id == id)
+                                .map(|d| d.pos)
+                            {
+                                self.drag = DragState::MoveElectricDevice {
+                                    dev_id: id,
                                     grab_offset: pos - world_pos,
                                     pushed_undo: false,
                                 };
@@ -4685,6 +5341,66 @@ impl RustedPhysicsApp {
                     self.drag = DragState::CreateFluid {
                         start: self.snap_point(world_pos),
                     };
+                }
+                Tool::Electric => {
+                    if let Some((cid, is_out, port_id, pin_w)) =
+                        hit_circuit_pin(&self.scene, world_pos, &self.camera)
+                    {
+                        self.selection = Some(Selection::Circuit(cid));
+                        self.drag = DragState::WireCircuitPin {
+                            circuit_id: cid,
+                            is_output: is_out,
+                            port_comp_id: port_id,
+                            start_world: pin_w,
+                        };
+                        return;
+                    }
+                    let first_out: Option<(u64, u64)> = self.scene.circuits.iter().find_map(|cm| {
+                        cm.output_ports().first().map(|(pid, _)| (cm.id, *pid))
+                    });
+                    match self.electric_mode {
+                        ElectricPlaceMode::Wire => {
+                            self.set_status("Drag from a Circuit Box IN or OUT pin to wire!");
+                        }
+                        ElectricPlaceMode::Motor => {
+                            self.push_undo();
+                            if let Some(did) = self.attach_motor_to_body_or_pin(world_pos, first_out) {
+                                self.selection = Some(Selection::ElectricDevice(did));
+                                self.commit_edit();
+                            } else {
+                                self.undo_stack.pop();
+                                self.set_status("Click a PinJoint, Wheel, Cogwheel, or Body to attach a Motor");
+                            }
+                        }
+                        ElectricPlaceMode::Light | ElectricPlaceMode::Electromagnet => {
+                            let kind = if self.electric_mode == ElectricPlaceMode::Light {
+                                ElectricDeviceKind::Light
+                            } else {
+                                ElectricDeviceKind::Electromagnet
+                            };
+                            self.push_undo();
+                            let id = self.scene.alloc_id();
+                            let p = self.snap_point(world_pos);
+                            let mut dev = ElectricDevice::new(
+                                id,
+                                format!("{} {}", kind.short(), self.scene.electric_devices.len() + 1),
+                                kind,
+                                p,
+                            );
+                            if let Some((cid, pid)) = first_out {
+                                dev.source_circuit_id = Some(cid);
+                                dev.source_port_id = Some(pid);
+                            }
+                            self.scene.electric_devices.push(dev);
+                            self.selection = Some(Selection::ElectricDevice(id));
+                            self.commit_edit();
+                        }
+                        ElectricPlaceMode::Pump => {
+                            self.drag = DragState::CreatePump {
+                                start: self.snap_point(world_pos),
+                            };
+                        }
+                    }
                 }
                 Tool::Circle => {
                     self.drag = DragState::CreateCircle {
@@ -4901,6 +5617,54 @@ impl RustedPhysicsApp {
                     }
                     if let Some(fz) = self.scene.fluids.iter_mut().find(|f| f.id == fluid_id) {
                         fz.pos = target;
+                    }
+                    self.commit_edit();
+                } else {
+                    self.drag = DragState::None;
+                }
+                return;
+            }
+            DragState::MoveCircuit {
+                circuit_id,
+                grab_offset,
+                pushed_undo,
+            } => {
+                if ui.input(|i| i.pointer.primary_down()) {
+                    let target = self.snap_point(world_pos + grab_offset);
+                    if !pushed_undo {
+                        self.push_undo();
+                        self.drag = DragState::MoveCircuit {
+                            circuit_id,
+                            grab_offset,
+                            pushed_undo: true,
+                        };
+                    }
+                    if let Some(cm) = self.scene.circuits.iter_mut().find(|c| c.id == circuit_id) {
+                        cm.pos = target;
+                    }
+                    self.commit_edit();
+                } else {
+                    self.drag = DragState::None;
+                }
+                return;
+            }
+            DragState::MoveElectricDevice {
+                dev_id,
+                grab_offset,
+                pushed_undo,
+            } => {
+                if ui.input(|i| i.pointer.primary_down()) {
+                    let target = self.snap_point(world_pos + grab_offset);
+                    if !pushed_undo {
+                        self.push_undo();
+                        self.drag = DragState::MoveElectricDevice {
+                            dev_id,
+                            grab_offset,
+                            pushed_undo: true,
+                        };
+                    }
+                    if let Some(d) = self.scene.electric_devices.iter_mut().find(|d| d.id == dev_id) {
+                        d.pos = target;
                     }
                     self.commit_edit();
                 } else {
@@ -5308,6 +6072,108 @@ impl RustedPhysicsApp {
                         });
                         self.selection = Some(Selection::Force(id));
                         self.commit_edit();
+                    }
+                }
+                DragState::CreatePump { start } => {
+                    let diff = world_pos - start;
+                    let ang = if diff.length() > 0.15 {
+                        diff.angle()
+                    } else {
+                        std::f64::consts::FRAC_PI_2
+                    };
+                    self.push_undo();
+                    let id = self.scene.alloc_id();
+                    let mut dev = ElectricDevice::new(
+                        id,
+                        format!("Pump {}", self.scene.electric_devices.len() + 1),
+                        ElectricDeviceKind::Pump,
+                        start,
+                    );
+                    dev.angle = ang;
+                    if let Some((cid, pid)) = self.scene.circuits.iter().find_map(|cm| {
+                        cm.output_ports().first().map(|(pid, _)| (cm.id, *pid))
+                    }) {
+                        dev.source_circuit_id = Some(cid);
+                        dev.source_port_id = Some(pid);
+                    }
+                    self.scene.electric_devices.push(dev);
+                    self.selection = Some(Selection::ElectricDevice(id));
+                    self.commit_edit();
+                }
+                DragState::WireCircuitPin {
+                    circuit_id,
+                    is_output,
+                    port_comp_id,
+                    start_world,
+                } if start_world.distance(world_pos) > 0.25 => {
+                    if is_output {
+                        let hit = hit_test(
+                            &self.scene,
+                            &self.telemetry,
+                            world_pos,
+                            &self.camera,
+                            &self.view,
+                        );
+                        if let Some(Selection::ElectricDevice(did)) = hit {
+                            self.push_undo();
+                            if let Some(d) =
+                                self.scene.electric_devices.iter_mut().find(|d| d.id == did)
+                            {
+                                d.source_circuit_id = Some(circuit_id);
+                                d.source_port_id = Some(port_comp_id);
+                            }
+                            self.selection = Some(Selection::ElectricDevice(did));
+                            self.commit_edit();
+                        } else if let Some(did) = self
+                            .attach_motor_to_body_or_pin(world_pos, Some((circuit_id, port_comp_id)))
+                        {
+                            self.selection = Some(Selection::ElectricDevice(did));
+                            self.commit_edit();
+                        } else {
+                            let kind = match self.electric_mode {
+                                ElectricPlaceMode::Pump => ElectricDeviceKind::Pump,
+                                ElectricPlaceMode::Electromagnet => {
+                                    ElectricDeviceKind::Electromagnet
+                                }
+                                _ => ElectricDeviceKind::Light,
+                            };
+                            self.push_undo();
+                            let id = self.scene.alloc_id();
+                            let mut dev = ElectricDevice::new(
+                                id,
+                                format!("{} {}", kind.short(), self.scene.electric_devices.len() + 1),
+                                kind,
+                                self.snap_point(world_pos),
+                            );
+                            dev.source_circuit_id = Some(circuit_id);
+                            dev.source_port_id = Some(port_comp_id);
+                            self.scene.electric_devices.push(dev);
+                            self.selection = Some(Selection::ElectricDevice(id));
+                            self.commit_edit();
+                        }
+                    } else {
+                        let hit = hit_test(
+                            &self.scene,
+                            &self.telemetry,
+                            world_pos,
+                            &self.camera,
+                            &self.view,
+                        );
+                        let src = match hit {
+                            Some(Selection::Body(bid)) => Some(CircuitInSource::BodySpin(bid)),
+                            Some(Selection::Pin(pid)) => Some(CircuitInSource::PinSpin(pid)),
+                            Some(Selection::ElectricDevice(_)) => Some(CircuitInSource::LightLevel),
+                            _ => None,
+                        };
+                        if let Some(src) = src {
+                            self.push_undo();
+                            if let Some(cm) =
+                                self.scene.circuits.iter_mut().find(|c| c.id == circuit_id)
+                            {
+                                cm.set_link(port_comp_id, Some(src));
+                            }
+                            self.commit_edit();
+                        }
                     }
                 }
                 _ => {}
@@ -5766,6 +6632,42 @@ impl RustedPhysicsApp {
                     );
                 }
             }
+            DragState::WireCircuitPin {
+                start_world,
+                is_output,
+                ..
+            } => {
+                let sa = self.camera.world_to_screen(*start_world, rect);
+                let col = if *is_output {
+                    Color32::from_rgb(245, 158, 11)
+                } else {
+                    Color32::from_rgb(56, 189, 248)
+                };
+                draw_electric_wire_curve(painter, sa, hover_screen, col, 5.0, self.telemetry.sim_time);
+                let hint = if *is_output {
+                    "Drop on Lamp/Pump/Magnet/Wheel or empty canvas"
+                } else {
+                    "Drop on spinning Wheel/Cog/Body or Light"
+                };
+                draw_badge(
+                    painter,
+                    hover_screen + EguiVec2::new(14.0, -14.0),
+                    hint,
+                    col,
+                    &pal,
+                );
+            }
+            DragState::CreatePump { start } => {
+                draw_arrow(
+                    painter,
+                    self.camera.world_to_screen(*start, rect),
+                    hover_screen,
+                    Color32::from_rgb(56, 189, 248),
+                    2.6_f32,
+                    Some("Pump Jet Dir"),
+                    &pal,
+                );
+            }
             _ => {}
         }
     }
@@ -5820,13 +6722,27 @@ impl eframe::App for RustedPhysicsApp {
         let phone_mode = self.is_phone_ui(ctx);
         if phone_mode {
             self.ui_phone_top_bar(ctx);
+        } else {
+            self.ui_top_bar(ctx);
+        }
+        if self.workspace_tab == WorkspaceTab::CircuitLab {
+            if !phone_mode {
+                self.ui_status_bar(ctx);
+            }
+            match self.circuit_lab.show(ctx, self.view.theme, phone_mode, real_dt) {
+                CircuitLabAction::ImportToWorkspace => self.import_circuit_lab_into_scene(),
+                CircuitLabAction::BackToPhysics => {
+                    self.workspace_tab = WorkspaceTab::Physics;
+                }
+                CircuitLabAction::None => {}
+            }
+        } else if phone_mode {
             self.ui_phone_tool_bar(ctx);
             self.ui_phone_inspector_sheet(ctx);
             self.ui_graph_drawer(ctx);
             self.ui_canvas(ctx, true);
             self.ui_phone_popovers(ctx);
         } else {
-            self.ui_top_bar(ctx);
             self.ui_status_bar(ctx);
             self.ui_tool_dock(ctx);
             self.ui_right_panel(ctx);
@@ -5863,6 +6779,9 @@ mod tests {
             cog_teeth: 12,
             cog_pin_axle: true,
             wheel_grip: 1.0,
+            workspace_tab: WorkspaceTab::Physics,
+            circuit_lab: CircuitLabState::default(),
+            electric_mode: ElectricPlaceMode::Wire,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,
@@ -6053,5 +6972,31 @@ mod tests {
             |c| app.ui_canvas(c, true),
         );
         assert!(!app.multi_touch_lock);
+    }
+
+    #[test]
+    fn circuit_lab_import_creates_box_with_io_ports_and_powers_lamp() {
+        let mut app = new_test_app();
+        app.circuit_lab
+            .load_template(crate::circuit::CircuitTemplate::DualPowerBox);
+        let initial_circuits = app.scene.circuits.len();
+        app.import_circuit_lab_into_scene();
+
+        assert_eq!(app.workspace_tab, WorkspaceTab::Physics);
+        assert_eq!(app.scene.circuits.len(), initial_circuits + 1);
+        let cm = app.scene.circuits.last().unwrap();
+        assert!(!cm.input_ports().is_empty(), "expected IN ports on box");
+        assert!(!cm.output_ports().is_empty(), "expected OUT ports on box");
+        let cid = cm.id;
+        let out_pid = cm.output_ports()[0].0;
+
+        // Wire a Lamp to the imported Circuit Box output and verify live power delivery.
+        let lid = app.scene.alloc_id();
+        let mut lamp = ElectricDevice::new(lid, "Test Lamp", ElectricDeviceKind::Light, Vec2::ZERO);
+        lamp.source_circuit_id = Some(cid);
+        lamp.source_port_id = Some(out_pid);
+        app.scene.electric_devices.push(lamp);
+        app.commit_edit();
+        assert!(app.telemetry.electric_devices[&lid].power > 1.0);
     }
 }

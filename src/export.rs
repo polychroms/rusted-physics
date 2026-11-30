@@ -1,5 +1,5 @@
 use crate::math::Vec2;
-use crate::model::{cogwheel_params, Scene, Shape, SimTelemetry};
+use crate::model::{cogwheel_params, ElectricDeviceKind, Scene, Shape, SimTelemetry};
 use crate::physics::compute_cable_geometry;
 use std::fmt::Write;
 
@@ -377,6 +377,61 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
                 );
             }
         }
+    }
+
+    // Circuit modules, wires, and electric devices.
+    for dev in &scene.electric_devices {
+        if let (Some(cid), Some(pid)) = (dev.source_circuit_id, dev.source_port_id) {
+            if let Some(cm) = scene.circuits.iter().find(|c| c.id == cid) {
+                let outs = cm.output_ports();
+                if let Some(idx) = outs.iter().position(|(id, _)| *id == pid) {
+                    let a = cm.pin_world_pos(scene, true, idx, outs.len());
+                    let b = dev.world_pos(scene);
+                    let _ = writeln!(
+                        svg,
+                        r##"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#F59E0B" stroke-width="2" stroke-dasharray="5,3"/>"##,
+                        to_sx(a.x),
+                        to_sy(a.y),
+                        to_sx(b.x),
+                        to_sy(b.y)
+                    );
+                }
+            }
+        }
+    }
+    for cm in &scene.circuits {
+        let center = cm.world_center(scene);
+        let (w, h) = cm.box_size();
+        let x = to_sx(center.x - w * 0.5);
+        let y = to_sy(center.y + h * 0.5);
+        let _ = writeln!(
+            svg,
+            r##"  <rect x="{x:.1}" y="{y:.1}" width="{:.1}" height="{:.1}" rx="6" fill="#1E293B" fill-opacity="0.9" stroke="#38BDF8" stroke-width="2"/>"##,
+            w * ppm,
+            h * ppm
+        );
+        let _ = writeln!(
+            svg,
+            r##"  <text x="{:.1}" y="{:.1}" text-anchor="middle" dominant-baseline="central" fill="#FFFFFF" font-size="11" font-weight="600">{}</text>"##,
+            to_sx(center.x),
+            to_sy(center.y),
+            xml_escape(&cm.label)
+        );
+    }
+    for dev in &scene.electric_devices {
+        let p = dev.world_pos(scene);
+        let col = match dev.kind {
+            ElectricDeviceKind::Motor => "#F59E0B",
+            ElectricDeviceKind::Light => "#FACC15",
+            ElectricDeviceKind::Pump => "#0EA5E9",
+            ElectricDeviceKind::Electromagnet => "#A855F7",
+        };
+        let _ = writeln!(
+            svg,
+            r##"  <circle cx="{:.1}" cy="{:.1}" r="11" fill="{col}" stroke="#0F172A" stroke-width="1.8"/>"##,
+            to_sx(p.x),
+            to_sy(p.y)
+        );
     }
 
     // Cables.

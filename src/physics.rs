@@ -1,10 +1,13 @@
+use crate::circuit::{
+    solve_schematic, CircuitEvalTelemetry, ExternalPortInput, ExternalPortLoad,
+};
 use crate::collision::{detect_contacts, Contact};
 use crate::math::{cross_scalar_vec, Vec2};
 use crate::model::{
-    Anchor, Body, BodyTelemetry, Cable, CableTelemetry, PinTelemetry, RodTelemetry, Scene, Shape,
-    SimTelemetry, SpringTelemetry,
+    Anchor, Body, BodyTelemetry, Cable, CableTelemetry, CircuitInSource, ElectricDeviceKind,
+    ElectricDeviceTelemetry, PinTelemetry, RodTelemetry, Scene, Shape, SimTelemetry, SpringTelemetry,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct PulleyContactGrad {
@@ -305,6 +308,282 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
     })
 }
 
+fn pin_relative_omega(scene: &Scene, id_map: &HashMap<u64, usize>, pin_id: u64) -> f64 {
+    let Some(pin) = scene.pins.iter().find(|p| p.id == pin_id) else {
+        return 0.0;
+    };
+    let wa = match pin.a {
+        Anchor::Body { body_id, .. } => id_map.get(&body_id).map(|&i| scene.bodies[i].omega).unwrap_or(0.0),
+        Anchor::World(_) => 0.0,
+    };
+    let wb = match pin.b {
+        Anchor::Body { body_id, .. } => id_map.get(&body_id).map(|&i| scene.bodies[i].omega).unwrap_or(0.0),
+        Anchor::World(_) => 0.0,
+    };
+    wb - wa
+}
+
+fn light_intensity_at(
+    scene: &Scene,
+    dev_tel: &HashMap<u64, ElectricDeviceTelemetry>,
+    pos: Vec2,
+) -> f64 {
+    let mut illum = 0.0;
+    for dev in &scene.electric_devices {
+        if dev.kind != ElectricDeviceKind::Light {
+            continue;
+        }
+        let dpos = dev.world_pos(scene);
+        let dist = dpos.distance(pos);
+        if dist <= dev.range.max(0.5) {
+            let p = dev_tel.get(&dev.id).map(|t| t.power).unwrap_or(0.0);
+            illum += (p * dev.strength) / (12.0 * (1.0 + 0.12 * dist * dist));
+        }
+    }
+    illum
+}
+
+struct ElectricalStepResult {
+    circuit_tels: HashMap<u64, CircuitEvalTelemetry>,
+    dev_tels: HashMap<u64, ElectricDeviceTelemetry>,
+    motor_drives: Vec<(u64, f64, f64)>,
+    gen_brakes: Vec<(u64, f64)>,
+}
+
+fn evaluate_electrical_step(
+    scene: &mut Scene,
+    id_map: &HashMap<u64, usize>,
+    contacted_bodies: &HashSet<u64>,
+    prev_dev_tel: &HashMap<u64, ElectricDeviceTelemetry>,
+    dt: f64,
+    mutate_state: bool,
+) -> ElectricalStepResult {
+    let mut circuit_tels = HashMap::with_capacity(scene.circuits.len());
+    let mut port_outputs: HashMap<(u64, u64), (f64, f64)> = HashMap::new();
+    let mut gen_brakes: Vec<(u64, f64)> = Vec::new();
+
+    if scene.circuits.is_empty() && scene.electric_devices.is_empty() {
+        return ElectricalStepResult {
+            circuit_tels,
+            dev_tels: HashMap::new(),
+            motor_drives: Vec::new(),
+            gen_brakes,
+        };
+    }
+
+    // Precompute motor back-EMFs and combine parallel load conductances per circuit output port.
+    let mut dev_back_emfs: HashMap<u64, f64> = HashMap::with_capacity(scene.electric_devices.len());
+    let mut loads_by_port: HashMap<(u64, u64), (f64, f64)> = HashMap::new(); // (sum_g, sum_g_eb)
+    for dev in &scene.electric_devices {
+        let eb = if dev.kind == ElectricDeviceKind::Motor {
+            if let Some(pid) = dev.target_pin_id {
+                if dev.kv.abs() > 1e-6 {
+                    pin_relative_omega(scene, id_map, pid) / dev.kv
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        dev_back_emfs.insert(dev.id, eb);
+        if let (Some(cid), Some(pid)) = (dev.source_circuit_id, dev.source_port_id) {
+            let g = 1.0 / dev.resistance.max(0.2);
+            let entry = loads_by_port.entry((cid, pid)).or_insert((0.0, 0.0));
+            entry.0 += g;
+            entry.1 += g * eb;
+        }
+    }
+
+    // Read external sensor inputs & snapshot schematic when `mutate_state == false`.
+    let n_circ = scene.circuits.len();
+    let mut resolved_inputs: Vec<HashMap<u64, ExternalPortInput>> = Vec::with_capacity(n_circ);
+    let mut dyn_bindings: Vec<Vec<(u64, u64, f64)>> = Vec::with_capacity(n_circ); // (comp_id, body_id, omega)
+    for cm in &scene.circuits {
+        let cm_pos = cm.world_center(scene);
+        let light = light_intensity_at(scene, prev_dev_tel, cm_pos);
+        let mut ext_in = HashMap::new();
+        let mut d_list = Vec::new();
+        for (port_id, _name, _mode) in cm.input_ports() {
+            let mut input = ExternalPortInput {
+                linked: false,
+                omega: 0.0,
+                light,
+                trigger: false,
+            };
+            if let Some(src) = cm.link_for(port_id) {
+                input.linked = true;
+                match src {
+                    CircuitInSource::BodySpin(bid) => {
+                        if let Some(&idx) = id_map.get(&bid) {
+                            input.omega = scene.bodies[idx].omega;
+                            d_list.push((port_id, bid, input.omega));
+                        }
+                    }
+                    CircuitInSource::PinSpin(pid) => {
+                        input.omega = pin_relative_omega(scene, id_map, pid);
+                        if let Some(pin) = scene.pins.iter().find(|p| p.id == pid) {
+                            let target_bid = match (pin.a, pin.b) {
+                                (_, Anchor::Body { body_id: b, .. })
+                                | (Anchor::Body { body_id: b, .. }, _) => Some(b),
+                                _ => None,
+                            };
+                            if let Some(bid) = target_bid {
+                                d_list.push((port_id, bid, input.omega));
+                            }
+                        }
+                    }
+                    CircuitInSource::LightLevel => {
+                        input.light = light;
+                    }
+                    CircuitInSource::BodyContact(bid) => {
+                        input.trigger = contacted_bodies.contains(&bid);
+                    }
+                }
+            }
+            ext_in.insert(port_id, input);
+        }
+        resolved_inputs.push(ext_in);
+        dyn_bindings.push(d_list);
+    }
+
+    for (idx, cm) in scene.circuits.iter_mut().enumerate() {
+        let mut ext_loads = HashMap::new();
+        for (&(cid, pid), &(sum_g, sum_g_eb)) in &loads_by_port {
+            if cid == cm.id && sum_g > 1e-9 {
+                ext_loads.insert(
+                    pid,
+                    ExternalPortLoad {
+                        resistance: 1.0 / sum_g,
+                        back_emf: sum_g_eb / sum_g,
+                    },
+                );
+            }
+        }
+        let tel = if mutate_state {
+            solve_schematic(&mut cm.schematic, &resolved_inputs[idx], &ext_loads, dt)
+        } else {
+            let mut copy = cm.schematic.clone();
+            solve_schematic(&mut copy, &resolved_inputs[idx], &ext_loads, dt)
+        };
+        for out in &tel.outputs {
+            port_outputs.insert((cm.id, out.comp_id), (out.voltage, out.current));
+        }
+        for &(port_id, bid, omega) in &dyn_bindings[idx] {
+            if omega.abs() > 1e-2 {
+                if let Some(&(_, i_gen, p_gen)) = tel.comp_readings.get(&port_id) {
+                    if i_gen > 0.0 && p_gen > 1e-4 {
+                        let tau = -omega.signum() * (p_gen / omega.abs()).min(35.0);
+                        gen_brakes.push((bid, tau));
+                    }
+                }
+            }
+        }
+        circuit_tels.insert(cm.id, tel);
+    }
+
+    let mut dev_tels = HashMap::with_capacity(scene.electric_devices.len());
+    let mut motor_drives: Vec<(u64, f64, f64)> = Vec::new();
+    for dev in &scene.electric_devices {
+        let v = match (dev.source_circuit_id, dev.source_port_id) {
+            (Some(cid), Some(pid)) => port_outputs.get(&(cid, pid)).map(|&(v, _)| v).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let eb = dev_back_emfs.get(&dev.id).copied().unwrap_or(0.0);
+        let r = dev.resistance.max(0.2);
+        let i = (v - eb) / r;
+        let power = (v * i).abs();
+        let output_value = match dev.kind {
+            ElectricDeviceKind::Motor => {
+                let target_w = dev.kv * v;
+                let max_tau = (i.abs() * dev.strength).min(2000.0);
+                if let Some(pid) = dev.target_pin_id {
+                    if v.abs() > 0.05 && max_tau > 1e-4 {
+                        motor_drives.push((pid, target_w, max_tau));
+                    }
+                }
+                target_w
+            }
+            ElectricDeviceKind::Light => (power * dev.strength * 0.04).clamp(0.0, 2.0),
+            ElectricDeviceKind::Pump => power * dev.strength,
+            ElectricDeviceKind::Electromagnet => i.abs() * dev.strength,
+        };
+        dev_tels.insert(
+            dev.id,
+            ElectricDeviceTelemetry {
+                voltage: v,
+                current: i,
+                power,
+                output_value,
+            },
+        );
+    }
+
+    ElectricalStepResult {
+        circuit_tels,
+        dev_tels,
+        motor_drives,
+        gen_brakes,
+    }
+}
+
+fn apply_electric_motor_impulse(
+    bodies: &mut [Body],
+    id_map: &HashMap<u64, usize>,
+    pin: &crate::model::PinJoint,
+    target_speed: f64,
+    max_torque: f64,
+    h: f64,
+) -> f64 {
+    if max_torque <= 0.0 {
+        return 0.0;
+    }
+    let idx_a = match pin.a {
+        Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
+        Anchor::World(_) => None,
+    };
+    let idx_b = match pin.b {
+        Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
+        Anchor::World(_) => None,
+    };
+    let inv_ia = idx_a.map(|i| bodies[i].inv_inertia()).unwrap_or(0.0);
+    let inv_ib = idx_b.map(|i| bodies[i].inv_inertia()).unwrap_or(0.0);
+    let inv_i_sum = inv_ia + inv_ib;
+    if inv_i_sum < 1e-12 {
+        return 0.0;
+    }
+    let wa = idx_a.map(|i| bodies[i].omega).unwrap_or(0.0);
+    let wb = idx_b.map(|i| bodies[i].omega).unwrap_or(0.0);
+    let rel_err = if idx_a.is_none() || inv_ia == 0.0 {
+        target_speed - wb
+    } else if idx_b.is_none() || inv_ib == 0.0 {
+        target_speed - wa
+    } else {
+        target_speed - (wb - wa)
+    };
+    let max_ang_imp = max_torque * h;
+    let ang_imp = (rel_err / inv_i_sum).clamp(-max_ang_imp, max_ang_imp);
+    if idx_a.is_none() || inv_ia == 0.0 {
+        if let Some(ib) = idx_b {
+            bodies[ib].omega += ang_imp * inv_ib;
+        }
+    } else if idx_b.is_none() || inv_ib == 0.0 {
+        if let Some(ia) = idx_a {
+            bodies[ia].omega += ang_imp * inv_ia;
+        }
+    } else {
+        if let Some(ia) = idx_a {
+            bodies[ia].omega -= ang_imp * inv_ia;
+        }
+        if let Some(ib) = idx_b {
+            bodies[ib].omega += ang_imp * inv_ib;
+        }
+    }
+    ang_imp / h
+}
+
 /// Computes static preview telemetry when paused or after editing.
 pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     let g = scene.settings.gravity;
@@ -314,6 +593,8 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     telemetry.cables.clear();
     telemetry.rods.clear();
     telemetry.pins.clear();
+    telemetry.circuits.clear();
+    telemetry.electric_devices.clear();
 
     let mut total_ek = 0.0;
     let mut total_ep_grav = 0.0;
@@ -478,6 +759,31 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     telemetry.total_ek = total_ek;
     telemetry.total_ep_grav = total_ep_grav;
     telemetry.total_ep_elastic = total_ep_elastic;
+    let preview_id_map: HashMap<u64, usize> = scene
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let preview_contacted: HashSet<u64> = contact_dirs.keys().copied().collect();
+    let pass1 = evaluate_electrical_step(
+        &mut scene.clone(),
+        &preview_id_map,
+        &preview_contacted,
+        &HashMap::new(),
+        1.0 / 60.0,
+        false,
+    );
+    let pass2 = evaluate_electrical_step(
+        &mut scene.clone(),
+        &preview_id_map,
+        &preview_contacted,
+        &pass1.dev_tels,
+        1.0 / 60.0,
+        false,
+    );
+    telemetry.circuits = pass2.circuit_tels;
+    telemetry.electric_devices = pass2.dev_tels;
     if telemetry.sim_time == 0.0 {
         telemetry.initial_total_energy = Some(telemetry.total_energy());
     }
@@ -635,6 +941,9 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     let mut torques = vec![0.0f64; n_bodies];
 
     let start_vels: Vec<Vec2> = scene.bodies.iter().map(|b| b.vel).collect();
+    let mut prev_contacted: HashSet<u64> = HashSet::new();
+    let mut prev_dev_tel = telemetry.electric_devices.clone();
+    let mut last_circuit_tels: HashMap<u64, CircuitEvalTelemetry> = HashMap::new();
     let pinned_pairs: Vec<(u64, u64)> = scene
         .pins
         .iter()
@@ -670,6 +979,107 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
 
         forces.fill(Vec2::ZERO);
         torques.fill(0.0);
+
+        let elec_res = evaluate_electrical_step(
+            scene,
+            &id_map,
+            &prev_contacted,
+            &prev_dev_tel,
+            h,
+            true,
+        );
+        last_circuit_tels = elec_res.circuit_tels;
+        prev_dev_tel = elec_res.dev_tels;
+        let motor_drives = elec_res.motor_drives;
+
+        for (bid, tau) in elec_res.gen_brakes {
+            if let Some(&idx) = id_map.get(&bid) {
+                torques[idx] += tau;
+            }
+        }
+
+        // Apply active electric fluid pumps and electromagnets to dynamic bodies.
+        for dev in &scene.electric_devices {
+            let Some(dtel) = prev_dev_tel.get(&dev.id) else {
+                continue;
+            };
+            let dev_pos = dev.world_pos(scene);
+            let dev_angle = dev.world_angle(scene);
+            match dev.kind {
+                ElectricDeviceKind::Pump => {
+                    if dtel.power <= 0.05 {
+                        continue;
+                    }
+                    let jet_dir = Vec2::from_angle(dev_angle);
+                    let perp_dir = jet_dir.perp();
+                    let range = dev.range.max(0.8);
+                    let base_force = dtel.power * dev.strength;
+                    for (i, b) in scene.bodies.iter().enumerate() {
+                        if b.is_static || !b.collidable {
+                            continue;
+                        }
+                        if dev.mounted_body.is_some_and(|(mid, _)| mid == b.id) {
+                            continue;
+                        }
+                        let rel = b.pos - dev_pos;
+                        let along = rel.dot(jet_dir);
+                        let lat = rel.dot(perp_dir).abs();
+                        let half_w = 0.75 + 0.16 * along.max(0.0);
+                        if along >= -0.35 && along <= range && lat <= half_w {
+                            let falloff = (1.0 - (along.max(0.0) / range) * 0.55).max(0.25);
+                            let lat_falloff = (1.0 - (lat / half_w) * 0.5).max(0.3);
+                            let fluid_boost = if scene
+                                .fluids
+                                .iter()
+                                .any(|fz| fz.contains_point(dev_pos) || fz.contains_point(b.pos))
+                            {
+                                1.45
+                            } else {
+                                1.0
+                            };
+                            let f = jet_dir * (base_force * falloff * lat_falloff * fluid_boost);
+                            forces[i] += f;
+                            sum_applied[i] += f;
+                        }
+                    }
+                    if let Some((mid, local)) = dev.mounted_body {
+                        if let Some(&mi) = id_map.get(&mid) {
+                            if !scene.bodies[mi].is_static {
+                                let rf = -jet_dir * (base_force * 0.35);
+                                let wp = scene.bodies[mi].local_to_world(local);
+                                forces[mi] += rf;
+                                torques[mi] += (wp - scene.bodies[mi].pos).cross(rf);
+                                sum_applied[mi] += rf;
+                            }
+                        }
+                    }
+                }
+                ElectricDeviceKind::Electromagnet => {
+                    if dtel.current.abs() <= 0.02 {
+                        continue;
+                    }
+                    let range = dev.range.max(0.5);
+                    let mag_gain = dtel.current.abs() * dev.strength;
+                    for (i, b) in scene.bodies.iter().enumerate() {
+                        if b.is_static || !b.collidable {
+                            continue;
+                        }
+                        if dev.mounted_body.is_some_and(|(mid, _)| mid == b.id) {
+                            continue;
+                        }
+                        let diff = dev_pos - b.pos;
+                        let dist = diff.length();
+                        if dist > 1e-3 && dist <= range {
+                            let f_mag = (mag_gain / (dist * dist + 0.35)).min(b.mass * 85.0);
+                            let f = (diff / dist) * f_mag;
+                            forces[i] += f;
+                            sum_applied[i] += f;
+                        }
+                    }
+                }
+                ElectricDeviceKind::Motor | ElectricDeviceKind::Light => {}
+            }
+        }
 
         // 1. Explicit forces: gravity, air drag, fluid buoyancy & drag, applied forces, springs.
         for (i, b) in scene.bodies.iter().enumerate() {
@@ -1088,54 +1498,38 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             }
         }
 
-        // 6. XPBD Velocity Pass: pin angular motors, restitution, and Coulomb kinetic friction.
+        // 6. XPBD Velocity Pass: pin angular motors, circuit-powered motors, restitution, and kinetic friction.
         for (pi, pin) in scene.pins.iter().enumerate() {
             if !pin.motor_enabled || pin.max_motor_torque <= 0.0 {
                 continue;
             }
-            let idx_a = match pin.a {
-                Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
-                Anchor::World(_) => None,
-            };
-            let idx_b = match pin.b {
-                Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
-                Anchor::World(_) => None,
-            };
-            let inv_ia = idx_a.map(|i| scene.bodies[i].inv_inertia()).unwrap_or(0.0);
-            let inv_ib = idx_b.map(|i| scene.bodies[i].inv_inertia()).unwrap_or(0.0);
-            let inv_i_sum = inv_ia + inv_ib;
-            if inv_i_sum < 1e-12 {
-                continue;
+            let tau = apply_electric_motor_impulse(
+                &mut scene.bodies,
+                &id_map,
+                pin,
+                pin.motor_speed,
+                pin.max_motor_torque,
+                h,
+            );
+            sum_pin_motor_torque[pi] += tau;
+        }
+        for (pid, target_w, max_tau) in &motor_drives {
+            if let Some(pi) = scene.pins.iter().position(|p| p.id == *pid) {
+                let tau = apply_electric_motor_impulse(
+                    &mut scene.bodies,
+                    &id_map,
+                    &scene.pins[pi],
+                    *target_w,
+                    *max_tau,
+                    h,
+                );
+                sum_pin_motor_torque[pi] += tau;
             }
-            let wa = idx_a.map(|i| scene.bodies[i].omega).unwrap_or(0.0);
-            let wb = idx_b.map(|i| scene.bodies[i].omega).unwrap_or(0.0);
-            // Relative angular speed of driven body (prefer dynamic body against world/chassis).
-            let rel_err = if idx_a.is_none() || inv_ia == 0.0 {
-                pin.motor_speed - wb
-            } else if idx_b.is_none() || inv_ib == 0.0 {
-                pin.motor_speed - wa
-            } else {
-                pin.motor_speed - (wb - wa)
-            };
-            let max_ang_imp = pin.max_motor_torque * h;
-            let ang_imp = (rel_err / inv_i_sum).clamp(-max_ang_imp, max_ang_imp);
-            if idx_a.is_none() || inv_ia == 0.0 {
-                if let Some(ib) = idx_b {
-                    scene.bodies[ib].omega += ang_imp * inv_ib;
-                }
-            } else if idx_b.is_none() || inv_ib == 0.0 {
-                if let Some(ia) = idx_a {
-                    scene.bodies[ia].omega += ang_imp * inv_ia;
-                }
-            } else {
-                if let Some(ia) = idx_a {
-                    scene.bodies[ia].omega -= ang_imp * inv_ia;
-                }
-                if let Some(ib) = idx_b {
-                    scene.bodies[ib].omega += ang_imp * inv_ib;
-                }
-            }
-            sum_pin_motor_torque[pi] += ang_imp * inv_h;
+        }
+        prev_contacted.clear();
+        for c in &contacts {
+            prev_contacted.insert(scene.bodies[c.body_a].id);
+            prev_contacted.insert(scene.bodies[c.body_b].id);
         }
 
         for c in &contacts {
@@ -1243,6 +1637,8 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     telemetry.cables.clear();
     telemetry.rods.clear();
     telemetry.pins.clear();
+    telemetry.circuits.clear();
+    telemetry.electric_devices.clear();
 
     let mut total_ek = 0.0;
     let mut total_ep_grav = 0.0;
@@ -1349,6 +1745,8 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     telemetry.total_ek = total_ek;
     telemetry.total_ep_grav = total_ep_grav;
     telemetry.total_ep_elastic = total_ep_elastic;
+    telemetry.circuits = last_circuit_tels;
+    telemetry.electric_devices = prev_dev_tel;
     telemetry.record_history(scene);
 }
 
@@ -2092,5 +2490,34 @@ mod tests {
             x_high > x_low + 2.0 && y_high > y_low + 0.5,
             "high-grip wheels should climb much farther than slick wheels: low=({x_low:.2}, {y_low:.2}) high=({x_high:.2}, {y_high:.2})"
         );
+    }
+
+    #[test]
+    fn circuit_module_powers_motor_light_and_pump() {
+        let mut scene = crate::presets::build_preset(crate::presets::PresetId::ElectricCircuitLab);
+        let mut tel = SimTelemetry::default();
+        for _ in 0..120 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+
+        let fan_wheel = scene.bodies.iter().find(|b| b.label == "Fan Wheel").unwrap();
+        assert!(
+            fan_wheel.omega.abs() > 2.0,
+            "motor powered by circuit box should spin wheel: omega={}",
+            fan_wheel.omega
+        );
+        let float_ball = scene.bodies.iter().find(|b| b.label == "Float").unwrap();
+        assert!(
+            float_ball.pos.y > 2.0,
+            "pump powered by circuit box should lift float upward: y={}",
+            float_ball.pos.y
+        );
+        let lamp = scene
+            .electric_devices
+            .iter()
+            .find(|d| d.kind == ElectricDeviceKind::Light)
+            .unwrap();
+        let lamp_tel = &tel.electric_devices[&lamp.id];
+        assert!(lamp_tel.power > 2.0, "lamp should consume real power: {:?}", lamp_tel);
     }
 }

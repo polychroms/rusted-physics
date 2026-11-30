@@ -140,6 +140,7 @@ pub enum ToolIconKind {
     Polygon,
     Cogwheel,
     Wheel,
+    Electric,
     Pulley,
     Spring,
     Cable,
@@ -222,6 +223,17 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, kind: ToolIconKind, color:
                 painter.line_segment([c, p], Stroke::new(1.2_f32, color));
             }
             painter.circle_filled(c, 1.8_f32, color);
+        }
+        ToolIconKind::Electric => {
+            let bolt = [
+                Pos2::new(c.x + 1.5, r.top()),
+                Pos2::new(c.x - 4.0, c.y + 1.0),
+                Pos2::new(c.x + 0.5, c.y + 1.0),
+                Pos2::new(c.x - 1.5, r.bottom()),
+                Pos2::new(c.x + 4.5, c.y - 1.0),
+                Pos2::new(c.x, c.y - 1.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(bolt.to_vec(), color, Stroke::NONE));
         }
         ToolIconKind::Wall => {
             let wr = Rect::from_center_size(c, EguiVec2::new(r.width(), r.height() * 0.42));

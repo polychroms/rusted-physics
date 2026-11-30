@@ -2,12 +2,15 @@
 
 use crate::math::{dist_to_segment, Vec2};
 use crate::model::{
-    cogwheel_params, Anchor, Body, Cable, FluidZone, PinJoint, PulleyWaypoint, Rod, Scene, Shape,
-    SimTelemetry, Spring,
+    cogwheel_params, Anchor, Body, Cable, CircuitInSource, CircuitModule, ElectricDevice,
+    ElectricDeviceKind, FluidZone, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry,
+    Spring,
 };
 use crate::physics::{compute_cable_geometry, compute_projectile_preview};
 use crate::theme::StudioTheme;
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
@@ -18,6 +21,8 @@ pub enum Selection {
     Pin(u64),
     Force(u64),
     Fluid(u64),
+    Circuit(u64),
+    ElectricDevice(u64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -298,6 +303,35 @@ pub fn resolve_anchor(
     (Anchor::World(snapped), snapped)
 }
 
+/// Hit-tests `IN` / `OUT` pins on every `CircuitModule` box:
+/// returns `(circuit_id, is_output, port_comp_id, pin_world_pos)`.
+pub fn hit_circuit_pin(
+    scene: &Scene,
+    world_pos: Vec2,
+    cam: &Camera,
+) -> Option<(u64, bool, u64, Vec2)> {
+    let tol = 12.0 / cam.ppm;
+    for cm in scene.circuits.iter().rev() {
+        let outs = cm.output_ports();
+        let oc = outs.len();
+        for (i, &(pid, _)) in outs.iter().enumerate() {
+            let wp = cm.pin_world_pos(scene, true, i, oc);
+            if wp.distance(world_pos) <= tol {
+                return Some((cm.id, true, pid, wp));
+            }
+        }
+        let ins = cm.input_ports();
+        let ic = ins.len();
+        for (i, &(pid, _, _)) in ins.iter().enumerate() {
+            let wp = cm.pin_world_pos(scene, false, i, ic);
+            if wp.distance(world_pos) <= tol {
+                return Some((cm.id, false, pid, wp));
+            }
+        }
+    }
+    None
+}
+
 /// Hit-tests all scene elements at `world_pos`.
 pub fn hit_test(
     scene: &Scene,
@@ -307,6 +341,18 @@ pub fn hit_test(
     opts: &ViewOptions,
 ) -> Option<Selection> {
     let tol = 10.0 / cam.ppm;
+
+    for dev in scene.electric_devices.iter().rev() {
+        if dev.world_pos(scene).distance(world_pos) <= tol * 1.65 {
+            return Some(Selection::ElectricDevice(dev.id));
+        }
+    }
+
+    for cm in scene.circuits.iter().rev() {
+        if cm.contains_world_point(scene, world_pos) {
+            return Some(Selection::Circuit(cm.id));
+        }
+    }
 
     for p in scene.pins.iter().rev() {
         if let Some(pos) = scene.anchor_world(p.a).or_else(|| scene.anchor_world(p.b)) {
@@ -465,6 +511,8 @@ pub fn draw_scene(
         let sel = selection == Some(Selection::Pin(p.id));
         draw_pin(painter, rect, scene, p, cam, &pal, sel);
     }
+
+    draw_electrical_layer(painter, rect, scene, telemetry, cam, &pal, opts.theme.is_dark(), selection);
 
     for f in &scene.forces {
         let sel = selection == Some(Selection::Force(f.id));
@@ -1816,5 +1864,413 @@ pub fn draw_cable_preview(
             pal.selection,
             pal,
         );
+    }
+}
+
+pub fn draw_electric_wire_curve(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    col: Color32,
+    active_power: f64,
+    sim_time: f64,
+) {
+    let span = ((b.x - a.x).abs() * 0.45).clamp(24.0, 90.0);
+    let c1 = Pos2::new(a.x + if b.x >= a.x { span } else { -span }, a.y);
+    let c2 = Pos2::new(b.x - if b.x >= a.x { span } else { -span }, b.y);
+    let steps = 16usize;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for k in 0..=steps {
+        let t = k as f32 / steps as f32;
+        let u = 1.0 - t;
+        let p = Pos2::new(
+            u * u * u * a.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * b.x,
+            u * u * u * a.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * b.y,
+        );
+        pts.push(p);
+    }
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.6_f32, col)));
+    if active_power > 0.05 {
+        let phase = (sim_time * (active_power.sqrt() * 0.4).clamp(0.6, 3.5)) as f32;
+        for m in 0..3 {
+            let t = ((m as f32 / 3.0) + phase).rem_euclid(1.0);
+            let idx = ((t * steps as f32) as usize).min(steps);
+            painter.circle_filled(pts[idx], 3.3, Color32::from_rgb(250, 204, 21));
+        }
+    }
+}
+
+fn draw_electrical_layer(
+    painter: &Painter,
+    rect: Rect,
+    scene: &Scene,
+    telemetry: &SimTelemetry,
+    cam: &Camera,
+    pal: &Palette,
+    is_dark: bool,
+    selection: Option<Selection>,
+) {
+    // 1. Draw wires connecting IN sources -> CircuitModule IN pins, and CircuitModule OUT pins -> ElectricDevices.
+    for cm in &scene.circuits {
+        let ins = cm.input_ports();
+        let ic = ins.len();
+        let c_tel = telemetry.circuits.get(&cm.id);
+        for (i, (pid, _, _)) in ins.iter().enumerate() {
+            let Some(src) = cm.link_for(*pid) else {
+                continue;
+            };
+            let src_w = match src {
+                CircuitInSource::BodySpin(bid) | CircuitInSource::BodyContact(bid) => {
+                    scene.body(bid).map(|b| b.pos)
+                }
+                CircuitInSource::PinSpin(pin_id) => scene
+                    .pins
+                    .iter()
+                    .find(|p| p.id == pin_id)
+                    .and_then(|p| scene.anchor_world(p.a).or_else(|| scene.anchor_world(p.b))),
+                CircuitInSource::LightLevel => None,
+            };
+            let Some(src_w) = src_w else {
+                continue;
+            };
+            let p_in = cm.pin_world_pos(scene, false, i, ic);
+            let pwr = c_tel
+                .and_then(|t| t.comp_readings.get(pid).map(|x| x.2))
+                .unwrap_or(0.0);
+            let wire_col = if pwr > 0.05 {
+                Color32::from_rgb(56, 189, 248)
+            } else {
+                Color32::from_rgb(71, 130, 175)
+            };
+            draw_electric_wire_curve(
+                painter,
+                cam.world_to_screen(src_w, rect),
+                cam.world_to_screen(p_in, rect),
+                wire_col,
+                pwr,
+                telemetry.sim_time,
+            );
+        }
+    }
+
+    for dev in &scene.electric_devices {
+        let (Some(cid), Some(pid)) = (dev.source_circuit_id, dev.source_port_id) else {
+            continue;
+        };
+        let Some(cm) = scene.circuits.iter().find(|c| c.id == cid) else {
+            continue;
+        };
+        let outs = cm.output_ports();
+        let Some(idx) = outs.iter().position(|(id, _)| *id == pid) else {
+            continue;
+        };
+        let p_out = cm.pin_world_pos(scene, true, idx, outs.len());
+        let p_dev = dev.world_pos(scene);
+        let pwr = telemetry
+            .electric_devices
+            .get(&dev.id)
+            .map(|t| t.power)
+            .unwrap_or(0.0);
+        let col = if pwr > 0.05 {
+            Color32::from_rgb(245, 158, 11)
+        } else {
+            Color32::from_rgb(120, 113, 108)
+        };
+        draw_electric_wire_curve(
+            painter,
+            cam.world_to_screen(p_out, rect),
+            cam.world_to_screen(p_dev, rect),
+            col,
+            pwr,
+            telemetry.sim_time,
+        );
+    }
+
+    // 2. Draw CircuitModule boxes with IN pins (left) and OUT pins (right).
+    for cm in &scene.circuits {
+        let sel = selection == Some(Selection::Circuit(cm.id));
+        draw_circuit_module_box(painter, rect, scene, cm, telemetry, cam, pal, is_dark, sel);
+    }
+
+    // 3. Draw ElectricDevices (Motors, Lights, Pumps, Electromagnets).
+    for dev in &scene.electric_devices {
+        let sel = selection == Some(Selection::ElectricDevice(dev.id));
+        draw_electric_device(painter, rect, scene, dev, telemetry, cam, pal, sel);
+    }
+}
+
+fn draw_circuit_module_box(
+    painter: &Painter,
+    rect: Rect,
+    scene: &Scene,
+    cm: &CircuitModule,
+    telemetry: &SimTelemetry,
+    cam: &Camera,
+    pal: &Palette,
+    is_dark: bool,
+    selected: bool,
+) {
+    let center = cm.world_center(scene);
+    let (w, h) = cm.box_size();
+    let tl = cam.world_to_screen(Vec2::new(center.x - w * 0.5, center.y + h * 0.5), rect);
+    let br = cam.world_to_screen(Vec2::new(center.x + w * 0.5, center.y - h * 0.5), rect);
+    let box_rect = Rect::from_min_max(tl, br);
+    let fill = if is_dark {
+        Color32::from_rgba_unmultiplied(17, 30, 48, 232)
+    } else {
+        Color32::from_rgba_unmultiplied(238, 245, 255, 238)
+    };
+    let border = if selected {
+        Stroke::new(2.6_f32, pal.selection)
+    } else {
+        Stroke::new(1.8_f32, Color32::from_rgb(56, 189, 248))
+    };
+    painter.rect(box_rect, CornerRadius::same(7), fill, border, egui::StrokeKind::Inside);
+
+    let header_h = (box_rect.height() * 0.24).clamp(16.0, 24.0);
+    let hdr_rect = Rect::from_min_max(box_rect.min, Pos2::new(box_rect.right(), box_rect.top() + header_h));
+    painter.rect_filled(hdr_rect, CornerRadius::same(6), Color32::from_rgb(14, 116, 144));
+    let total_w = telemetry
+        .circuits
+        .get(&cm.id)
+        .map(|t| t.total_power_w)
+        .unwrap_or(0.0);
+    painter.text(
+        hdr_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("⚡ {} ({total_w:.1}W)", cm.label),
+        FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+
+    let c_tel = telemetry.circuits.get(&cm.id);
+    let ins = cm.input_ports();
+    let ic = ins.len();
+    for (i, (pid, name, _mode)) in ins.iter().enumerate() {
+        let wp = cm.pin_world_pos(scene, false, i, ic);
+        let sp = cam.world_to_screen(wp, rect);
+        let active = cm.link_for(*pid).is_some();
+        let col = if active {
+            Color32::from_rgb(56, 189, 248)
+        } else {
+            Color32::from_rgb(100, 116, 139)
+        };
+        painter.circle(sp, 5.5, col, Stroke::new(1.5_f32, pal.ink));
+        if box_rect.width() > 64.0 {
+            painter.text(
+                sp + EguiVec2::new(8.0, 0.0),
+                Align2::LEFT_CENTER,
+                format!("IN:{name}"),
+                FontId::proportional(9.5),
+                pal.ink,
+            );
+        }
+    }
+
+    let outs = cm.output_ports();
+    let oc = outs.len();
+    for (i, (pid, name)) in outs.iter().enumerate() {
+        let wp = cm.pin_world_pos(scene, true, i, oc);
+        let sp = cam.world_to_screen(wp, rect);
+        let v = c_tel
+            .and_then(|t| t.outputs.iter().find(|o| o.comp_id == *pid))
+            .map(|o| o.voltage)
+            .unwrap_or(0.0);
+        let energized = v.abs() > 0.3;
+        let col = if energized {
+            Color32::from_rgb(34, 197, 94)
+        } else {
+            Color32::from_rgb(100, 116, 139)
+        };
+        painter.circle(sp, 5.5, col, Stroke::new(1.5_f32, pal.ink));
+        if box_rect.width() > 64.0 {
+            painter.text(
+                sp - EguiVec2::new(8.0, 0.0),
+                Align2::RIGHT_CENTER,
+                format!("{name}:{v:.1}V"),
+                FontId::proportional(9.5),
+                if energized {
+                    Color32::from_rgb(34, 197, 94)
+                } else {
+                    pal.ink_muted
+                },
+            );
+        }
+    }
+}
+
+fn draw_electric_device(
+    painter: &Painter,
+    rect: Rect,
+    scene: &Scene,
+    dev: &ElectricDevice,
+    telemetry: &SimTelemetry,
+    cam: &Camera,
+    pal: &Palette,
+    selected: bool,
+) {
+    let wpos = dev.world_pos(scene);
+    let center = cam.world_to_screen(wpos, rect);
+    let dtel = telemetry.electric_devices.get(&dev.id).cloned().unwrap_or_default();
+    let active = dtel.power > 0.05;
+    let border = if selected {
+        Stroke::new(2.6_f32, pal.selection)
+    } else {
+        Stroke::new(1.8_f32, pal.ink)
+    };
+
+    match dev.kind {
+        ElectricDeviceKind::Motor => {
+            let r_px = (0.34 * cam.ppm) as f32;
+            painter.circle(
+                center,
+                r_px.clamp(10.0, 24.0),
+                if active {
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 200)
+                } else {
+                    Color32::from_rgba_unmultiplied(71, 85, 105, 190)
+                },
+                border,
+            );
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "M",
+                FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+            if active || selected {
+                draw_badge(
+                    painter,
+                    center - EguiVec2::new(0.0, r_px.clamp(10.0, 24.0) + 12.0),
+                    &format!("{} {:.1}W", dev.label, dtel.power),
+                    Color32::from_rgb(245, 158, 11),
+                    pal,
+                );
+            }
+        }
+        ElectricDeviceKind::Light => {
+            let glow = (dtel.output_value as f32).clamp(0.0, 2.0);
+            if glow > 0.03 {
+                let halo_px = (dev.range * 0.48 * cam.ppm) as f32 * glow.min(1.4);
+                painter.circle_filled(
+                    center,
+                    halo_px.max(18.0),
+                    Color32::from_rgba_unmultiplied(253, 224, 71, (glow * 42.0).min(75.0) as u8),
+                );
+                painter.circle_filled(
+                    center,
+                    halo_px.max(12.0) * 0.45,
+                    Color32::from_rgba_unmultiplied(250, 204, 21, (glow * 95.0).min(130.0) as u8),
+                );
+            }
+            painter.circle(
+                center,
+                12.0,
+                if active {
+                    Color32::from_rgb(250, 204, 21)
+                } else {
+                    Color32::from_rgb(100, 116, 139)
+                },
+                border,
+            );
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "💡",
+                FontId::proportional(11.5),
+                pal.ink,
+            );
+            if selected || active {
+                draw_badge(
+                    painter,
+                    center + EguiVec2::new(0.0, 22.0),
+                    &format!("{} {:.1}W", dev.label, dtel.power),
+                    Color32::from_rgb(250, 204, 21),
+                    pal,
+                );
+            }
+        }
+        ElectricDeviceKind::Pump => {
+            let ang = dev.world_angle(scene);
+            let dir = Vec2::from_angle(ang);
+            let tip_w = wpos + dir * 0.55;
+            let tip_s = cam.world_to_screen(tip_w, rect);
+            painter.circle(
+                center,
+                13.0,
+                if active {
+                    Color32::from_rgb(14, 116, 144)
+                } else {
+                    Color32::from_rgb(71, 85, 105)
+                },
+                border,
+            );
+            painter.line_segment([center, tip_s], Stroke::new(6.0_f32, Color32::from_rgb(56, 189, 248)));
+            if active {
+                let perp = dir.perp();
+                let stream_len = dev.range.min(6.0);
+                for lane in [-0.28_f64, 0.0, 0.28] {
+                    let phase = ((telemetry.sim_time * 3.5) + lane.abs() * 2.0).rem_euclid(1.0);
+                    let start = wpos + dir * (0.6 + phase * (stream_len * 0.72)) + perp * lane;
+                    let end = start + dir * 0.55;
+                    painter.line_segment(
+                        [cam.world_to_screen(start, rect), cam.world_to_screen(end, rect)],
+                        Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 200)),
+                    );
+                }
+            }
+            if selected || active {
+                draw_badge(
+                    painter,
+                    center + EguiVec2::new(0.0, 23.0),
+                    &format!("{} {:.1}W", dev.label, dtel.power),
+                    Color32::from_rgb(56, 189, 248),
+                    pal,
+                );
+            }
+        }
+        ElectricDeviceKind::Electromagnet => {
+            if active {
+                let r_field = (dev.range * cam.ppm) as f32;
+                let pulse = (telemetry.sim_time * 2.0).rem_euclid(1.0) as f32;
+                for ring in [0.35_f32, 0.70] {
+                    let rr = r_field * ((ring + pulse) % 1.0).max(0.15);
+                    painter.circle_stroke(
+                        center,
+                        rr,
+                        Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(168, 85, 247, 110)),
+                    );
+                }
+            }
+            let r = Rect::from_center_size(center, EguiVec2::new(24.0, 20.0));
+            painter.rect(
+                r,
+                CornerRadius::same(4),
+                if active {
+                    Color32::from_rgb(147, 51, 234)
+                } else {
+                    Color32::from_rgb(71, 85, 105)
+                },
+                border,
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "MAG",
+                FontId::proportional(9.5),
+                Color32::WHITE,
+            );
+            if selected || active {
+                draw_badge(
+                    painter,
+                    center + EguiVec2::new(0.0, 21.0),
+                    &format!("{} {:.2}A", dev.label, dtel.current.abs()),
+                    Color32::from_rgb(192, 132, 252),
+                    pal,
+                );
+            }
+        }
     }
 }
