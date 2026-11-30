@@ -2,8 +2,8 @@
 
 use crate::math::{dist_to_segment, Vec2};
 use crate::model::{
-    Anchor, Body, Cable, FluidZone, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry,
-    Spring,
+    cogwheel_params, Anchor, Body, Cable, FluidZone, PinJoint, PulleyWaypoint, Rod, Scene, Shape,
+    SimTelemetry, Spring,
 };
 use crate::physics::{compute_cable_geometry, compute_projectile_preview};
 use crate::theme::StudioTheme;
@@ -1097,6 +1097,96 @@ fn draw_body(
             );
             if body.is_static {
                 painter.circle_filled(center, 2.2_f32, pal.ink);
+            }
+        }
+        Shape::Cogwheel {
+            radius,
+            teeth,
+            tooth_depth,
+        } => {
+            let (r_root, ..) = cogwheel_params(*radius, *teeth, *tooth_depth);
+            for part in body.world_convex_parts() {
+                let pverts: Vec<Pos2> = part
+                    .vertices
+                    .iter()
+                    .map(|&v| cam.world_to_screen(v, rect))
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(pverts, fill, Stroke::NONE));
+            }
+            if let Some(wverts) = body.world_polygon() {
+                let sverts: Vec<Pos2> =
+                    wverts.iter().map(|&v| cam.world_to_screen(v, rect)).collect();
+                painter.add(egui::Shape::closed_line(sverts, border));
+            }
+            if body.is_static {
+                draw_poly_hatching(
+                    painter,
+                    rect,
+                    body,
+                    body.shape.bounding_radius(),
+                    cam,
+                    pal.hatch,
+                );
+            }
+            let center = cam.world_to_screen(body.pos, rect);
+            let r_root_px = (r_root * cam.ppm) as f32;
+            let rim_stroke = Stroke::new(
+                1.3_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+            );
+            if r_root_px > 12.0 {
+                let web_r = r_root * 0.72;
+                painter.circle_stroke(center, (web_r * cam.ppm) as f32, rim_stroke);
+                let hub_r = (r_root * 0.26).max(0.08);
+                for k in 0..4 {
+                    let a = (k as f64) * std::f64::consts::FRAC_PI_2;
+                    let p0 = cam.world_to_screen(
+                        body.local_to_world(Vec2::from_angle(a) * hub_r),
+                        rect,
+                    );
+                    let p1 = cam.world_to_screen(
+                        body.local_to_world(Vec2::from_angle(a) * web_r),
+                        rect,
+                    );
+                    let spoke_col = if k == 0 {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 225)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+                    };
+                    painter.line_segment(
+                        [p0, p1],
+                        Stroke::new(if k == 0 { 2.2_f32 } else { 1.4_f32 }, spoke_col),
+                    );
+                }
+            }
+            // Center axle bore.
+            let bore_px = (r_root_px * 0.22).clamp(3.0, 10.0);
+            painter.circle(center, bore_px, pal.bg, Stroke::new(1.7_f32, border.color));
+            if selected {
+                // Show pitch circle where meshing gears meet.
+                painter.circle_stroke(
+                    center,
+                    (*radius * cam.ppm) as f32,
+                    Stroke::new(
+                        1.1_f32,
+                        Color32::from_rgba_unmultiplied(
+                            pal.selection.r(),
+                            pal.selection.g(),
+                            pal.selection.b(),
+                            150,
+                        ),
+                    ),
+                );
+            }
+            if !body.is_static && r_root_px > 34.0 {
+                let lbl_pos = Pos2::new(center.x, center.y + bore_px + 10.0);
+                painter.text(
+                    lbl_pos,
+                    Align2::CENTER_CENTER,
+                    format!("{} ({}T)", body.label, teeth),
+                    FontId::proportional(10.5),
+                    Color32::WHITE,
+                );
             }
         }
     }

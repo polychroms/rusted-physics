@@ -138,6 +138,7 @@ pub enum ToolIconKind {
     Ramp,
     Wall,
     Polygon,
+    Cogwheel,
     Pulley,
     Spring,
     Cable,
@@ -188,6 +189,26 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, kind: ToolIconKind, color:
                 })
                 .collect();
             painter.add(egui::Shape::closed_line(pts, s));
+        }
+        ToolIconKind::Cogwheel => {
+            let r_outer = r.width().min(r.height()) * 0.50;
+            let r_inner = r_outer * 0.68;
+            let n = 6;
+            let dt = std::f32::consts::TAU / n as f32;
+            let mut pts = Vec::with_capacity(n * 4);
+            for k in 0..n {
+                let a = k as f32 * dt;
+                for (ang, rad) in [
+                    (a - 0.28 * dt, r_inner),
+                    (a - 0.14 * dt, r_outer),
+                    (a + 0.14 * dt, r_outer),
+                    (a + 0.28 * dt, r_inner),
+                ] {
+                    pts.push(Pos2::new(c.x + rad * ang.cos(), c.y + rad * ang.sin()));
+                }
+            }
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5_f32, color)));
+            painter.circle_stroke(c, r_inner * 0.45, Stroke::new(1.4_f32, color));
         }
         ToolIconKind::Wall => {
             let wr = Rect::from_center_size(c, EguiVec2::new(r.width(), r.height() * 0.42));

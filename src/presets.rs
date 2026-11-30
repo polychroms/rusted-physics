@@ -2,9 +2,10 @@
 
 use crate::math::Vec2;
 use crate::model::{
-    l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid, regular_polygon_vertices,
-    star_polygon_vertices, Anchor, AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint,
-    PulleyWaypoint, Rod, Scene, Shape, Spring,
+    cogwheel_mesh_angle, default_cogwheel_tooth_depth, l_shape_polygon_vertices,
+    normalize_polygon_ccw_and_centroid, regular_polygon_vertices, star_polygon_vertices, Anchor,
+    AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene,
+    Shape, Spring,
 };
 use crate::physics::compute_cable_geometry;
 
@@ -25,6 +26,7 @@ pub enum PresetId {
     MotorizedCart,
     BilliardCollision,
     CustomPolygons,
+    CogwheelGearTrain,
     BlankCanvas,
 }
 
@@ -45,6 +47,7 @@ impl PresetId {
         PresetId::MotorizedCart,
         PresetId::BilliardCollision,
         PresetId::CustomPolygons,
+        PresetId::CogwheelGearTrain,
         PresetId::BlankCanvas,
     ];
 
@@ -65,6 +68,7 @@ impl PresetId {
             Self::MotorizedCart => "motor-cart",
             Self::BilliardCollision => "billiards",
             Self::CustomPolygons => "polygons",
+            Self::CogwheelGearTrain => "gears",
             Self::BlankCanvas => "blank",
         }
     }
@@ -85,6 +89,9 @@ impl PresetId {
                 "buoyancy" | "water" | "fluid" => Some(Self::ArchimedesBuoyancy),
                 "car" | "cart" | "motor" => Some(Self::MotorizedCart),
                 "polygon" | "poly" | "shapes" => Some(Self::CustomPolygons),
+                "gear" | "cog" | "cogs" | "cogwheel" | "cogwheels" | "geartrain" => {
+                    Some(Self::CogwheelGearTrain)
+                }
                 "empty" => Some(Self::BlankCanvas),
                 _ => None,
             })
@@ -107,6 +114,7 @@ impl PresetId {
             Self::MotorizedCart => "Motorized Cart Climbing Ramp",
             Self::BilliardCollision => "2D Elastic Billiard Collision",
             Self::CustomPolygons => "Custom Polygons (Bowl & Tumblers)",
+            Self::CogwheelGearTrain => "Cogwheel Gear Train (10T : 20T : 10T)",
             Self::BlankCanvas => "Blank Canvas (Ground Only)",
         }
     }
@@ -128,6 +136,7 @@ impl PresetId {
             Self::MotorizedCart => "Rear- and front-driven wheeled vehicle climbing a 20° inclined plane",
             Self::BilliardCollision => "Zero-gravity oblique elastic collision demonstrating 90° equal-mass scattering",
             Self::CustomPolygons => "Concave fixed catch-bowl and custom dynamic convex & concave polygons",
+            Self::CogwheelGearTrain => "Motorized 10-tooth driver meshing with 20-tooth reducer and 10-tooth output cogwheel",
             Self::BlankCanvas => "Clean horizontal ground floor ready for custom problem drawing",
         }
     }
@@ -168,6 +177,7 @@ pub fn build_preset(preset: PresetId) -> Scene {
         PresetId::MotorizedCart => motorized_cart(),
         PresetId::BilliardCollision => billiard_collision(),
         PresetId::CustomPolygons => custom_polygons(),
+        PresetId::CogwheelGearTrain => cogwheel_gear_train(),
         PresetId::BlankCanvas => blank_canvas(),
     }
 }
@@ -1481,6 +1491,107 @@ fn custom_polygons() -> Scene {
     l_bar.mass = 2.2;
     l_bar.color = [168, 85, 247];
     s.bodies.push(l_bar);
+
+    s
+}
+
+fn cogwheel_gear_train() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::CogwheelGearTrain.title().into();
+    add_ground(&mut s, 0.0, 22.0);
+
+    // Same module (2*R/N = 0.20 m) across all three cogwheels for clean meshing.
+    let depth = default_cogwheel_tooth_depth(1.0, 10);
+    let y = 3.8;
+
+    let g1_pos = Vec2::new(-3.0, y);
+    let g1_id = s.alloc_id();
+    let mut g1 = Body::new(
+        g1_id,
+        "G1",
+        Shape::Cogwheel {
+            radius: 1.0,
+            teeth: 10,
+            tooth_depth: depth,
+        },
+        g1_pos,
+    );
+    g1.mass = 2.0;
+    g1.color = [217, 155, 56];
+    let g1_angle = g1.angle;
+    s.bodies.push(g1);
+
+    let m1_id = s.alloc_id();
+    let mut m1 = PinJoint::new(
+        m1_id,
+        "Motor G1",
+        Anchor::Body {
+            body_id: g1_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(g1_pos),
+    );
+    m1.motor_enabled = true;
+    m1.motor_speed = 2.6;
+    m1.max_motor_torque = 120.0;
+    s.pins.push(m1);
+
+    let g2_pos = Vec2::new(0.0, y);
+    let g2_id = s.alloc_id();
+    let mut g2 = Body::new(
+        g2_id,
+        "G2",
+        Shape::Cogwheel {
+            radius: 2.0,
+            teeth: 20,
+            tooth_depth: depth,
+        },
+        g2_pos,
+    );
+    g2.angle = cogwheel_mesh_angle(g1_pos, g1_angle, 10, g2_pos, 20);
+    g2.mass = 6.0;
+    g2.color = [56, 152, 208];
+    let g2_angle = g2.angle;
+    s.bodies.push(g2);
+
+    let h2_id = s.alloc_id();
+    s.pins.push(PinJoint::new(
+        h2_id,
+        "Axle G2",
+        Anchor::Body {
+            body_id: g2_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(g2_pos),
+    ));
+
+    let g3_pos = Vec2::new(3.0, y);
+    let g3_id = s.alloc_id();
+    let mut g3 = Body::new(
+        g3_id,
+        "G3",
+        Shape::Cogwheel {
+            radius: 1.0,
+            teeth: 10,
+            tooth_depth: depth,
+        },
+        g3_pos,
+    );
+    g3.angle = cogwheel_mesh_angle(g2_pos, g2_angle, 20, g3_pos, 10);
+    g3.mass = 2.0;
+    g3.color = [52, 211, 153];
+    s.bodies.push(g3);
+
+    let h3_id = s.alloc_id();
+    s.pins.push(PinJoint::new(
+        h3_id,
+        "Axle G3",
+        Anchor::Body {
+            body_id: g3_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(g3_pos),
+    ));
 
     s
 }

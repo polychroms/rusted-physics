@@ -1,10 +1,11 @@
 use crate::export::{export_scene_svg, export_telemetry_csv};
 use crate::math::Vec2;
 use crate::model::{
-    decode_preset_file, encode_preset_file, encode_scene_for_path, l_shape_polygon_vertices,
-    normalize_polygon_ccw_and_centroid, preset_filename, regular_polygon_vertices,
-    star_polygon_vertices, Anchor, AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint,
-    PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring, PRESET_FILE_EXT,
+    decode_preset_file, default_cogwheel_tooth_depth, encode_preset_file, encode_scene_for_path,
+    l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid, preset_filename,
+    regular_polygon_vertices, star_polygon_vertices, Anchor, AppliedForce, Body, Cable, FluidZone,
+    MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring,
+    PRESET_FILE_EXT,
 };
 use crate::physics::{compute_cable_geometry, compute_static_telemetry, step_scene};
 use crate::presets::{build_preset, PresetId};
@@ -359,6 +360,26 @@ impl McpServer {
                 let r = opt_f64(args, "radius")?.unwrap_or(0.45).clamp(0.1, 10.0);
                 (Shape::Pulley { radius: r }, true, "P")
             }
+            "cogwheel" | "gear" => {
+                let r = opt_f64(args, "radius")?.unwrap_or(1.0).clamp(0.15, 10.0);
+                let teeth = args
+                    .get("teeth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(12)
+                    .clamp(4, 48) as u32;
+                let depth = opt_f64(args, "tooth_depth")?
+                    .unwrap_or_else(|| default_cogwheel_tooth_depth(r, teeth))
+                    .clamp(0.04 * r, 0.65 * r);
+                (
+                    Shape::Cogwheel {
+                        radius: r,
+                        teeth,
+                        tooth_depth: depth,
+                    },
+                    false,
+                    "G",
+                )
+            }
             "polygon" => {
                 let raw: Vec<Vec2> = if let Some(arr) = args.get("vertices").and_then(Value::as_array) {
                     let mut pts = Vec::with_capacity(arr.len());
@@ -397,7 +418,7 @@ impl McpServer {
             }
             _ => {
                 return Err(format!(
-                    "Unknown body kind '{kind}'. Expected box, wall, circle, ramp, pulley, or polygon."
+                    "Unknown body kind '{kind}'. Expected box, wall, circle, ramp, pulley, cogwheel, or polygon."
                 ));
             }
         };
@@ -1322,17 +1343,19 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "add_body",
-            "description": "Add a rigid body to the scene: box, wall, circle, ramp, pulley, or custom convex/concave polygon.",
+            "description": "Add a rigid body to the scene: box, wall, circle, ramp, pulley, cogwheel, or custom convex/concave polygon.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["box", "wall", "circle", "ramp", "pulley", "polygon"] },
+                    "kind": { "type": "string", "enum": ["box", "wall", "circle", "ramp", "pulley", "cogwheel", "polygon"] },
                     "label": { "type": "string" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "width": { "type": "number" },
                     "height": { "type": "number" },
                     "radius": { "type": "number" },
+                    "teeth": { "type": "integer", "description": "Tooth count for cogwheel (4..=48, default 12)" },
+                    "tooth_depth": { "type": "number", "description": "Optional tooth height in meters for cogwheel" },
                     "base": { "type": "number" },
                     "flip": { "type": "boolean" },
                     "vertices": {
@@ -1686,6 +1709,14 @@ mod tests {
         assert!(content.contains(crate::model::PRESET_FORMAT_ID));
 
         call_tool(&mut srv, 13, "new_scene", json!({ "name": "Cleared" }));
+        let cog = call_tool(
+            &mut srv,
+            15,
+            "add_body",
+            json!({ "kind": "cogwheel", "label": "GearA", "x": 0.0, "y": 2.0, "radius": 1.0, "teeth": 12 }),
+        );
+        assert_eq!(cog["body"]["shape"]["Cogwheel"]["teeth"], 12);
+
         let reimported = call_tool(
             &mut srv,
             14,

@@ -122,6 +122,12 @@ pub enum Shape {
     Pulley { radius: f64 },
     /// Custom simple polygon in body-local coordinates (CCW around centroid `(0, 0)`).
     Polygon { vertices: Vec<Vec2> },
+    /// Toothed cogwheel (spur gear) centered at `(0, 0)` with pitch radius `radius`.
+    Cogwheel {
+        radius: f64,
+        teeth: u32,
+        tooth_depth: f64,
+    },
 }
 
 /// Convex sub-polygon with per-edge outer-boundary flags for exact concave collision.
@@ -535,8 +541,97 @@ pub fn l_shape_polygon_vertices(w: f64, h: f64, thickness: f64) -> Vec<Vec2> {
         .unwrap_or(raw)
 }
 
+/// Standard spur-gear total tooth height (~1.8 * module = 3.6 * radius / teeth),
+/// clamped so the root hub always stays solid.
+pub fn default_cogwheel_tooth_depth(radius: f64, teeth: u32) -> f64 {
+    let n = teeth.clamp(4, 48) as f64;
+    let r = radius.max(0.15);
+    (3.6 * r / n).clamp(0.06 * r, 0.42 * r)
+}
+
+/// Returns `(r_root, r_tip, n_teeth, half_base_angle, half_tip_angle)` for a cogwheel.
+pub fn cogwheel_params(radius: f64, teeth: u32, tooth_depth: f64) -> (f64, f64, usize, f64, f64) {
+    let n = teeth.clamp(4, 48) as usize;
+    let r_pitch = radius.max(0.15);
+    let depth = tooth_depth.clamp(0.04 * r_pitch, 0.65 * r_pitch);
+    let addendum = 0.44 * depth;
+    let dedendum = 0.56 * depth;
+    let r_tip = r_pitch + addendum;
+    let r_root = (r_pitch - dedendum).max(r_pitch * 0.28);
+    let dtheta = std::f64::consts::TAU / n as f64;
+    let half_base = 0.30 * dtheta;
+    // Guarantee opposing tooth tip always clears the root valley with margin.
+    let half_tip = (0.135 * dtheta).min(0.168 * (r_root / r_tip) * dtheta);
+    (r_root, r_tip, n, half_base, half_tip)
+}
+
+/// Counter-clockwise outer polygon outline (`4 * teeth` vertices) of a cogwheel in local frame.
+pub fn cogwheel_outline_vertices(radius: f64, teeth: u32, tooth_depth: f64) -> Vec<Vec2> {
+    let (r_root, r_tip, n, half_base, half_tip) = cogwheel_params(radius, teeth, tooth_depth);
+    let dtheta = std::f64::consts::TAU / n as f64;
+    let mut verts = Vec::with_capacity(n * 4);
+    for k in 0..n {
+        let theta = k as f64 * dtheta;
+        verts.push(Vec2::from_angle(theta - half_base) * r_root);
+        verts.push(Vec2::from_angle(theta - half_tip) * r_tip);
+        verts.push(Vec2::from_angle(theta + half_tip) * r_tip);
+        verts.push(Vec2::from_angle(theta + half_base) * r_root);
+    }
+    verts
+}
+
+/// Exact convex decomposition of a cogwheel into 1 convex root hub + `teeth` trapezoidal teeth,
+/// with internal seam edges marked `is_outer = false` to eliminate ghost contacts.
+pub fn cogwheel_convex_parts(radius: f64, teeth: u32, tooth_depth: f64) -> Vec<ConvexPart> {
+    let (r_root, r_tip, n, half_base, half_tip) = cogwheel_params(radius, teeth, tooth_depth);
+    let dtheta = std::f64::consts::TAU / n as f64;
+    let mut parts = Vec::with_capacity(n + 1);
+    let mut hub_verts = Vec::with_capacity(n * 2);
+    let mut hub_outer = Vec::with_capacity(n * 2);
+
+    for k in 0..n {
+        let theta = k as f64 * dtheta;
+        let p0 = Vec2::from_angle(theta - half_base) * r_root;
+        let p1 = Vec2::from_angle(theta - half_tip) * r_tip;
+        let p2 = Vec2::from_angle(theta + half_tip) * r_tip;
+        let p3 = Vec2::from_angle(theta + half_base) * r_root;
+
+        hub_verts.push(p0);
+        hub_outer.push(false); // chord under tooth k
+        hub_verts.push(p3);
+        hub_outer.push(true); // exposed valley floor between tooth k and k+1
+
+        parts.push(ConvexPart {
+            vertices: vec![p0, p1, p2, p3],
+            is_outer: vec![true, true, true, false],
+        });
+    }
+
+    parts.push(ConvexPart {
+        vertices: hub_verts,
+        is_outer: hub_outer,
+    });
+    parts
+}
+
+/// Computes the angle for a cogwheel at `pos_b` so its valleys cleanly interlock with
+/// cogwheel `a`'s teeth along the line of centers.
+pub fn cogwheel_mesh_angle(
+    pos_a: Vec2,
+    angle_a: f64,
+    teeth_a: u32,
+    pos_b: Vec2,
+    teeth_b: u32,
+) -> f64 {
+    let dir = (pos_b - pos_a).angle();
+    let na = teeth_a.clamp(4, 48) as f64;
+    let nb = teeth_b.clamp(4, 48) as f64;
+    let phase_a = (dir - angle_a) * na / std::f64::consts::TAU;
+    dir + std::f64::consts::PI - (0.5 - phase_a) * std::f64::consts::TAU / nb
+}
+
 impl Shape {
-    /// Counter-clockwise local polygon vertices for Box, Ramp, and Polygon; None for Circle/Pulley.
+    /// Counter-clockwise local polygon vertices for Box, Ramp, Polygon, and Cogwheel; None for Circle/Pulley.
     pub fn local_polygon(&self) -> Option<Vec<Vec2>> {
         match self {
             Shape::Box { width, height } => {
@@ -567,6 +662,11 @@ impl Shape {
                 }
             }
             Shape::Polygon { vertices } => Some(vertices.clone()),
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => Some(cogwheel_outline_vertices(*radius, *teeth, *tooth_depth)),
             Shape::Circle { .. } | Shape::Pulley { .. } => None,
         }
     }
@@ -574,6 +674,11 @@ impl Shape {
     pub fn local_convex_parts(&self) -> Vec<ConvexPart> {
         match self {
             Shape::Polygon { vertices } => decompose_convex_ccw(vertices),
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => cogwheel_convex_parts(*radius, *teeth, *tooth_depth),
             _ => match self.local_polygon() {
                 Some(verts) => {
                     let n = verts.len();
@@ -595,6 +700,12 @@ impl Shape {
             }
             Shape::Ramp { base, height, .. } => 0.5 * base * height,
             Shape::Polygon { vertices } => polygon_signed_area(vertices).abs(),
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => polygon_signed_area(&cogwheel_outline_vertices(*radius, *teeth, *tooth_depth))
+                .abs(),
         }
     }
 
@@ -611,6 +722,11 @@ impl Shape {
                 .iter()
                 .map(|v| v.length())
                 .fold(0.2_f64, f64::max),
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => cogwheel_params(*radius, *teeth, *tooth_depth).1,
         }
     }
 
@@ -621,6 +737,11 @@ impl Shape {
             Shape::Circle { radius } | Shape::Pulley { radius } => 0.5 * mass * radius * radius,
             Shape::Ramp { base, height, .. } => mass * (base * base + height * height) / 18.0,
             Shape::Polygon { vertices } => polygon_inertia(vertices, mass),
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => polygon_inertia(&cogwheel_outline_vertices(*radius, *teeth, *tooth_depth), mass),
         }
     }
 
@@ -635,6 +756,11 @@ impl Shape {
                 .map(|v| v.y)
                 .fold(0.0_f64, f64::min)
                 .min(0.0),
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => cogwheel_params(*radius, *teeth, *tooth_depth).1,
         }
     }
 
@@ -682,12 +808,13 @@ pub struct Body {
 
 impl Body {
     pub fn new(id: u64, label: impl Into<String>, shape: Shape, pos: Vec2) -> Self {
-        let (is_static, collidable, color, restitution) = match &shape {
-            Shape::Box { .. } => (false, true, [56, 152, 208], 0.10),
-            Shape::Circle { .. } => (false, true, [234, 112, 52], 0.65),
-            Shape::Ramp { .. } => (true, true, [100, 116, 139], 0.05),
-            Shape::Pulley { .. } => (true, true, [82, 95, 112], 0.0),
-            Shape::Polygon { .. } => (false, true, [168, 85, 247], 0.15),
+        let (is_static, collidable, color, restitution, mu_s, mu_k) = match &shape {
+            Shape::Box { .. } => (false, true, [56, 152, 208], 0.10, 0.30, 0.25),
+            Shape::Circle { .. } => (false, true, [234, 112, 52], 0.65, 0.30, 0.25),
+            Shape::Ramp { .. } => (true, true, [100, 116, 139], 0.05, 0.30, 0.25),
+            Shape::Pulley { .. } => (true, true, [82, 95, 112], 0.0, 0.30, 0.25),
+            Shape::Polygon { .. } => (false, true, [168, 85, 247], 0.15, 0.30, 0.25),
+            Shape::Cogwheel { .. } => (false, true, [217, 155, 56], 0.05, 0.10, 0.06),
         };
         let lock_rotation = matches!(&shape, Shape::Pulley { .. });
         Self {
@@ -702,8 +829,8 @@ impl Body {
             is_static,
             lock_rotation,
             lock_density: false,
-            mu_s: 0.30,
-            mu_k: 0.25,
+            mu_s,
+            mu_k,
             restitution,
             collidable,
             color,
@@ -821,6 +948,23 @@ impl Body {
                 .shape
                 .local_polygon()
                 .is_some_and(|verts| polygon_contains_point(&verts, local)),
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => {
+                let (r_root, r_tip, ..) = cogwheel_params(*radius, *teeth, *tooth_depth);
+                let d2 = local.length_sq();
+                if d2 > r_tip * r_tip {
+                    false
+                } else if d2 <= r_root * r_root {
+                    true
+                } else {
+                    self.shape
+                        .local_polygon()
+                        .is_some_and(|verts| polygon_contains_point(&verts, local))
+                }
+            }
         }
     }
 }
@@ -1528,5 +1672,65 @@ mod tests {
         assert!(decode_preset_file(&bad_ver).unwrap_err().contains("Unsupported .rphys version"));
         let bad_fmt = encoded.replace(PRESET_FORMAT_ID, "other-app");
         assert!(decode_preset_file(&bad_fmt).unwrap_err().contains("Unknown preset file format"));
+    }
+
+    #[test]
+    fn cogwheel_geometry_decomposition_and_mesh_alignment() {
+        for &teeth in &[6u32, 10, 12, 20] {
+            let r = 1.2;
+            let depth = default_cogwheel_tooth_depth(r, teeth);
+            let shape = Shape::Cogwheel {
+                radius: r,
+                teeth,
+                tooth_depth: depth,
+            };
+            let outline = shape.local_polygon().expect("cogwheel outline");
+            assert_eq!(outline.len(), teeth as usize * 4);
+            assert!(polygon_signed_area(&outline) > 0.0);
+            assert!(!polygon_self_intersects(&outline));
+
+            let parts = shape.local_convex_parts();
+            assert_eq!(parts.len(), teeth as usize + 1);
+            let mut sum_area = 0.0;
+            for part in &parts {
+                assert!(polygon_is_convex(&part.vertices));
+                let a = polygon_signed_area(&part.vertices);
+                assert!(a > 0.0);
+                sum_area += a;
+            }
+            assert!((sum_area - shape.area()).abs() < 1e-9);
+            assert!(shape.inertia(3.0) > 0.0);
+        }
+
+        // Two equal-module gears placed at R1 + R2 with cogwheel_mesh_angle must not overlap.
+        let r1 = 1.0;
+        let r2 = 2.0;
+        let depth = default_cogwheel_tooth_depth(r1, 10);
+        let a = Body::new(
+            1,
+            "G1",
+            Shape::Cogwheel {
+                radius: r1,
+                teeth: 10,
+                tooth_depth: depth,
+            },
+            Vec2::ZERO,
+        );
+        let mut b = Body::new(
+            2,
+            "G2",
+            Shape::Cogwheel {
+                radius: r2,
+                teeth: 20,
+                tooth_depth: depth,
+            },
+            Vec2::new(r1 + r2, 0.0),
+        );
+        b.angle = cogwheel_mesh_angle(a.pos, a.angle, 10, b.pos, 20);
+        let contacts = crate::collision::detect_contacts(&[a, b]);
+        assert!(
+            contacts.is_empty(),
+            "meshed gears overlapped initially: {contacts:?}"
+        );
     }
 }

@@ -1,5 +1,5 @@
 use crate::math::Vec2;
-use crate::model::{Scene, Shape, SimTelemetry};
+use crate::model::{cogwheel_params, Scene, Shape, SimTelemetry};
 use crate::physics::compute_cable_geometry;
 use std::fmt::Write;
 
@@ -298,6 +298,43 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
                 let _ = writeln!(
                     svg,
                     r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="4" fill="#0F172A"/>"##
+                );
+            }
+            Shape::Cogwheel {
+                radius,
+                teeth,
+                tooth_depth,
+            } => {
+                if let Some(verts) = b.world_polygon() {
+                    let pts: String = verts
+                        .iter()
+                        .map(|v| format!("{:.1},{:.1}", to_sx(v.x), to_sy(v.y)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let _ = writeln!(
+                        svg,
+                        r##"  <polygon points="{pts}" fill="{rgb}" fill-opacity="0.88" stroke="#0F172A" stroke-width="1.8"/>"##
+                    );
+                }
+                let (r_root, ..) = cogwheel_params(*radius, *teeth, *tooth_depth);
+                let cx_s = to_sx(b.pos.x);
+                let cy_s = to_sy(b.pos.y);
+                let web_r = r_root * 0.72 * ppm;
+                let bore_r = (r_root * 0.22 * ppm).clamp(3.5, 11.0);
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{web_r:.1}" fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1.3"/>"##
+                );
+                let spoke_end = b.local_to_world(Vec2::new(r_root * 0.72, 0.0));
+                let _ = writeln!(
+                    svg,
+                    r##"  <line x1="{cx_s:.1}" y1="{cy_s:.1}" x2="{:.1}" y2="{:.1}" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="2"/>"##,
+                    to_sx(spoke_end.x),
+                    to_sy(spoke_end.y)
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{bore_r:.1}" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8"/>"##
                 );
             }
         }

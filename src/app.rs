@@ -11,11 +11,11 @@ use crate::model::encode_scene_for_path;
 #[cfg(target_arch = "wasm32")]
 use crate::model::encode_preset_file;
 use crate::model::{
-    decode_preset_file, l_shape_polygon_vertices,
-    normalize_polygon_ccw_and_centroid, polygon_is_convex, polygon_self_intersects,
-    polygon_signed_area, preset_filename, regular_polygon_vertices, star_polygon_vertices, Anchor,
-    AppliedForce, Body, Cable, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene,
-    Shape, SimTelemetry, Spring,
+    cogwheel_mesh_angle, cogwheel_outline_vertices, decode_preset_file,
+    default_cogwheel_tooth_depth, l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid,
+    polygon_is_convex, polygon_self_intersects, polygon_signed_area, preset_filename,
+    regular_polygon_vertices, star_polygon_vertices, Anchor, AppliedForce, Body, Cable, FluidZone,
+    MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::PRESET_FILE_EXT;
@@ -94,6 +94,7 @@ enum Tool {
     Ramp,
     Wall,
     Polygon,
+    Cogwheel,
     Pulley,
     Fluid,
     Spring,
@@ -113,6 +114,7 @@ impl Tool {
         (Tool::Ramp, "Ramp", "R", ToolIconKind::Ramp),
         (Tool::Wall, "Wall", "W", ToolIconKind::Wall),
         (Tool::Polygon, "Polygon", "O", ToolIconKind::Polygon),
+        (Tool::Cogwheel, "Cog", "K", ToolIconKind::Cogwheel),
         (Tool::Pulley, "Pulley", "P", ToolIconKind::Pulley),
         (Tool::Fluid, "Water", "U", ToolIconKind::Fluid),
         (Tool::Spring, "Spring", "S", ToolIconKind::Spring),
@@ -132,6 +134,7 @@ impl Tool {
             Tool::Ramp => "Click and drag to draw an inclined plane (drag left or right to flip slope)",
             Tool::Wall => "Click and drag to draw a fixed static wall, shelf, or platform",
             Tool::Polygon => "Click vertices then click start / double-click / Enter to close (or pick N-gon/Star/L-Bar + Dynamic/Static in HUD)",
+            Tool::Cogwheel => "Click center and drag outward to draw a cogwheel (snaps & meshes automatically near another gear)",
             Tool::Pulley => "Click to place a pulley wheel (toggle Fixed/Movable in Inspector)",
             Tool::Fluid => "Click and drag to create a liquid buoyancy tank (Archimedes FA = ρVg)",
             Tool::Spring => "Click anchor A and drag to anchor B to attach a Hookean spring (resort)",
@@ -179,6 +182,9 @@ enum DragState {
         start: Vec2,
     },
     CreateCircle {
+        center: Vec2,
+    },
+    CreateCogwheel {
         center: Vec2,
     },
     CreateRamp {
@@ -248,6 +254,8 @@ pub struct RustedPhysicsApp {
     tool: Tool,
     poly_mode: PolyDrawMode,
     poly_static: bool,
+    cog_teeth: u32,
+    cog_pin_axle: bool,
     drag: DragState,
     multi_touch_lock: bool,
     selection: Option<Selection>,
@@ -343,6 +351,8 @@ impl RustedPhysicsApp {
             tool: Tool::Select,
             poly_mode: PolyDrawMode::FreeDraw,
             poly_static: false,
+            cog_teeth: 12,
+            cog_pin_axle: true,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,
@@ -689,6 +699,9 @@ impl RustedPhysicsApp {
                 if i.key_pressed(Key::O) {
                     set_tool(Tool::Polygon, &mut self.tool, &mut self.drag);
                 }
+                if i.key_pressed(Key::K) {
+                    set_tool(Tool::Cogwheel, &mut self.tool, &mut self.drag);
+                }
                 if i.key_pressed(Key::P) {
                     set_tool(Tool::Pulley, &mut self.tool, &mut self.drag);
                 }
@@ -721,6 +734,46 @@ impl RustedPhysicsApp {
         if open_load {
             self.load_dialog();
         }
+    }
+
+    fn resolve_cogwheel_draft(&self, center: Vec2, raw_r: f64) -> (f64, u32, f64, f64, bool) {
+        let teeth = self.cog_teeth.clamp(4, 48);
+        let mut r = raw_r.max(0.35);
+        let mut out_teeth = teeth;
+        let mut depth = default_cogwheel_tooth_depth(r, out_teeth);
+        let mut angle = 0.0;
+        let mut meshed = false;
+
+        let mut best_err = f64::INFINITY;
+        for b in &self.scene.bodies {
+            if let Shape::Cogwheel {
+                radius: rb,
+                teeth: tb,
+                tooth_depth: db,
+            } = b.shape
+            {
+                let dist = center.distance(b.pos);
+                let target_r = dist - rb;
+                if target_r < 0.30 {
+                    continue;
+                }
+                let err = (target_r - r).abs();
+                let tol = (0.35 * rb).clamp(0.18, 0.55);
+                if err < tol && err < best_err {
+                    let matched_teeth = ((target_r / rb) * tb as f64).round().clamp(4.0, 48.0) as u32;
+                    let r_exact = rb * (matched_teeth as f64 / tb as f64);
+                    if (r_exact - target_r).abs() <= 0.35 * db {
+                        best_err = err;
+                        r = r_exact;
+                        out_teeth = matched_teeth;
+                        depth = db.clamp(0.04 * r, 0.65 * r);
+                        angle = cogwheel_mesh_angle(b.pos, b.angle, tb, center, out_teeth);
+                        meshed = true;
+                    }
+                }
+            }
+        }
+        (r, out_teeth, depth, angle, meshed)
     }
 
     fn commit_custom_polygon(&mut self, world_verts: &[Vec2], is_static: bool) {
@@ -1176,8 +1229,8 @@ impl RustedPhysicsApp {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         let is_dark = self.view.theme.is_dark();
 
-                        for (idx, &(tool, label, key, icon)) in Tool::ALL.iter().enumerate() {
-                            if idx == 2 || idx == 9 {
+                        for &(tool, label, key, icon) in Tool::ALL {
+                            if matches!(tool, Tool::Box | Tool::Spring) {
                                 ui.separator();
                             }
                             let active = self.tool == tool;
@@ -1437,8 +1490,8 @@ impl RustedPhysicsApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            for (idx, &(tool, label, _key, icon)) in Tool::ALL.iter().enumerate() {
-                                if idx == 2 || idx == 9 {
+                            for &(tool, label, _key, icon) in Tool::ALL {
+                                if matches!(tool, Tool::Box | Tool::Spring) {
                                     ui.separator();
                                 }
                                 let active = self.tool == tool;
@@ -1491,10 +1544,10 @@ impl RustedPhysicsApp {
                     });
             });
 
-        // Contextual single-row sub-strip ONLY when Polygon, Block, or Ball tool is active.
-        let show_density = matches!(self.tool, Tool::Box | Tool::Circle)
+        // Contextual single-row sub-strip ONLY when Polygon, Cogwheel, Block, or Ball tool is active.
+        let show_density = matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel)
             || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-        if matches!(self.tool, Tool::Polygon) || show_density {
+        if matches!(self.tool, Tool::Polygon | Tool::Cogwheel) || show_density {
             egui::TopBottomPanel::bottom("phone_tool_opts")
                 .frame(
                     egui::Frame::side_top_panel(&ctx.style())
@@ -1506,6 +1559,16 @@ impl RustedPhysicsApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
+                                if matches!(self.tool, Tool::Cogwheel) {
+                                    ui.label(RichText::new("Teeth:").weak().size(11.5));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.cog_teeth)
+                                            .speed(0.2)
+                                            .range(4..=48),
+                                    );
+                                    ui.checkbox(&mut self.cog_pin_axle, "Pin axle");
+                                    ui.separator();
+                                }
                                 if matches!(self.tool, Tool::Polygon) {
                                     ui.selectable_value(&mut self.poly_static, false, "Dynamic");
                                     ui.selectable_value(&mut self.poly_static, true, "Static");
@@ -2153,6 +2216,65 @@ impl RustedPhysicsApp {
                                     ui.end_row();
                                 }
                                 Shape::Polygon { .. } => {}
+                                Shape::Cogwheel {
+                                    radius,
+                                    teeth,
+                                    tooth_depth,
+                                } => {
+                                    ui.label("Pitch R (m)");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(radius)
+                                                .speed(0.03)
+                                                .range(0.15..=10.0),
+                                        )
+                                        .changed()
+                                    {
+                                        *tooth_depth = tooth_depth.clamp(0.04 * *radius, 0.65 * *radius);
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
+                                    ui.end_row();
+                                    ui.label("Teeth");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(teeth)
+                                                .speed(0.2)
+                                                .range(4..=48),
+                                        )
+                                        .changed()
+                                    {
+                                        edited = true;
+                                        shape_resized = true;
+                                    }
+                                    ui.end_row();
+                                    ui.label("Tooth Depth");
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(tooth_depth)
+                                                    .speed(0.01)
+                                                    .range((0.04 * *radius)..=(0.65 * *radius))
+                                                    .suffix(" m"),
+                                            )
+                                            .changed()
+                                        {
+                                            edited = true;
+                                            shape_resized = true;
+                                        }
+                                        if ui
+                                            .small_button("Auto")
+                                            .on_hover_text("Reset tooth height to standard spur-gear module")
+                                            .clicked()
+                                        {
+                                            *tooth_depth =
+                                                default_cogwheel_tooth_depth(*radius, *teeth);
+                                            edited = true;
+                                            shape_resized = true;
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
                             }
                         });
 
@@ -3627,10 +3749,10 @@ impl RustedPhysicsApp {
                         });
                     });
 
-                // Sub-bar when Box/Circle/Polygon tool is active: pick New Density ρ0 and Polygon builder options!
-                let show_density_hud = matches!(self.tool, Tool::Box | Tool::Circle)
+                // Sub-bar when Box/Circle/Cogwheel/Polygon tool is active: pick New Density ρ0 and shape options!
+                let show_density_hud = matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel)
                     || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-                if matches!(self.tool, Tool::Polygon) || show_density_hud {
+                if matches!(self.tool, Tool::Polygon | Tool::Cogwheel) || show_density_hud {
                     ui.add_space(5.0);
                     egui::Frame::NONE
                         .fill(bg)
@@ -3644,6 +3766,23 @@ impl RustedPhysicsApp {
                             ui.set_max_width(inner_max_w);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                if matches!(self.tool, Tool::Cogwheel) {
+                                    ui.label(RichText::new("Teeth:").weak().size(11.0));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.cog_teeth)
+                                            .speed(0.2)
+                                            .range(4..=48),
+                                    );
+                                    for n in [8u32, 10, 12, 16, 20] {
+                                        if ui.selectable_label(self.cog_teeth == n, format!("{n}T")).clicked() {
+                                            self.cog_teeth = n;
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.checkbox(&mut self.cog_pin_axle, "Pin axle")
+                                        .on_hover_text("Automatically attach a fixed center axle pin joint");
+                                    ui.separator();
+                                }
                                 if matches!(self.tool, Tool::Polygon) {
                                     ui.label(RichText::new("Body:").weak().size(11.0));
                                     ui.selectable_value(&mut self.poly_static, false, "● Dynamic")
@@ -3862,7 +4001,7 @@ impl RustedPhysicsApp {
                             ("G", "Toggle telemetry & phase-space drawer"),
                             ("0 / Home", "Auto-fit camera to scene"),
                             ("V / M", "Select & Handles / Ruler & Protractor"),
-                            ("B / C / R / W / O / P / U", "Block / Ball / Ramp / Wall / Polygon / Pulley / Water"),
+                            ("B / C / R / W / O / K / P / U", "Block / Ball / Ramp / Wall / Polygon / Cog / Pulley / Water"),
                             ("S / L / D / H / F / I", "Spring / Cable / Rod / Pin / Force / Launch v0"),
                             ("Enter / Backspace (Poly)", "Finish / Undo point while drawing custom polygon"),
                             ("Right-Click Body", "Quick material & body context menu"),
@@ -4452,6 +4591,11 @@ impl RustedPhysicsApp {
                         center: self.snap_point(world_pos),
                     };
                 }
+                Tool::Cogwheel => {
+                    self.drag = DragState::CreateCogwheel {
+                        center: self.snap_point(world_pos),
+                    };
+                }
                 Tool::Ramp => {
                     self.drag = DragState::CreateRamp {
                         start: self.snap_point(world_pos),
@@ -4876,6 +5020,43 @@ impl RustedPhysicsApp {
                     self.selection = Some(Selection::Body(id));
                     self.commit_edit();
                 }
+                DragState::CreateCogwheel { center } => {
+                    let end = self.snap_point(world_pos);
+                    let raw_r = center.distance(end).max(0.45);
+                    let (r, teeth, depth, angle, meshed) = self.resolve_cogwheel_draft(center, raw_r);
+                    self.push_undo();
+                    let id = self.scene.alloc_id();
+                    let mut body = Body::new(
+                        id,
+                        format!("G{}", self.scene.bodies.len() + 1),
+                        Shape::Cogwheel {
+                            radius: r,
+                            teeth,
+                            tooth_depth: depth,
+                        },
+                        center,
+                    );
+                    body.angle = angle;
+                    body.set_density(self.scene.settings.default_density);
+                    self.scene.bodies.push(body);
+                    if self.cog_pin_axle {
+                        let pid = self.scene.alloc_id();
+                        self.scene.pins.push(PinJoint::new(
+                            pid,
+                            format!("Axle {}", self.scene.pins.len() + 1),
+                            Anchor::Body {
+                                body_id: id,
+                                local: Vec2::ZERO,
+                            },
+                            Anchor::World(center),
+                        ));
+                    }
+                    self.selection = Some(Selection::Body(id));
+                    self.commit_edit();
+                    if meshed {
+                        self.set_status(format!("Meshed {teeth}T cogwheel (r = {r:.2} m)"));
+                    }
+                }
                 DragState::CreateRamp { start } => {
                     let end = self.snap_point(world_pos);
                     let dx = end.x - start.x;
@@ -5077,6 +5258,46 @@ impl RustedPhysicsApp {
                     hover_screen + EguiVec2::new(14.0, -14.0),
                     &txt,
                     pal.selection,
+                    &pal,
+                );
+            }
+            DragState::CreateCogwheel { center } => {
+                let end = self.snap_point(world_pos);
+                let raw_r = center.distance(end).max(0.45);
+                let (rad, teeth, depth, angle, meshed) = self.resolve_cogwheel_draft(*center, raw_r);
+                let outline = cogwheel_outline_vertices(rad, teeth, depth);
+                let sverts: Vec<Pos2> = outline
+                    .iter()
+                    .map(|&v| self.camera.world_to_screen(*center + v.rotate(angle), rect))
+                    .collect();
+                let sc = self.camera.world_to_screen(*center, rect);
+                painter.circle_stroke(
+                    sc,
+                    (rad * self.camera.ppm) as f32,
+                    Stroke::new(
+                        1.1_f32,
+                        Color32::from_rgba_unmultiplied(217, 155, 56, 140),
+                    ),
+                );
+                let outline_col = if meshed {
+                    Color32::from_rgb(34, 197, 94)
+                } else {
+                    pal.selection
+                };
+                painter.add(egui::Shape::closed_line(
+                    sverts,
+                    Stroke::new(2.0_f32, outline_col),
+                ));
+                let txt = if meshed {
+                    format!("r = {rad:.2} m · {teeth}T · Mesh")
+                } else {
+                    format!("r = {rad:.2} m · {teeth}T")
+                };
+                draw_badge(
+                    painter,
+                    hover_screen + EguiVec2::new(14.0, -14.0),
+                    &txt,
+                    outline_col,
                     &pal,
                 );
             }
@@ -5446,6 +5667,8 @@ mod tests {
             tool: Tool::Select,
             poly_mode: PolyDrawMode::FreeDraw,
             poly_static: false,
+            cog_teeth: 12,
+            cog_pin_axle: true,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,

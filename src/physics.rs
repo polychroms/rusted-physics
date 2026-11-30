@@ -1998,4 +1998,40 @@ mod tests {
             prev_len = Some(geom.length);
         }
     }
+
+    #[test]
+    fn interlocking_cogwheels_transmit_rotation_at_gear_ratio() {
+        let mut scene = crate::presets::build_preset(crate::presets::PresetId::CogwheelGearTrain);
+        let mut tel = SimTelemetry::default();
+        let a1_0 = scene.bodies.iter().find(|b| b.label == "G1").unwrap().angle;
+        let a2_0 = scene.bodies.iter().find(|b| b.label == "G2").unwrap().angle;
+        let a3_0 = scene.bodies.iter().find(|b| b.label == "G3").unwrap().angle;
+
+        // Simulate 3 seconds (180 frames) of 10T -> 20T -> 10T gear train driven at +2.6 rad/s.
+        for _ in 0..180 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+
+        let g1 = scene.bodies.iter().find(|b| b.label == "G1").unwrap();
+        let g2 = scene.bodies.iter().find(|b| b.label == "G2").unwrap();
+        let g3 = scene.bodies.iter().find(|b| b.label == "G3").unwrap();
+        let d1 = g1.angle - a1_0;
+        let d2 = g2.angle - a2_0;
+        let d3 = g3.angle - a3_0;
+
+        // Verify opposing spin directions and exact integrated angular transmission ratios (-0.5 and +1.0).
+        assert!(d1 > 6.5 && g1.omega > 0.0, "driver G1 should rotate CCW: d1={d1:.3} w1={:.3}", g1.omega);
+        assert!(g2.omega < 0.0, "reducer G2 should rotate CW: w2={:.3}", g2.omega);
+        assert!(g3.omega > 0.0, "output G3 should rotate CCW: w3={:.3}", g3.omega);
+        let ratio_12 = d2 / d1;
+        let ratio_13 = d3 / d1;
+        assert!(
+            (ratio_12 - (-0.5)).abs() < 0.02,
+            "expected integrated G2/G1 angle ratio ~ -0.5, got {ratio_12:.4} (d1={d1:.3}, d2={d2:.3})"
+        );
+        assert!(
+            (ratio_13 - 1.0).abs() < 0.03,
+            "expected integrated G3/G1 angle ratio ~ 1.0, got {ratio_13:.4} (d1={d1:.3}, d3={d3:.3})"
+        );
+    }
 }
