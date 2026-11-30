@@ -214,12 +214,12 @@
         <img src="./rusted-physics.png" alt="Rusted Physics icon" />
         <div>
           <span class="brand-name">Rusted Physics</span>
-          <span class="badge">v0.12.0</span>
+          <span class="badge">v0.12.1</span>
         </div>
       </div>
       <nav>
         <a href="./studio.html">Web Studio</a>
-        <a href="./downloads/Rusted_Physics-0.12.0-universal.apk" download>Android APK</a>
+        <a href="./downloads/Rusted_Physics-0.12.1-universal.apk" download>Android APK</a>
         <a href="https://github.com/polychroms/rusted-physics" target="_blank" rel="noopener">GitHub</a>
         <a href="https://gitlab.com/polychroms/rusted-physics" target="_blank" rel="noopener">GitLab</a>
       </nav>
@@ -228,13 +228,13 @@
     <section class="hero">
       <h1>2D School Physics Studio — in Your Browser &amp; on Android</h1>
       <p class="lead">
-        Build and simulate textbook mechanics problems in real time: rigid &amp; concave custom polygons,
-        material density &amp; Archimedes buoyancy, inclined planes, pulleys, cables, springs, motors,
-        free-body diagrams, and phase-space graphs.
+        Build and simulate mechanics and circuits in real time: Circuit Lab schematics with batteries,
+        solar panels &amp; dynamos imported as I/O boxes, powered motors, lights, pumps &amp; electromagnets,
+        interlocking cogwheels, grip-selectable wheels, rigid/concave polygons, fluids, springs, pulleys, and FBD plots.
       </p>
       <div class="actions">
         <a class="btn btn-primary" href="./studio.html">▶ Launch Web Studio</a>
-        <a class="btn btn-apk" href="./downloads/Rusted_Physics-0.12.0-universal.apk" download>📱 Download Android APK</a>
+        <a class="btn btn-apk" href="./downloads/Rusted_Physics-0.12.1-universal.apk" download>📱 Download Android APK</a>
         <a class="btn btn-ghost" href="https://github.com/polychroms/rusted-physics/releases/latest" target="_blank" rel="noopener">💻 Desktop Releases</a>
       </div>
       <div class="meta-row">
@@ -246,20 +246,20 @@
 
     <section class="grid">
       <article class="card">
-        <h2>🔷 Custom Polygons &amp; Density</h2>
-        <p>Draw arbitrary convex or concave polygons (stars, L-bars, bowls, ramps), drag individual vertices, and set density <code>ρ</code> (kg/m²) with automatic mass &amp; buoyancy recalculation.</p>
+        <h2>⚡ Circuit Lab &amp; Powered Devices</h2>
+        <p>Design schematics with batteries, solar cells, dynamos, resistors, capacitors, diodes &amp; switches, import them as I/O boxes, and wire them to motors, lamps, pumps &amp; magnets.</p>
       </article>
       <article class="card">
-        <h2>📐 Live FBD &amp; Formulas</h2>
-        <p>Inspect gravity, normal, friction, tension, spring, and Archimedes forces live on the canvas, with slope decomposition (<code>Gt / Gn</code>), projectile arcs, and phase-space plots.</p>
+        <h2>⚙ Cogwheels, Wheels &amp; Polygons</h2>
+        <p>Snap meshing gears together, place wheels with selectable tire grip, draw custom convex/concave polygons, and tune density <code>ρ</code> with live Archimedes buoyancy.</p>
       </article>
       <article class="card">
         <h2>📱 Touch-Ready Studio</h2>
-        <p>Pinch to zoom, two-finger drag or drag empty canvas space to pan, collapsible Inspector &amp; Tool Dock for phones, and native file Save / Open / SVG / CSV export.</p>
+        <p>Pinch to zoom, two-finger drag or drag empty canvas space to pan in both Physics Studio and Circuit Lab, plus bottom-sheet Inspector and native Save / Open / SVG / CSV export.</p>
       </article>
       <article class="card">
-        <h2>🧪 15 Textbook Presets</h2>
-        <p>Includes Atwood machines, inclined plane pulleys, double pendulums, Newton's cradle, Archimedes buoyancy tank, spring oscillators, motorized pin wheels, and concave polygon drops.</p>
+        <h2>📐 Live FBD, Formulas &amp; Presets</h2>
+        <p>Inspect gravity, normal, friction, tension, spring, and Archimedes forces live on the canvas, with textbook presets, slope decomposition (<code>Gt / Gn</code>), and phase-space plots.</p>
       </article>
     </section>
 
@@ -268,7 +268,7 @@
         <h3>Install APK on Phone or Tablet</h3>
         <ol>
           <li>Tap <strong>Download Android APK</strong> above on your Android phone or tablet.</li>
-          <li>Open the downloaded <code>Rusted_Physics-0.12.0-universal.apk</code> file.</li>
+          <li>Open the downloaded <code>Rusted_Physics-0.12.1-universal.apk</code> file.</li>
           <li>If prompted, enable <em>Install unknown apps</em> for your browser, then tap <strong>Install</strong>.</li>
           <li>Launch <strong>Rusted Physics</strong> — works offline with built-in GitHub auto-updates.</li>
         </ol>
@@ -285,12 +285,12 @@
     </section>
 
     <footer>
-      <span>Rusted Physics v0.12.0 · MIT License · PolyChroms</span>
+      <span>Rusted Physics v0.12.1 · MIT License · PolyChroms</span>
       <span>Hosted on nasulica · <a href="./studio.html">Open Studio →</a></span>
     </footer>
   </div>
   <script>
-    fetch("./downloads/Rusted_Physics-0.12.0-universal.apk", { method: "HEAD" })
+    fetch("./downloads/Rusted_Physics-0.12.1-universal.apk", { method: "HEAD" })
       .then((r) => {
         const len = Number(r.headers.get("content-length") || 0);
         if (len > 0) {

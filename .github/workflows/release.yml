@@ -160,3 +160,64 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: dist/${{ matrix.artifact }}
+
+  build-android:
+    name: Build Android (APK)
+    needs: prepare-release
+    if: always() && (needs.prepare-release.result == 'success' || !startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Python Pillow & Android SDK components
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pil
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER=""
+          for cand in "$SDK/cmdline-tools/latest/bin/sdkmanager" "$SDK/cmdline-tools"/[0-9]*/bin/sdkmanager "$SDK/tools/bin/sdkmanager"; do
+            if [ -x "$cand" ]; then
+              SDKMANAGER="$cand"
+              break
+            fi
+          done
+          if [ ! -f "$SDK/platforms/android-34/android.jar" ] || [ -z "$(ls -d "$SDK/build-tools"/* 2>/dev/null || true)" ]; then
+            if [ -n "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0" || true
+            fi
+          fi
+      - name: Setup Rust (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install matching wasm-bindgen-cli
+        run: |
+          WB_VER="$(awk '/^name = "wasm-bindgen"/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$HOME/.cargo/bin"
+          if curl -fsSL -o /tmp/wb.tar.gz "$URL"; then
+            tar -xzf /tmp/wb.tar.gz -C /tmp
+            install -m 755 "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" "$HOME/.cargo/bin/wasm-bindgen"
+          else
+            cargo install --locked wasm-bindgen-cli --version "$WB_VER"
+          fi
+      - name: Prepare Android signing keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/rusted-physics-release.jks"
+            echo "ANDROID_KEYSTORE=$RUNNER_TEMP/rusted-physics-release.jks" >> "$GITHUB_ENV"
+          fi
+      - name: Build Android APK and Web bundle
+        run: ./packaging/build-web-and-apk.sh
+      - name: Upload Android APK asset
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: dist/Rusted_Physics-*-universal.apk

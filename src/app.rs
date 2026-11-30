@@ -1567,8 +1567,14 @@ impl RustedPhysicsApp {
         #[cfg(not(target_arch = "wasm32"))]
         let has_update_badge = false;
 
-        let reserved_w = if has_update_badge { 318.0 } else { 282.0 };
-        let preset_w = (screen_w - reserved_w).clamp(64.0, 200.0);
+        let in_circuit_lab = self.workspace_tab == WorkspaceTab::CircuitLab;
+        let base_reserved = if in_circuit_lab { 236.0 } else { 298.0 };
+        let reserved_w = if has_update_badge {
+            base_reserved + 34.0
+        } else {
+            base_reserved
+        };
+        let preset_w = (screen_w - reserved_w).clamp(56.0, 200.0);
 
         egui::TopBottomPanel::top("phone_header")
             .frame(
@@ -1626,14 +1632,10 @@ impl RustedPhysicsApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
 
-                        let tab_lbl = if self.workspace_tab == WorkspaceTab::CircuitLab {
-                            "⚙ Sim"
-                        } else {
-                            "⚡"
-                        };
+                        let tab_lbl = if in_circuit_lab { "⚙ Sim" } else { "⚡ Lab" };
                         if ui
                             .add_sized(
-                                [if self.workspace_tab == WorkspaceTab::CircuitLab { 54.0 } else { 30.0 }, 28.0],
+                                [if in_circuit_lab { 54.0 } else { 46.0 }, 28.0],
                                 egui::Button::new(RichText::new(tab_lbl).size(12.0)),
                             )
                             .clicked()
@@ -1654,18 +1656,20 @@ impl RustedPhysicsApp {
                             }
                         }
 
-                        let panel_btn = egui::Button::new(RichText::new("Edit").size(12.0))
-                            .selected(self.phone_panel_open);
-                        if ui.add_sized([38.0, 28.0], panel_btn).clicked() {
-                            self.phone_panel_open = !self.phone_panel_open;
-                        }
+                        if !in_circuit_lab {
+                            let panel_btn = egui::Button::new(RichText::new("Edit").size(12.0))
+                                .selected(self.phone_panel_open);
+                            if ui.add_sized([38.0, 28.0], panel_btn).clicked() {
+                                self.phone_panel_open = !self.phone_panel_open;
+                            }
 
-                        let view_btn = egui::Button::new(RichText::new("View").size(12.0))
-                            .selected(self.phone_view_open);
-                        if ui.add_sized([40.0, 28.0], view_btn).clicked() {
-                            self.phone_view_open = !self.phone_view_open;
-                            if self.phone_view_open {
-                                self.phone_menu_open = false;
+                            let view_btn = egui::Button::new(RichText::new("View").size(12.0))
+                                .selected(self.phone_view_open);
+                            if ui.add_sized([40.0, 28.0], view_btn).clicked() {
+                                self.phone_view_open = !self.phone_view_open;
+                                if self.phone_view_open {
+                                    self.phone_menu_open = false;
+                                }
                             }
                         }
 
@@ -1798,6 +1802,11 @@ impl RustedPhysicsApp {
                                             .speed(0.2)
                                             .range(4..=48),
                                     );
+                                    for n in [8u32, 12, 16] {
+                                        if ui.selectable_label(self.cog_teeth == n, format!("{n}T")).clicked() {
+                                            self.cog_teeth = n;
+                                        }
+                                    }
                                     ui.checkbox(&mut self.cog_pin_axle, "Pin axle");
                                     ui.separator();
                                 }
@@ -1997,6 +2006,20 @@ impl RustedPhysicsApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
+                            if let Some(Selection::Circuit(cid)) = self.selection {
+                                if ui.small_button("✎ Edit Lab").clicked() {
+                                    if let Some(cm) = self.scene.circuits.iter().find(|c| c.id == cid) {
+                                        self.circuit_lab.load_module_for_edit(cm.id, cm.schematic.clone());
+                                        self.workspace_tab = WorkspaceTab::CircuitLab;
+                                    }
+                                }
+                            }
+                            if self.selection.is_some()
+                                && !self.phone_panel_open
+                                && ui.small_button("Edit").clicked()
+                            {
+                                self.phone_panel_open = true;
+                            }
                             if !self.undo_stack.is_empty() && ui.small_button("Undo").clicked() {
                                 self.undo();
                             }
@@ -6741,13 +6764,15 @@ impl eframe::App for RustedPhysicsApp {
             self.ui_phone_inspector_sheet(ctx);
             self.ui_graph_drawer(ctx);
             self.ui_canvas(ctx, true);
-            self.ui_phone_popovers(ctx);
         } else {
             self.ui_status_bar(ctx);
             self.ui_tool_dock(ctx);
             self.ui_right_panel(ctx);
             self.ui_graph_drawer(ctx);
             self.ui_canvas(ctx, false);
+        }
+        if phone_mode {
+            self.ui_phone_popovers(ctx);
         }
         self.ui_context_menu(ctx);
         self.ui_shortcuts_modal(ctx);

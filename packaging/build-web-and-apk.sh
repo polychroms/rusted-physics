@@ -6,13 +6,34 @@ cd "$ROOT"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
-SDK="${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}"
-BUILD_TOOLS="$SDK/build-tools/36.0.0"
+SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+if [[ -n "${ANDROID_BUILD_TOOLS:-}" ]]; then
+  BUILD_TOOLS="$ANDROID_BUILD_TOOLS"
+elif [[ -d "$SDK/build-tools/36.0.0" ]]; then
+  BUILD_TOOLS="$SDK/build-tools/36.0.0"
+else
+  BUILD_TOOLS="$(ls -d "$SDK/build-tools"/* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-JAVAC="${JAVAC:-/opt/android-studio/jbr/bin/javac}"
-KEYTOOL="${KEYTOOL:-/opt/android-studio/jbr/bin/keytool}"
-JAVA_BIN="${JAVA_BIN:-/opt/android-studio/jbr/bin}"
+if [[ -z "${JAVA_BIN:-}" ]]; then
+  if [[ -x "/opt/android-studio/jbr/bin/javac" ]]; then
+    JAVA_BIN="/opt/android-studio/jbr/bin"
+  else
+    JAVA_BIN="$(dirname "$(command -v javac)")"
+  fi
+fi
+JAVAC="${JAVAC:-$JAVA_BIN/javac}"
+KEYTOOL="${KEYTOOL:-$JAVA_BIN/keytool}"
 export PATH="$JAVA_BIN:$PATH"
+
+if [[ -z "$BUILD_TOOLS" || ! -x "$BUILD_TOOLS/aapt2" ]]; then
+  echo "Android build-tools missing under $SDK/build-tools" >&2
+  exit 1
+fi
+if [[ ! -f "$ANDROID_JAR" ]]; then
+  echo "Android platform android-34 missing at $ANDROID_JAR" >&2
+  exit 1
+fi
 
 WEB_OUT="$ROOT/dist/web"
 APK_WORK="$ROOT/target/android-build"

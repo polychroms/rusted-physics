@@ -181,7 +181,7 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         }
-        return "0.12.0";
+        return "0.12.1";
     }
 
     private final class AndroidBridge {

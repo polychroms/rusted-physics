@@ -310,7 +310,8 @@ pub fn hit_circuit_pin(
     world_pos: Vec2,
     cam: &Camera,
 ) -> Option<(u64, bool, u64, Vec2)> {
-    let tol = 12.0 / cam.ppm;
+    // 18px tolerance works reliably for both mouse cursors and phone touchscreens.
+    let tol = 18.0 / cam.ppm;
     for cm in scene.circuits.iter().rev() {
         let outs = cm.output_ports();
         let oc = outs.len();

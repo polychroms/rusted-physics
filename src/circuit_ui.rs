@@ -48,8 +48,12 @@ pub struct CircuitLabState {
     pub selected_wire: Option<u64>,
     pub pan_grid: EguiVec2,
     pub cell_px: f32,
+    pub need_fit: bool,
     pub wire_start: Option<[i32; 2]>,
     pub dragging_comp: Option<u64>,
+    pub dragging_pan: bool,
+    pub multi_touch_lock: bool,
+    pub phone_overview_open: bool,
     pub live_running: bool,
     pub sim_time: f64,
     pub telemetry: CircuitEvalTelemetry,
@@ -68,8 +72,12 @@ impl Default for CircuitLabState {
             selected_wire: None,
             pan_grid: EguiVec2::ZERO,
             cell_px: 34.0,
+            need_fit: true,
             wire_start: None,
             dragging_comp: None,
+            dragging_pan: false,
+            multi_touch_lock: false,
+            phone_overview_open: false,
             live_running: true,
             sim_time: 0.0,
             telemetry,
@@ -84,6 +92,9 @@ impl CircuitLabState {
         self.selected_comp = None;
         self.selected_wire = None;
         self.wire_start = None;
+        self.dragging_comp = None;
+        self.dragging_pan = false;
+        self.need_fit = true;
         self.recompute(1.0 / 60.0);
     }
 
@@ -93,7 +104,48 @@ impl CircuitLabState {
         self.selected_comp = None;
         self.selected_wire = None;
         self.wire_start = None;
+        self.dragging_comp = None;
+        self.dragging_pan = false;
+        self.need_fit = true;
         self.recompute(1.0 / 60.0);
+    }
+
+    /// Centers and scales the schematic viewport to fit all components and wires cleanly.
+    pub fn fit_view(&mut self, view_size: EguiVec2) {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for c in &self.schematic.components {
+            min_x = min_x.min(c.gx as f32);
+            max_x = max_x.max(c.gx as f32);
+            min_y = min_y.min(c.gy as f32);
+            max_y = max_y.max(c.gy as f32);
+            for p in c.pins() {
+                min_x = min_x.min(p[0] as f32);
+                max_x = max_x.max(p[0] as f32);
+                min_y = min_y.min(p[1] as f32);
+                max_y = max_y.max(p[1] as f32);
+            }
+        }
+        for w in &self.schematic.wires {
+            min_x = min_x.min(w.ax as f32).min(w.bx as f32);
+            max_x = max_x.max(w.ax as f32).max(w.bx as f32);
+            min_y = min_y.min(w.ay as f32).min(w.by as f32);
+            max_y = max_y.max(w.ay as f32).max(w.by as f32);
+        }
+        if !min_x.is_finite() {
+            self.pan_grid = EguiVec2::ZERO;
+            self.cell_px = 34.0;
+            return;
+        }
+        self.pan_grid = EguiVec2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
+        let span_x = (max_x - min_x + 4.5).max(6.0);
+        let span_y = (max_y - min_y + 4.5).max(5.0);
+        let px = (view_size.x / span_x).min(view_size.y / span_y);
+        if px.is_finite() && px > 0.0 {
+            self.cell_px = px.clamp(20.0, 44.0);
+        }
     }
 
     pub fn recompute(&mut self, dt: f64) {
@@ -141,17 +193,21 @@ impl CircuitLabState {
 
         // Header action strip for Circuit Lab.
         egui::TopBottomPanel::top("circuit_lab_bar")
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(10, 5)))
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(8, 5)))
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("⚡ Schematic Name:");
+                    if phone_mode {
+                        ui.strong("⚡");
+                    } else {
+                        ui.strong("⚡ Schematic Name:");
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.schematic.name)
-                            .desired_width(if phone_mode { 130.0 } else { 180.0 }),
+                            .desired_width(if phone_mode { 102.0 } else { 180.0 }),
                     );
 
                     egui::ComboBox::from_id_salt("circuit_tpl_combo")
-                        .width(if phone_mode { 130.0 } else { 180.0 })
+                        .width(if phone_mode { 108.0 } else { 180.0 })
                         .selected_text("Templates ▾")
                         .show_ui(ui, |ui| {
                             for &(tpl, label) in CircuitTemplate::ALL {
@@ -164,7 +220,8 @@ impl CircuitLabState {
                     let live_lbl = if self.live_running { "● Live" } else { "⏸ Paused" };
                     ui.toggle_value(&mut self.live_running, live_lbl);
 
-                    if ui.button("↻ Rotate (R)").clicked() {
+                    let rot_lbl = if phone_mode { "↻" } else { "↻ Rotate (R)" };
+                    if ui.button(rot_lbl).clicked() {
                         if let Some(cid) = self.selected_comp {
                             if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == cid) {
                                 c.rot = (c.rot + 1) % 4;
@@ -174,18 +231,29 @@ impl CircuitLabState {
                         }
                     }
 
+                    if phone_mode {
+                        let ov_active = self.phone_overview_open && self.selected_comp.is_none();
+                        if ui.selectable_label(ov_active, "Box I/O").clicked() {
+                            self.phone_overview_open = !self.phone_overview_open;
+                            if self.phone_overview_open {
+                                self.selected_comp = None;
+                            }
+                        }
+                    }
+
                     ui.monospace(format!(
-                        "IN: {}  OUT: {}  P={:.1}W",
+                        "IN:{} OUT:{} {:.1}W",
                         self.schematic.workspace_input_ports().len(),
                         self.schematic.workspace_output_ports().len(),
                         self.telemetry.total_power_w
                     ));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn_lbl = if self.linked_module_id.is_some() {
-                            "↻ Update Box in Physics"
-                        } else {
-                            "📥 Import Box to Physics"
+                        let btn_lbl = match (phone_mode, self.linked_module_id.is_some()) {
+                            (true, true) => "↻ Update Box",
+                            (true, false) => "📥 Import Box",
+                            (false, true) => "↻ Update Box in Physics",
+                            (false, false) => "📥 Import Box to Physics",
                         };
                         if ui
                             .add(
@@ -198,7 +266,10 @@ impl CircuitLabState {
                         {
                             action = CircuitLabAction::ImportToWorkspace;
                         }
-                        if ui.button("← Physics Tab").clicked() {
+                        if ui
+                            .button(if phone_mode { "← Sim" } else { "← Physics Tab" })
+                            .clicked()
+                        {
                             action = CircuitLabAction::BackToPhysics;
                         }
                     });
@@ -229,12 +300,26 @@ impl CircuitLabState {
                 });
         }
 
-        // Right inspector panel for selected component or summary (collapsed cleanly on phone unless selected).
-        if !phone_mode || self.selected_comp.is_some() {
+        // Right inspector panel for selected component or summary (bottom sheet on phone when selected or Box I/O toggled).
+        if !phone_mode || self.selected_comp.is_some() || self.phone_overview_open {
             if phone_mode {
                 egui::TopBottomPanel::bottom("circuit_inspector_phone")
-                    .max_height(190.0)
+                    .max_height(210.0)
                     .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(if self.selected_comp.is_some() {
+                                "Component Properties"
+                            } else {
+                                "Box Terminals & Overview"
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕ Done").clicked() {
+                                    self.selected_comp = None;
+                                    self.phone_overview_open = false;
+                                }
+                            });
+                        });
+                        ui.separator();
                         egui::ScrollArea::vertical().show(ui, |ui| self.ui_inspector(ui));
                     });
             } else {
@@ -251,7 +336,7 @@ impl CircuitLabState {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                self.ui_schematic_canvas(ui, theme);
+                self.ui_schematic_canvas(ui, theme, phone_mode);
             });
 
         action
@@ -484,8 +569,12 @@ impl CircuitLabState {
         [gx, gy]
     }
 
-    fn ui_schematic_canvas(&mut self, ui: &mut egui::Ui, theme: StudioTheme) {
+    fn ui_schematic_canvas(&mut self, ui: &mut egui::Ui, theme: StudioTheme, phone_mode: bool) {
         let avail = ui.available_rect_before_wrap();
+        if self.need_fit {
+            self.fit_view(avail.size());
+            self.need_fit = false;
+        }
         let resp = ui.allocate_rect(avail, Sense::click_and_drag());
         let painter = ui.painter_at(avail);
 
@@ -506,17 +595,80 @@ impl CircuitLabState {
         };
         painter.rect_filled(avail, 0.0, bg);
 
-        // Zoom + middle/right pan.
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.1 {
-                self.cell_px = (self.cell_px * (1.0 + scroll * 0.0018)).clamp(18.0, 62.0);
+        // Floating zoom/fit pill (rendered first in Foreground so touches on it don't place parts).
+        let pill_bg = if theme.is_dark() {
+            Color32::from_rgba_unmultiplied(15, 22, 33, 215)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225)
+        };
+        let zoom_pill = egui::Area::new(egui::Id::new("circuit_zoom_pill"))
+            .fixed_pos(Pos2::new((avail.max.x - 104.0).max(avail.min.x + 8.0), avail.min.y + 8.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(pill_bg)
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    ))
+                    .inner_margin(Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui.small_button("−").clicked() {
+                                self.cell_px = (self.cell_px * 0.85).clamp(18.0, 62.0);
+                            }
+                            if ui.small_button("Fit").clicked() {
+                                self.fit_view(avail.size());
+                            }
+                            if ui.small_button("+").clicked() {
+                                self.cell_px = (self.cell_px * 1.18).clamp(18.0, 62.0);
+                            }
+                        });
+                    });
+            });
+        let zoom_rect = zoom_pill.response.rect;
+
+        // Touch pinch-to-zoom + two-finger pan; desktop wheel + middle/right pan; single-finger Select bg pan.
+        let multi_touch = ui.input(|i| i.multi_touch()).filter(|mt| mt.num_touches >= 2);
+        if let Some(mt) = multi_touch {
+            self.dragging_comp = None;
+            self.dragging_pan = false;
+            self.wire_start = None;
+            self.multi_touch_lock = true;
+            if avail.contains(mt.center_pos) {
+                let old_cell = self.cell_px;
+                let new_cell = (old_cell * mt.zoom_delta).clamp(18.0, 62.0);
+                let c = avail.center();
+                let world_x = (mt.center_pos.x - c.x) / old_cell + self.pan_grid.x;
+                let world_y = (mt.center_pos.y - c.y) / old_cell + self.pan_grid.y;
+                self.cell_px = new_cell;
+                self.pan_grid.x =
+                    world_x - (mt.center_pos.x + mt.translation_delta.x - c.x) / new_cell;
+                self.pan_grid.y =
+                    world_y - (mt.center_pos.y + mt.translation_delta.y - c.y) / new_cell;
             }
-        }
-        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
-            let d = resp.drag_delta();
-            self.pan_grid.x -= d.x / self.cell_px;
-            self.pan_grid.y -= d.y / self.cell_px;
+        } else if self.multi_touch_lock {
+            self.dragging_comp = None;
+            self.dragging_pan = false;
+            if !ui.input(|i| i.any_touches() || i.pointer.any_down()) {
+                self.multi_touch_lock = false;
+            }
+        } else {
+            if resp.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll.abs() > 0.1 {
+                    self.cell_px = (self.cell_px * (1.0 + scroll * 0.0018)).clamp(18.0, 62.0);
+                }
+            }
+            if resp.dragged_by(egui::PointerButton::Secondary)
+                || resp.dragged_by(egui::PointerButton::Middle)
+            {
+                let d = resp.drag_delta();
+                self.pan_grid.x -= d.x / self.cell_px;
+                self.pan_grid.y -= d.y / self.cell_px;
+            }
         }
 
         // Grid dots/lines.
@@ -539,88 +691,103 @@ impl CircuitLabState {
             );
         }
 
-        let hover_grid = resp
-            .hover_pos()
-            .or_else(|| resp.interact_pointer_pos())
+        let hover_grid = (resp.hovered() || resp.is_pointer_button_down_on() || resp.dragged())
+            .then(|| resp.hover_pos().or_else(|| resp.interact_pointer_pos()))
+            .flatten()
+            .filter(|p| !zoom_rect.contains(*p))
             .map(|p| self.screen_to_grid(avail, p));
 
-        // Handle clicks / drags on schematic.
-        if let Some(pointer_pos) = resp.interact_pointer_pos() {
-            let g = self.screen_to_grid(avail, pointer_pos);
-            if resp.clicked_by(egui::PointerButton::Primary) {
-                match self.tool {
-                    LabTool::Place(idx) => {
-                        let (_, kind) = CircuitCompKind::default_for_palette(idx);
-                        let id = self.schematic.add_component(kind, g[0], g[1], self.place_rot);
-                        self.selected_comp = Some(id);
-                        self.selected_wire = None;
+        let wire_tol = if phone_mode { 16.0 } else { 9.0 };
+
+        // Handle clicks / drags on schematic when not pinching.
+        if !self.multi_touch_lock {
+            if let Some(pointer_pos) = resp.interact_pointer_pos().filter(|p| !zoom_rect.contains(*p)) {
+                let g = self.screen_to_grid(avail, pointer_pos);
+                if resp.clicked_by(egui::PointerButton::Primary) {
+                    match self.tool {
+                        LabTool::Place(idx) => {
+                            let (_, kind) = CircuitCompKind::default_for_palette(idx);
+                            let id = self.schematic.add_component(kind, g[0], g[1], self.place_rot);
+                            self.selected_comp = Some(id);
+                            self.selected_wire = None;
+                        }
+                        LabTool::Wire => {
+                            if let Some(start) = self.wire_start.take() {
+                                if start != g {
+                                    self.schematic.add_manhattan_wire(start[0], start[1], g[0], g[1]);
+                                }
+                            } else {
+                                self.wire_start = Some(g);
+                            }
+                        }
+                        LabTool::Erase => {
+                            if let Some(cid) = self.hit_component(g) {
+                                self.schematic.components.retain(|c| c.id != cid);
+                                if self.selected_comp == Some(cid) {
+                                    self.selected_comp = None;
+                                }
+                            } else if let Some(wid) = self.hit_wire(avail, pointer_pos, wire_tol) {
+                                self.schematic.wires.retain(|w| w.id != wid);
+                            }
+                        }
+                        LabTool::Select => {
+                            if let Some(cid) = self.hit_component(g) {
+                                self.selected_comp = Some(cid);
+                                self.selected_wire = None;
+                                if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == cid) {
+                                    if let CircuitCompKind::Switch { closed } = &mut c.kind {
+                                        *closed = !*closed;
+                                    }
+                                }
+                            } else if let Some(wid) = self.hit_wire(avail, pointer_pos, wire_tol) {
+                                self.selected_wire = Some(wid);
+                                self.selected_comp = None;
+                            } else {
+                                self.selected_comp = None;
+                                self.selected_wire = None;
+                            }
+                        }
                     }
-                    LabTool::Wire => {
+                } else if resp.drag_started_by(egui::PointerButton::Primary) {
+                    match self.tool {
+                        LabTool::Select => {
+                            if let Some(cid) = self.hit_component(g) {
+                                self.selected_comp = Some(cid);
+                                self.dragging_comp = Some(cid);
+                                self.dragging_pan = false;
+                            } else {
+                                // Dragging empty grid pans cleanly on touchscreens & trackpads.
+                                self.dragging_comp = None;
+                                self.dragging_pan = true;
+                            }
+                        }
+                        LabTool::Wire => {
+                            self.wire_start = Some(g);
+                        }
+                        _ => {}
+                    }
+                } else if resp.dragged_by(egui::PointerButton::Primary) && self.tool == LabTool::Select {
+                    if let Some(cid) = self.dragging_comp {
+                        if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == cid) {
+                            c.gx = g[0];
+                            c.gy = g[1];
+                        }
+                    } else if self.dragging_pan {
+                        let d = resp.drag_delta();
+                        self.pan_grid.x -= d.x / self.cell_px;
+                        self.pan_grid.y -= d.y / self.cell_px;
+                    }
+                } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    if self.tool == LabTool::Wire {
                         if let Some(start) = self.wire_start.take() {
                             if start != g {
                                 self.schematic.add_manhattan_wire(start[0], start[1], g[0], g[1]);
                             }
-                        } else {
-                            self.wire_start = Some(g);
                         }
                     }
-                    LabTool::Erase => {
-                        if let Some(cid) = self.hit_component(g) {
-                            self.schematic.components.retain(|c| c.id != cid);
-                            if self.selected_comp == Some(cid) {
-                                self.selected_comp = None;
-                            }
-                        } else if let Some(wid) = self.hit_wire(avail, pointer_pos) {
-                            self.schematic.wires.retain(|w| w.id != wid);
-                        }
-                    }
-                    LabTool::Select => {
-                        if let Some(cid) = self.hit_component(g) {
-                            self.selected_comp = Some(cid);
-                            self.selected_wire = None;
-                            if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == cid) {
-                                if let CircuitCompKind::Switch { closed } = &mut c.kind {
-                                    *closed = !*closed;
-                                }
-                            }
-                        } else if let Some(wid) = self.hit_wire(avail, pointer_pos) {
-                            self.selected_wire = Some(wid);
-                            self.selected_comp = None;
-                        } else {
-                            self.selected_comp = None;
-                            self.selected_wire = None;
-                        }
-                    }
+                    self.dragging_comp = None;
+                    self.dragging_pan = false;
                 }
-            } else if resp.drag_started_by(egui::PointerButton::Primary) {
-                match self.tool {
-                    LabTool::Select => {
-                        if let Some(cid) = self.hit_component(g) {
-                            self.selected_comp = Some(cid);
-                            self.dragging_comp = Some(cid);
-                        }
-                    }
-                    LabTool::Wire => {
-                        self.wire_start = Some(g);
-                    }
-                    _ => {}
-                }
-            } else if resp.dragged_by(egui::PointerButton::Primary) && self.tool == LabTool::Select {
-                if let Some(cid) = self.dragging_comp {
-                    if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == cid) {
-                        c.gx = g[0];
-                        c.gy = g[1];
-                    }
-                }
-            } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
-                if self.tool == LabTool::Wire {
-                    if let Some(start) = self.wire_start.take() {
-                        if start != g {
-                            self.schematic.add_manhattan_wire(start[0], start[1], g[0], g[1]);
-                        }
-                    }
-                }
-                self.dragging_comp = None;
             }
         }
 
@@ -716,7 +883,7 @@ impl CircuitLabState {
         })
     }
 
-    fn hit_wire(&self, rect: Rect, pointer: Pos2) -> Option<u64> {
+    fn hit_wire(&self, rect: Rect, pointer: Pos2, tol: f32) -> Option<u64> {
         for w in &self.schematic.wires {
             let a = self.grid_to_screen(rect, w.ax as f32, w.ay as f32);
             let b = self.grid_to_screen(rect, w.bx as f32, w.by as f32);
@@ -724,7 +891,7 @@ impl CircuitLabState {
             let len_sq = ab.length_sq().max(1.0);
             let t = ((pointer - a).dot(ab) / len_sq).clamp(0.0, 1.0);
             let closest = a + ab * t;
-            if closest.distance(pointer) <= 9.0 {
+            if closest.distance(pointer) <= tol {
                 return Some(w.id);
             }
         }
@@ -998,5 +1165,22 @@ impl CircuitLabState {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_view_frames_schematic_on_narrow_phone() {
+        let mut lab = CircuitLabState::default();
+        lab.load_template(CircuitTemplate::DualPowerBox);
+        lab.fit_view(EguiVec2::new(340.0, 420.0));
+        assert!(lab.cell_px >= 20.0 && lab.cell_px <= 44.0);
+        // Wide phone/desktop viewport should zoom in further than narrow phone viewport.
+        let phone_px = lab.cell_px;
+        lab.fit_view(EguiVec2::new(1100.0, 800.0));
+        assert!(lab.cell_px >= phone_px);
     }
 }
