@@ -133,6 +133,11 @@ pub enum Shape {
     Wheel { radius: f64, grip: f64 },
 }
 
+/// Standard cogwheel tooth-count bounds and quick presets.
+pub const MIN_COGWHEEL_TEETH: u32 = 4;
+pub const MAX_COGWHEEL_TEETH: u32 = 64;
+pub const COGWHEEL_TEETH_PRESETS: &[u32] = &[6, 8, 10, 12, 16, 20, 24, 32];
+
 /// Named tire grip presets `(label, grip_value)` from slick/drift to off-road traction.
 pub const WHEEL_GRIP_PRESETS: &[(&str, f64)] = &[
     ("Drift", 0.08),
@@ -562,14 +567,14 @@ pub fn l_shape_polygon_vertices(w: f64, h: f64, thickness: f64) -> Vec<Vec2> {
 /// Standard spur-gear total tooth height (~1.8 * module = 3.6 * radius / teeth),
 /// clamped so the root hub always stays solid.
 pub fn default_cogwheel_tooth_depth(radius: f64, teeth: u32) -> f64 {
-    let n = teeth.clamp(4, 48) as f64;
+    let n = teeth.clamp(MIN_COGWHEEL_TEETH, MAX_COGWHEEL_TEETH) as f64;
     let r = radius.max(0.15);
     (3.6 * r / n).clamp(0.06 * r, 0.42 * r)
 }
 
 /// Returns `(r_root, r_tip, n_teeth, half_base_angle, half_tip_angle)` for a cogwheel.
 pub fn cogwheel_params(radius: f64, teeth: u32, tooth_depth: f64) -> (f64, f64, usize, f64, f64) {
-    let n = teeth.clamp(4, 48) as usize;
+    let n = teeth.clamp(MIN_COGWHEEL_TEETH, MAX_COGWHEEL_TEETH) as usize;
     let r_pitch = radius.max(0.15);
     let depth = tooth_depth.clamp(0.04 * r_pitch, 0.65 * r_pitch);
     let addendum = 0.44 * depth;
@@ -642,8 +647,8 @@ pub fn cogwheel_mesh_angle(
     teeth_b: u32,
 ) -> f64 {
     let dir = (pos_b - pos_a).angle();
-    let na = teeth_a.clamp(4, 48) as f64;
-    let nb = teeth_b.clamp(4, 48) as f64;
+    let na = teeth_a.clamp(MIN_COGWHEEL_TEETH, MAX_COGWHEEL_TEETH) as f64;
+    let nb = teeth_b.clamp(MIN_COGWHEEL_TEETH, MAX_COGWHEEL_TEETH) as f64;
     let phase_a = (dir - angle_a) * na / std::f64::consts::TAU;
     dir + std::f64::consts::PI - (0.5 - phase_a) * std::f64::consts::TAU / nb
 }

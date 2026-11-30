@@ -371,7 +371,10 @@ impl McpServer {
                     .get("teeth")
                     .and_then(Value::as_u64)
                     .unwrap_or(12)
-                    .clamp(4, 48) as u32;
+                    .clamp(
+                        crate::model::MIN_COGWHEEL_TEETH as u64,
+                        crate::model::MAX_COGWHEEL_TEETH as u64,
+                    ) as u32;
                 let depth = opt_f64(args, "tooth_depth")?
                     .unwrap_or_else(|| default_cogwheel_tooth_depth(r, teeth))
                     .clamp(0.04 * r, 0.65 * r);

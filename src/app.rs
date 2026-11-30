@@ -19,7 +19,7 @@ use crate::model::{
     regular_polygon_vertices, star_polygon_vertices, wheel_friction_from_grip, Anchor,
     AppliedForce, Body, Cable, CircuitInSource, CircuitModule, ElectricDevice, ElectricDeviceKind,
     FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring,
-    WHEEL_GRIP_PRESETS,
+    COGWHEEL_TEETH_PRESETS, MAX_COGWHEEL_TEETH, MIN_COGWHEEL_TEETH, WHEEL_GRIP_PRESETS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::PRESET_FILE_EXT;
@@ -315,6 +315,7 @@ pub struct RustedPhysicsApp {
     poly_static: bool,
     cog_teeth: u32,
     cog_pin_axle: bool,
+    cog_auto_mesh_teeth: bool,
     wheel_grip: f64,
     workspace_tab: WorkspaceTab,
     circuit_lab: CircuitLabState,
@@ -353,6 +354,40 @@ pub struct RustedPhysicsApp {
     android_update: Option<crate::web::AndroidUpdateSnapshot>,
     #[cfg(target_arch = "wasm32")]
     android_update_notified_tag: Option<String>,
+}
+
+/// Shared `- [N] +` stepper for cogwheel tooth counts across desktop HUD, phone bar, and inspector.
+fn ui_cogwheel_teeth_stepper(ui: &mut egui::Ui, teeth: &mut u32) -> bool {
+    let mut changed = false;
+    if ui.small_button("−").clicked() && *teeth > MIN_COGWHEEL_TEETH {
+        *teeth -= 1;
+        changed = true;
+    }
+    changed |= ui
+        .add(
+            egui::DragValue::new(teeth)
+                .speed(0.25)
+                .range(MIN_COGWHEEL_TEETH..=MAX_COGWHEEL_TEETH),
+        )
+        .changed();
+    if ui.small_button("+").clicked() && *teeth < MAX_COGWHEEL_TEETH {
+        *teeth += 1;
+        changed = true;
+    }
+    *teeth = (*teeth).clamp(MIN_COGWHEEL_TEETH, MAX_COGWHEEL_TEETH);
+    changed
+}
+
+/// Shared preset tooth chips (`6T`, `8T`, `12T`, ...) for fast selection on desktop and touch.
+fn ui_cogwheel_teeth_presets(ui: &mut egui::Ui, teeth: &mut u32, presets: &[u32]) -> bool {
+    let mut changed = false;
+    for &n in presets {
+        if ui.selectable_label(*teeth == n, format!("{n}T")).clicked() {
+            *teeth = n;
+            changed = true;
+        }
+    }
+    changed
 }
 
 impl RustedPhysicsApp {
@@ -416,6 +451,7 @@ impl RustedPhysicsApp {
             poly_static: false,
             cog_teeth: 12,
             cog_pin_axle: true,
+            cog_auto_mesh_teeth: false,
             wheel_grip: 1.0,
             workspace_tab: WorkspaceTab::Physics,
             circuit_lab: CircuitLabState::default(),
@@ -910,7 +946,7 @@ impl RustedPhysicsApp {
     }
 
     fn resolve_cogwheel_draft(&self, center: Vec2, raw_r: f64) -> (f64, u32, f64, f64, bool) {
-        let teeth = self.cog_teeth.clamp(4, 48);
+        let teeth = self.cog_teeth.clamp(MIN_COGWHEEL_TEETH, MAX_COGWHEEL_TEETH);
         let mut r = raw_r.max(0.35);
         let mut out_teeth = teeth;
         let mut depth = default_cogwheel_tooth_depth(r, out_teeth);
@@ -933,12 +969,18 @@ impl RustedPhysicsApp {
                 let err = (target_r - r).abs();
                 let tol = (0.35 * rb).clamp(0.18, 0.55);
                 if err < tol && err < best_err {
-                    let matched_teeth = ((target_r / rb) * tb as f64).round().clamp(4.0, 48.0) as u32;
-                    let r_exact = rb * (matched_teeth as f64 / tb as f64);
-                    if (r_exact - target_r).abs() <= 0.35 * db {
+                    let cand_teeth = if self.cog_auto_mesh_teeth {
+                        ((target_r / rb) * tb as f64)
+                            .round()
+                            .clamp(MIN_COGWHEEL_TEETH as f64, MAX_COGWHEEL_TEETH as f64) as u32
+                    } else {
+                        teeth
+                    };
+                    let r_exact = rb * (cand_teeth as f64 / tb.max(1) as f64);
+                    if (r_exact - target_r).abs() <= 0.45 * db {
                         best_err = err;
-                        r = r_exact;
-                        out_teeth = matched_teeth;
+                        r = r_exact.max(0.35);
+                        out_teeth = cand_teeth;
                         depth = db.clamp(0.04 * r, 0.65 * r);
                         angle = cogwheel_mesh_angle(b.pos, b.angle, tb, center, out_teeth);
                         meshed = true;
@@ -1797,16 +1839,13 @@ impl RustedPhysicsApp {
                                 }
                                 if matches!(self.tool, Tool::Cogwheel) {
                                     ui.label(RichText::new("Teeth:").weak().size(11.5));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.cog_teeth)
-                                            .speed(0.2)
-                                            .range(4..=48),
+                                    ui_cogwheel_teeth_stepper(ui, &mut self.cog_teeth);
+                                    ui_cogwheel_teeth_presets(
+                                        ui,
+                                        &mut self.cog_teeth,
+                                        &[6, 8, 10, 12, 16, 20, 24],
                                     );
-                                    for n in [8u32, 12, 16] {
-                                        if ui.selectable_label(self.cog_teeth == n, format!("{n}T")).clicked() {
-                                            self.cog_teeth = n;
-                                        }
-                                    }
+                                    ui.checkbox(&mut self.cog_auto_mesh_teeth, "Auto T");
                                     ui.checkbox(&mut self.cog_pin_axle, "Pin axle");
                                     ui.separator();
                                 }
@@ -2516,14 +2555,24 @@ impl RustedPhysicsApp {
                                     }
                                     ui.end_row();
                                     ui.label("Teeth");
+                                    ui.horizontal(|ui| {
+                                        if ui_cogwheel_teeth_stepper(ui, teeth) {
+                                            *tooth_depth =
+                                                default_cogwheel_tooth_depth(*radius, *teeth);
+                                            edited = true;
+                                            shape_resized = true;
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("Teeth Slider");
                                     if ui
-                                        .add(
-                                            egui::DragValue::new(teeth)
-                                                .speed(0.2)
-                                                .range(4..=48),
-                                        )
+                                        .add(egui::Slider::new(
+                                            teeth,
+                                            MIN_COGWHEEL_TEETH..=MAX_COGWHEEL_TEETH,
+                                        ))
                                         .changed()
                                     {
+                                        *tooth_depth = default_cogwheel_tooth_depth(*radius, *teeth);
                                         edited = true;
                                         shape_resized = true;
                                     }
@@ -2599,6 +2648,21 @@ impl RustedPhysicsApp {
                                     b.set_wheel_grip(g);
                                     edited = true;
                                 }
+                            }
+                        });
+                    }
+                    if let Shape::Cogwheel {
+                        radius,
+                        teeth,
+                        tooth_depth,
+                    } = &mut b.shape
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Teeth:").weak().size(11.0));
+                            if ui_cogwheel_teeth_presets(ui, teeth, COGWHEEL_TEETH_PRESETS) {
+                                *tooth_depth = default_cogwheel_tooth_depth(*radius, *teeth);
+                                edited = true;
+                                shape_resized = true;
                             }
                         });
                     }
@@ -4482,17 +4546,15 @@ impl RustedPhysicsApp {
                                 }
                                 if matches!(self.tool, Tool::Cogwheel) {
                                     ui.label(RichText::new("Teeth:").weak().size(11.0));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.cog_teeth)
-                                            .speed(0.2)
-                                            .range(4..=48),
+                                    ui_cogwheel_teeth_stepper(ui, &mut self.cog_teeth);
+                                    ui_cogwheel_teeth_presets(
+                                        ui,
+                                        &mut self.cog_teeth,
+                                        COGWHEEL_TEETH_PRESETS,
                                     );
-                                    for n in [8u32, 10, 12, 16, 20] {
-                                        if ui.selectable_label(self.cog_teeth == n, format!("{n}T")).clicked() {
-                                            self.cog_teeth = n;
-                                        }
-                                    }
                                     ui.separator();
+                                    ui.checkbox(&mut self.cog_auto_mesh_teeth, "Auto-fit T")
+                                        .on_hover_text("Automatically change tooth count to match neighbor gear spacing");
                                     ui.checkbox(&mut self.cog_pin_axle, "Pin axle")
                                         .on_hover_text("Automatically attach a fixed center axle pin joint");
                                     ui.separator();
@@ -4685,6 +4747,40 @@ impl RustedPhysicsApp {
                                 self.commit_edit();
                                 close_menu = true;
                             }
+                        }
+                    }
+                    if let Some(Shape::Cogwheel { teeth, .. }) =
+                        self.scene.body(body_id).map(|b| b.shape.clone())
+                    {
+                        let mut new_teeth = teeth;
+                        let mut teeth_edited = false;
+                        ui.separator();
+                        ui.label(RichText::new("Set Teeth").weak().size(11.0));
+                        ui.horizontal(|ui| {
+                            teeth_edited |= ui_cogwheel_teeth_stepper(ui, &mut new_teeth);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            teeth_edited |=
+                                ui_cogwheel_teeth_presets(ui, &mut new_teeth, &[8, 12, 16, 20, 24]);
+                        });
+                        if teeth_edited {
+                            self.push_undo();
+                            if let Some(b) = self.scene.body_mut(body_id) {
+                                let rho = b.density();
+                                if let Shape::Cogwheel {
+                                    radius,
+                                    ref mut teeth,
+                                    ref mut tooth_depth,
+                                } = b.shape
+                                {
+                                    *teeth = new_teeth.clamp(MIN_COGWHEEL_TEETH, MAX_COGWHEEL_TEETH);
+                                    *tooth_depth = default_cogwheel_tooth_depth(radius, *teeth);
+                                }
+                                if !b.is_static && b.lock_density {
+                                    b.set_density(rho);
+                                }
+                            }
+                            self.commit_edit();
                         }
                     }
                     ui.separator();
@@ -6803,6 +6899,7 @@ mod tests {
             poly_static: false,
             cog_teeth: 12,
             cog_pin_axle: true,
+            cog_auto_mesh_teeth: false,
             wheel_grip: 1.0,
             workspace_tab: WorkspaceTab::Physics,
             circuit_lab: CircuitLabState::default(),
@@ -7023,5 +7120,36 @@ mod tests {
         app.scene.electric_devices.push(lamp);
         app.commit_edit();
         assert!(app.telemetry.electric_devices[&lid].power > 1.0);
+    }
+
+    #[test]
+    fn cogwheel_draft_honors_selected_teeth_count_and_supports_64_teeth() {
+        let mut app = new_test_app();
+        app.scene = build_preset(PresetId::BlankCanvas);
+        let rb = 1.0;
+        let tb = 10;
+        let g1 = Body::new(
+            1,
+            "G1",
+            Shape::Cogwheel {
+                radius: rb,
+                teeth: tb,
+                tooth_depth: default_cogwheel_tooth_depth(rb, tb),
+            },
+            Vec2::ZERO,
+        );
+        app.scene.bodies.push(g1);
+
+        // With auto-fit off, setting cog_teeth = 16 must keep 16 teeth near an existing 10T gear.
+        app.cog_auto_mesh_teeth = false;
+        app.cog_teeth = 16;
+        let (_, out_teeth, _, _, _) = app.resolve_cogwheel_draft(Vec2::new(2.58, 0.0), 1.58);
+        assert_eq!(out_teeth, 16);
+
+        // Verify upper tooth bound (64T) builds a valid closed outline and convex decomposition.
+        app.cog_teeth = MAX_COGWHEEL_TEETH;
+        let (r64, t64, d64, _, _) = app.resolve_cogwheel_draft(Vec2::new(10.0, 0.0), 2.0);
+        assert_eq!(t64, 64);
+        assert_eq!(cogwheel_outline_vertices(r64, t64, d64).len(), 64 * 4);
     }
 }
