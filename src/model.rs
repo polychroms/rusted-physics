@@ -1836,6 +1836,46 @@ impl Scene {
         self.belts.iter_mut().find(|b| b.id == id)
     }
 
+    /// Makes a `Shape::Pulley` rotatable around a center axle `PinJoint` so motors and belts can drive it.
+    /// Reuses an existing center axle pin if present and returns its pin ID.
+    pub fn ensure_pulley_rotatable(&mut self, pulley_id: u64) -> Option<u64> {
+        let center = {
+            let b = self.body_mut(pulley_id)?;
+            if !matches!(b.shape, Shape::Pulley { .. }) {
+                return None;
+            }
+            if b.is_static || b.lock_rotation {
+                b.is_static = false;
+                b.lock_rotation = false;
+                if b.mass < 0.5 {
+                    b.mass = 2.0;
+                }
+            }
+            b.pos
+        };
+        if let Some(existing) = self.pins.iter().rev().find(|p| {
+            matches!(
+                (p.a, p.b),
+                (Anchor::Body { body_id: id, local }, _)
+                    | (_, Anchor::Body { body_id: id, local })
+                    if id == pulley_id && local.length() < 0.25
+            )
+        }) {
+            return Some(existing.id);
+        }
+        let pid = self.alloc_id();
+        self.pins.push(PinJoint::new(
+            pid,
+            format!("Axle {}", self.pins.len() + 1),
+            Anchor::Body {
+                body_id: pulley_id,
+                local: Vec2::ZERO,
+            },
+            Anchor::World(center),
+        ));
+        Some(pid)
+    }
+
     pub fn anchor_world(&self, anchor: Anchor) -> Option<Vec2> {
         match anchor {
             Anchor::World(p) => Some(p),
@@ -2037,6 +2077,8 @@ pub struct SimTelemetry {
     pub body_history: HashMap<u64, VecDeque<HistorySample>>,
     pub cable_history: HashMap<u64, VecDeque<(f64, f64)>>,
     pub spring_history: HashMap<u64, VecDeque<(f64, f64)>>,
+    /// Per-span rest lengths for cables routed over driven rotatable traction pulleys.
+    pub cable_span_lengths: HashMap<u64, Vec<f64>>,
 }
 
 impl SimTelemetry {
@@ -2051,6 +2093,7 @@ impl SimTelemetry {
         self.body_history.clear();
         self.cable_history.clear();
         self.spring_history.clear();
+        self.cable_span_lengths.clear();
     }
 
     pub fn record_history(&mut self, scene: &Scene) {

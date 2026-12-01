@@ -1181,10 +1181,18 @@ fn draw_body(
             let radius = *radius;
             let center = cam.world_to_screen(body.pos, rect);
             let r_px = (radius * cam.ppm) as f32;
+            let is_driven = !body.is_static && !body.lock_rotation;
             let rim_fill = if body.is_static {
                 Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 155)
+            } else if is_driven {
+                Color32::from_rgba_unmultiplied(56, 130, 175, 185)
             } else {
                 Color32::from_rgba_unmultiplied(212, 148, 48, 195)
+            };
+            let spin = if is_driven {
+                body.angle
+            } else {
+                body.pulley_spin
             };
             painter.circle(center, r_px, rim_fill, border);
             painter.circle_stroke(
@@ -1193,7 +1201,7 @@ fn draw_body(
                 Stroke::new(1.1_f32, pal.ink_muted),
             );
             for k in 0..4 {
-                let a = body.pulley_spin + (k as f64) * std::f64::consts::FRAC_PI_2;
+                let a = spin + (k as f64) * std::f64::consts::FRAC_PI_2;
                 let p = cam.world_to_screen(body.pos + Vec2::from_angle(a) * (radius * 0.75), rect);
                 painter.line_segment([center, p], Stroke::new(1.4_f32, pal.ink));
             }
@@ -1203,7 +1211,7 @@ fn draw_body(
                 pal.bg,
                 Stroke::new(1.8_f32, pal.ink),
             );
-            if body.is_static {
+            if body.is_static || is_driven {
                 painter.circle_filled(center, 2.2_f32, pal.ink);
             }
         }

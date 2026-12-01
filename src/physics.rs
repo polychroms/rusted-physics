@@ -14,8 +14,11 @@ use std::collections::{HashMap, HashSet};
 pub struct PulleyContactGrad {
     pub body_idx: usize,
     pub grad_center: Vec2,
+    pub in_dir: Vec2,
+    pub out_dir: Vec2,
     pub side: f64,
     pub radius: f64,
+    pub arc_length: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +27,7 @@ pub struct CableGeometry {
     pub grad_a: Vec2,
     pub grad_b: Vec2,
     pub pulley_grads: Vec<PulleyContactGrad>,
+    pub seg_lengths: Vec<f64>,
     pub path_points: Vec<Vec2>,
 }
 
@@ -210,6 +214,7 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
             grad_a: dir,
             grad_b: -dir,
             pulley_grads: Vec::new(),
+            seg_lengths: vec![len],
             path_points: vec![p_a, p_b],
         });
     }
@@ -249,6 +254,7 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
             grad_a: dir,
             grad_b: -dir,
             pulley_grads: Vec::new(),
+            seg_lengths: vec![len],
             path_points: vec![p_a, p_b],
         });
     }
@@ -342,6 +348,9 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
 
     let mut pulley_in_dir = vec![Vec2::ZERO; m];
     let mut pulley_out_dir = vec![Vec2::ZERO; m];
+    let mut pulley_arc_lens = vec![0.0; m];
+    let mut seg_lengths = vec![0.0; m + 1];
+    seg_lengths[0] = len_first;
     pulley_in_dir[0] = grad_a;
 
     for k in 0..m {
@@ -366,7 +375,9 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
         } else {
             raw_arc
         };
-        total_length += pk.radius * arc_angle;
+        let arc_len = pk.radius * arc_angle;
+        pulley_arc_lens[k] = arc_len;
+        total_length += arc_len;
 
         if arc_angle > 1e-4 {
             let arc_steps = ((arc_angle / 0.25).ceil() as usize).clamp(2, 24);
@@ -385,6 +396,7 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
             let t_in_next = p_next.center + r_in[k + 1] * p_next.radius;
             let seg = t_in_next - t_out;
             let seg_len = seg.length();
+            seg_lengths[k + 1] = seg_len;
             total_length += seg_len;
             let seg_dir = if seg_len > 1e-12 {
                 seg / seg_len
@@ -399,6 +411,7 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
     let tm_out = plist[m - 1].center + r_out[m - 1] * plist[m - 1].radius;
     let seg_last = p_b - tm_out;
     let len_last = if b_inside { 0.0 } else { seg_last.length() };
+    seg_lengths[m] = len_last;
     total_length += len_last;
     let grad_b = if !b_inside && len_last > 1e-5 {
         seg_last / len_last
@@ -412,8 +425,11 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
         .map(|k| PulleyContactGrad {
             body_idx: plist[k].body_idx,
             grad_center: -(pulley_in_dir[k] + pulley_out_dir[k]),
+            in_dir: pulley_in_dir[k],
+            out_dir: pulley_out_dir[k],
             side: plist[k].side,
             radius: plist[k].radius,
+            arc_length: pulley_arc_lens[k],
         })
         .collect();
 
@@ -422,6 +438,7 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
         grad_a,
         grad_b,
         pulley_grads,
+        seg_lengths,
         path_points,
     })
 }
@@ -796,6 +813,7 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     telemetry.bodies.clear();
     telemetry.springs.clear();
     telemetry.cables.clear();
+    telemetry.cable_span_lengths.clear();
     telemetry.belts.clear();
     telemetry.rods.clear();
     telemetry.pins.clear();
@@ -1114,6 +1132,267 @@ fn apply_cable_pos_correction(
     dlambda
 }
 
+/// Returns `(body_idx, pulley_radius)` if `anchor` attaches directly to a rotatable `Shape::Pulley` winch drum.
+#[inline]
+fn cable_winch_end(
+    bodies: &[Body],
+    id_map: &HashMap<u64, usize>,
+    anchor: Anchor,
+) -> Option<(usize, f64)> {
+    let Anchor::Body { body_id, .. } = anchor else {
+        return None;
+    };
+    let &idx = id_map.get(&body_id)?;
+    let b = &bodies[idx];
+    if b.inv_inertia() <= 1e-12 {
+        return None;
+    }
+    match b.shape {
+        Shape::Pulley { radius } => Some((idx, radius.max(0.05))),
+        _ => None,
+    }
+}
+
+#[inline]
+fn cable_is_driven(bodies: &[Body], id_map: &HashMap<u64, usize>, cable: &Cable) -> bool {
+    if cable_winch_end(bodies, id_map, cable.a).is_some()
+        || cable_winch_end(bodies, id_map, cable.b).is_some()
+    {
+        return true;
+    }
+    cable.pulleys.iter().any(|pw| {
+        pw.wrapped
+            && id_map
+                .get(&pw.body_id)
+                .is_some_and(|&idx| bodies[idx].inv_inertia() > 1e-12)
+    })
+}
+
+fn cable_span_geom_lengths(geom: &CableGeometry, driven: &[usize]) -> Vec<f64> {
+    if driven.is_empty() {
+        return vec![geom.length];
+    }
+    let m = geom.pulley_grads.len();
+    let mut out = Vec::with_capacity(driven.len() + 1);
+
+    // Span 0: anchor_a -> midpoint of driven[0].
+    let d0 = driven[0];
+    let mut l0 = geom.seg_lengths[0];
+    for i in 0..d0 {
+        l0 += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
+    }
+    l0 += 0.5 * geom.pulley_grads[d0].arc_length;
+    out.push(l0);
+
+    // Interior spans: midpoint of driven[j-1] -> midpoint of driven[j].
+    for j in 1..driven.len() {
+        let prev_d = driven[j - 1];
+        let next_d = driven[j];
+        let mut lj = 0.5 * geom.pulley_grads[prev_d].arc_length + geom.seg_lengths[prev_d + 1];
+        for i in (prev_d + 1)..next_d {
+            lj += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
+        }
+        lj += 0.5 * geom.pulley_grads[next_d].arc_length;
+        out.push(lj);
+    }
+
+    // Final span: midpoint of driven[last] -> anchor_b.
+    let d_last = *driven.last().unwrap();
+    let mut lr = 0.5 * geom.pulley_grads[d_last].arc_length + geom.seg_lengths[d_last + 1];
+    for i in (d_last + 1)..m {
+        lr += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
+    }
+    out.push(lr);
+    out
+}
+
+fn sync_cable_span_lengths(spans: &mut Vec<f64>, geom_spans: &[f64], total_length: f64) {
+    let sum_stored: f64 = spans.iter().sum();
+    if spans.len() != geom_spans.len() || (sum_stored - total_length).abs() > 1e-3 {
+        let geom_sum: f64 = geom_spans.iter().sum();
+        if geom_sum > 1e-6 {
+            if total_length >= geom_sum {
+                let extra = (total_length - geom_sum) / geom_spans.len() as f64;
+                *spans = geom_spans.iter().map(|&g| g + extra).collect();
+            } else {
+                let scale = total_length / geom_sum;
+                *spans = geom_spans.iter().map(|&g| g * scale).collect();
+            }
+        } else {
+            let each = total_length / geom_spans.len().max(1) as f64;
+            *spans = vec![each; geom_spans.len()];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_driven_cable_spans(
+    bodies: &mut [Body],
+    id_map: &HashMap<u64, usize>,
+    prev_angle: &[f64],
+    cable: &Cable,
+    geom: &CableGeometry,
+    winch_a: Option<(usize, f64)>,
+    winch_b: Option<(usize, f64)>,
+    driven: &[usize],
+    span_rest_lengths: &[f64],
+    sub_span_lambda: &mut [f64],
+    sum_tension: &mut [Vec2],
+    inv_h2: f64,
+) {
+    let Some((idx_a, pa)) = anchor_world_and_idx(bodies, id_map, cable.a) else {
+        return;
+    };
+    let Some((idx_b, pb)) = anchor_world_and_idx(bodies, id_map, cable.b) else {
+        return;
+    };
+    let geom_spans = cable_span_geom_lengths(geom, driven);
+    let n_spans = driven.len() + 1;
+    if span_rest_lengths.len() != n_spans || sub_span_lambda.len() != n_spans {
+        return;
+    }
+
+    for j in 0..n_spans {
+        let mut rot = [(0usize, 0.0f64); 2];
+        let mut rot_len = 0usize;
+        if j == 0 {
+            if let Some((wi, wr)) = winch_a {
+                rot[rot_len] = (wi, wr);
+                rot_len += 1;
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j - 1]];
+            rot[rot_len] = (pg.body_idx, -pg.side * pg.radius);
+            rot_len += 1;
+        }
+        if j < driven.len() {
+            let pg = &geom.pulley_grads[driven[j]];
+            rot[rot_len] = (pg.body_idx, pg.side * pg.radius);
+            rot_len += 1;
+        } else if let Some((wi, wr)) = winch_b {
+            rot[rot_len] = (wi, wr);
+            rot_len += 1;
+        }
+
+        let mut c_val = geom_spans[j] - span_rest_lengths[j];
+        for &(b_idx, coeff) in &rot[..rot_len] {
+            c_val += coeff * (bodies[b_idx].angle - prev_angle[b_idx]);
+        }
+        if c_val <= 1e-12 {
+            continue;
+        }
+
+        let mut w_sum = 0.0;
+        if j == 0 {
+            if let Some(ia) = idx_a {
+                w_sum += if winch_a.is_some() {
+                    bodies[ia].inv_mass() * geom.grad_a.length_sq()
+                } else {
+                    generalized_inv_mass(&bodies[ia], pa, geom.grad_a)
+                };
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j - 1]];
+            if !bodies[pg.body_idx].is_static {
+                w_sum += bodies[pg.body_idx].inv_mass() * pg.out_dir.length_sq();
+            }
+        }
+
+        if j == driven.len() {
+            if let Some(ib) = idx_b {
+                w_sum += if winch_b.is_some() {
+                    bodies[ib].inv_mass() * geom.grad_b.length_sq()
+                } else {
+                    generalized_inv_mass(&bodies[ib], pb, geom.grad_b)
+                };
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j]];
+            if !bodies[pg.body_idx].is_static {
+                w_sum += bodies[pg.body_idx].inv_mass() * pg.in_dir.length_sq();
+            }
+        }
+
+        let free_start = if j == 0 { 0 } else { driven[j - 1] + 1 };
+        let free_end = if j < driven.len() {
+            driven[j]
+        } else {
+            geom.pulley_grads.len()
+        };
+        for k in free_start..free_end {
+            let pg = &geom.pulley_grads[k];
+            if !bodies[pg.body_idx].is_static {
+                w_sum += bodies[pg.body_idx].inv_mass() * pg.grad_center.length_sq();
+            }
+        }
+
+        for &(b_idx, coeff) in &rot[..rot_len] {
+            w_sum += bodies[b_idx].inv_inertia() * coeff * coeff;
+        }
+        if w_sum < 1e-12 {
+            continue;
+        }
+
+        let dlambda = c_val / w_sum;
+        if j == 0 {
+            if let Some(ia) = idx_a {
+                let imp = -geom.grad_a * dlambda;
+                if winch_a.is_some() {
+                    let cpos = bodies[ia].pos;
+                    apply_pos_impulse(&mut bodies[ia], cpos, imp);
+                } else {
+                    apply_pos_impulse(&mut bodies[ia], pa, imp);
+                }
+                sum_tension[ia] += imp * inv_h2;
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j - 1]];
+            if !bodies[pg.body_idx].is_static {
+                let imp = pg.out_dir * dlambda;
+                let cpos = bodies[pg.body_idx].pos;
+                apply_pos_impulse(&mut bodies[pg.body_idx], cpos, imp);
+                sum_tension[pg.body_idx] += imp * inv_h2;
+            }
+        }
+
+        if j == driven.len() {
+            if let Some(ib) = idx_b {
+                let imp = -geom.grad_b * dlambda;
+                if winch_b.is_some() {
+                    let cpos = bodies[ib].pos;
+                    apply_pos_impulse(&mut bodies[ib], cpos, imp);
+                } else {
+                    apply_pos_impulse(&mut bodies[ib], pb, imp);
+                }
+                sum_tension[ib] += imp * inv_h2;
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j]];
+            if !bodies[pg.body_idx].is_static {
+                let imp = pg.in_dir * dlambda;
+                let cpos = bodies[pg.body_idx].pos;
+                apply_pos_impulse(&mut bodies[pg.body_idx], cpos, imp);
+                sum_tension[pg.body_idx] += imp * inv_h2;
+            }
+        }
+
+        for k in free_start..free_end {
+            let pg = &geom.pulley_grads[k];
+            if !bodies[pg.body_idx].is_static {
+                let imp = -pg.grad_center * dlambda;
+                let cpos = bodies[pg.body_idx].pos;
+                apply_pos_impulse(&mut bodies[pg.body_idx], cpos, imp);
+                sum_tension[pg.body_idx] += imp * inv_h2;
+            }
+        }
+
+        for &(b_idx, coeff) in &rot[..rot_len] {
+            bodies[b_idx].angle -= coeff * dlambda * bodies[b_idx].inv_inertia();
+        }
+        sub_span_lambda[j] += dlambda;
+    }
+}
+
 /// Advances the physics scene by `frame_dt` seconds using sub-stepped XPBD.
 pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64) {
     if telemetry.initial_total_energy.is_none() {
@@ -1184,9 +1463,12 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     for sub in 0..substeps {
         let sub_time = base_time + (sub as f64) * h;
 
-        // Split-impulse pre-stretch relief for cables.
+        // Split-impulse pre-stretch relief for undriven cables.
         let mut cable_slop = vec![0.0f64; scene.cables.len()];
         for (ci, slop_out) in cable_slop.iter_mut().enumerate() {
+            if cable_is_driven(&scene.bodies, &id_map, &scene.cables[ci]) {
+                continue;
+            }
             if let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) {
                 let excess = geom.length - scene.cables[ci].length - 0.004;
                 if excess > 0.0 {
@@ -1472,6 +1754,32 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         let mut sub_rod_lambda = vec![0.0f64; scene.rods.len()];
         let mut sub_pin_imp = vec![Vec2::ZERO; scene.pins.len()];
 
+        // Snapshot per-span rest lengths for driven traction/winch cables for this substep.
+        let mut sub_driven_spans: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
+        let mut sub_span_lambdas: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
+        for ci in 0..scene.cables.len() {
+            if !cable_is_driven(&scene.bodies, &id_map, &scene.cables[ci]) {
+                continue;
+            }
+            if let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) {
+                let driven: Vec<usize> = geom
+                    .pulley_grads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pg)| scene.bodies[pg.body_idx].inv_inertia() > 1e-12)
+                    .map(|(k, _)| k)
+                    .collect();
+                let geom_spans = cable_span_geom_lengths(&geom, &driven);
+                let spans = telemetry
+                    .cable_span_lengths
+                    .entry(scene.cables[ci].id)
+                    .or_default();
+                sync_cable_span_lengths(spans, &geom_spans, scene.cables[ci].length);
+                sub_driven_spans[ci] = spans.clone();
+                sub_span_lambdas[ci] = vec![0.0; spans.len()];
+            }
+        }
+
         // 4. XPBD Positional Constraint Solve.
         for _iter in 0..solver_iters {
             // 4a. Pin joints (point coincidence).
@@ -1552,8 +1860,41 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 sub_rod_lambda[ri] += dlambda;
             }
 
-            // 4c. Cables (unilateral inextensible distance, optionally routed over pulleys).
+            // 4c. Cables (unilateral inextensible distance, optionally routed over pulleys or driven winches/sheaves).
             for ci in 0..scene.cables.len() {
+                if !sub_driven_spans[ci].is_empty() {
+                    let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) else {
+                        continue;
+                    };
+                    let winch_a = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].a);
+                    let winch_b = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].b);
+                    let driven: Vec<usize> = geom
+                        .pulley_grads
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, pg)| scene.bodies[pg.body_idx].inv_inertia() > 1e-12)
+                        .map(|(k, _)| k)
+                        .collect();
+                    if driven.len() + 1 == sub_driven_spans[ci].len() {
+                        let cable_snap = scene.cables[ci].clone();
+                        solve_driven_cable_spans(
+                            &mut scene.bodies,
+                            &id_map,
+                            &prev_angle,
+                            &cable_snap,
+                            &geom,
+                            winch_a,
+                            winch_b,
+                            &driven,
+                            &sub_driven_spans[ci],
+                            &mut sub_span_lambdas[ci],
+                            &mut sum_tension,
+                            inv_h2,
+                        );
+                    }
+                    continue;
+                }
+
                 let cable_length = scene.cables[ci].length;
                 let anchor_a = scene.cables[ci].a;
                 let anchor_b = scene.cables[ci].b;
@@ -1718,6 +2059,67 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             }
         }
 
+        // Advance driven traction/winch cable rest lengths from actual solved pulley rotation.
+        for ci in 0..scene.cables.len() {
+            if sub_driven_spans[ci].is_empty() {
+                continue;
+            }
+            sub_cable_lambda[ci] = sub_span_lambdas[ci]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) else {
+                continue;
+            };
+            let winch_a = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].a);
+            let winch_b = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].b);
+            let driven: Vec<usize> = geom
+                .pulley_grads
+                .iter()
+                .enumerate()
+                .filter(|(_, pg)| scene.bodies[pg.body_idx].inv_inertia() > 1e-12)
+                .map(|(k, _)| k)
+                .collect();
+            let spans = telemetry
+                .cable_span_lengths
+                .entry(scene.cables[ci].id)
+                .or_default();
+            if spans.len() != driven.len() + 1 {
+                continue;
+            }
+            for (j, &dk) in driven.iter().enumerate() {
+                let pg = &geom.pulley_grads[dk];
+                let dtheta = scene.bodies[pg.body_idx].angle - prev_angle[pg.body_idx];
+                let feed = pg.side * pg.radius * dtheta;
+                let min_span = (pg.radius + 0.15).max(0.25);
+                let max_pos = (spans[j] - min_span).max(0.0);
+                let max_neg = (spans[j + 1] - min_span).max(0.0);
+                let clamped = feed.clamp(-max_neg, max_pos);
+                spans[j] -= clamped;
+                spans[j + 1] += clamped;
+            }
+            if let Some((wi, wr)) = winch_a {
+                let dtheta = scene.bodies[wi].angle - prev_angle[wi];
+                let min_len = (wr + 0.2).max(0.3);
+                let old_len = scene.cables[ci].length;
+                let new_len = (old_len - wr * dtheta).clamp(min_len, 60.0);
+                let delta = new_len - old_len;
+                scene.cables[ci].length = new_len;
+                spans[0] = (spans[0] + delta).max(0.15);
+            }
+            if let Some((wi, wr)) = winch_b {
+                let dtheta = scene.bodies[wi].angle - prev_angle[wi];
+                let min_len = (wr + 0.2).max(0.3);
+                let old_len = scene.cables[ci].length;
+                let new_len = (old_len - wr * dtheta).clamp(min_len, 60.0);
+                let delta = new_len - old_len;
+                scene.cables[ci].length = new_len;
+                if let Some(last) = spans.last_mut() {
+                    *last = (*last + delta).max(0.15);
+                }
+            }
+        }
+
         // 5. Derive velocities from solved positions.
         for (i, b) in scene.bodies.iter_mut().enumerate() {
             if !b.is_static {
@@ -1840,8 +2242,10 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                     let first_pulley_vel = scene.bodies[geom.pulley_grads[0].body_idx].vel;
                     let rope_speed = (va - first_pulley_vel).dot(-geom.grad_a);
                     for pg in &geom.pulley_grads {
-                        scene.bodies[pg.body_idx].pulley_spin +=
-                            pg.side * rope_speed * h / pg.radius.max(0.05);
+                        if scene.bodies[pg.body_idx].inv_inertia() <= 1e-12 {
+                            scene.bodies[pg.body_idx].pulley_spin +=
+                                pg.side * rope_speed * h / pg.radius.max(0.05);
+                        }
                     }
                 }
             }
@@ -3256,6 +3660,309 @@ mod tests {
         assert!(
             lamp_tel.power > 3.0,
             "belt-driven dynamo should power circuit lamp: {lamp_tel:?}"
+        );
+    }
+
+    #[test]
+    fn motorized_traction_pulley_lifts_heavy_elevator_and_holds_brake() {
+        let mut scene = Scene::default();
+        let p_pos = Vec2::new(0.0, 8.0);
+        let p_rad = 0.5;
+        let pid = scene.alloc_id();
+        scene
+            .bodies
+            .push(Body::new(pid, "Hoist Pulley", Shape::Pulley { radius: p_rad }, p_pos));
+        let axle_id = scene.ensure_pulley_rotatable(pid).unwrap();
+        let axle = scene.pins.iter_mut().find(|p| p.id == axle_id).unwrap();
+        axle.motor_enabled = true;
+        // Elevator car hangs on left (side = -1.0 CW over top), so CW omega = -4 rad/s lifts car UP at ~2 m/s.
+        axle.motor_speed = -4.0;
+        axle.max_motor_torque = 120.0;
+
+        let car_id = scene.alloc_id();
+        let mut car = Body::new(
+            car_id,
+            "Elevator Car",
+            Shape::Box {
+                width: 0.9,
+                height: 0.9,
+            },
+            Vec2::new(-p_rad, 2.0),
+        );
+        car.mass = 4.0;
+        scene.bodies.push(car);
+
+        let cw_id = scene.alloc_id();
+        let mut cw = Body::new(
+            cw_id,
+            "Counterweight",
+            Shape::Box {
+                width: 0.6,
+                height: 0.7,
+            },
+            Vec2::new(p_rad, 5.5),
+        );
+        cw.mass = 2.0;
+        scene.bodies.push(cw);
+
+        let cid = scene.alloc_id();
+        let mut cable = Cable {
+            id: cid,
+            label: "Lift Cable".into(),
+            a: Anchor::Body {
+                body_id: car_id,
+                local: Vec2::new(0.0, 0.45),
+            },
+            b: Anchor::Body {
+                body_id: cw_id,
+                local: Vec2::new(0.0, 0.35),
+            },
+            pulleys: vec![PulleyWaypoint {
+                body_id: pid,
+                side: -1.0,
+                wrapped: true,
+            }],
+            length: 0.0,
+            color: [90, 102, 120],
+        };
+        cable.length = compute_cable_geometry(&scene, &cable).unwrap().length;
+        scene.cables.push(cable);
+
+        let mut tel = SimTelemetry::default();
+        // Phase 1: Lift heavy 4 kg elevator car UP for 1.5 s (should climb ~3.0 m while 2 kg counterweight lowers ~3.0 m).
+        for _ in 0..90 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let y_lifted = scene.body(car_id).unwrap().pos.y;
+        let cw_lowered = scene.body(cw_id).unwrap().pos.y;
+        let t_car = tel.bodies[&car_id].tension.y;
+        let t_cw = tel.bodies[&cw_id].tension.y;
+        assert!(
+            y_lifted > 4.6 && y_lifted < 5.3,
+            "expected elevator car near y~5.0 m, got {y_lifted}"
+        );
+        assert!(
+            cw_lowered < 2.9 && cw_lowered > 2.1,
+            "expected counterweight near y~2.5 m, got {cw_lowered}"
+        );
+        assert!(
+            t_car > t_cw + 12.0,
+            "driven traction pulley must sustain unequal tensions: T_car={t_car}, T_cw={t_cw}"
+        );
+
+        // Phase 2: Motor brake (motor_speed = 0.0) for 1.0 s -> elevator holds position with minimal drift.
+        scene.pins.iter_mut().find(|p| p.id == axle_id).unwrap().motor_speed = 0.0;
+        for _ in 0..60 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let y_braked = scene.body(car_id).unwrap().pos.y;
+        assert!(
+            (y_braked - y_lifted).abs() < 0.08,
+            "motor brake should hold heavy elevator steady: lifted={y_lifted}, braked={y_braked}"
+        );
+
+        // Phase 3: Reverse motor (+3.0 rad/s CCW) for 1.0 s -> elevator lowers smoothly (~1.5 m).
+        scene.pins.iter_mut().find(|p| p.id == axle_id).unwrap().motor_speed = 3.0;
+        for _ in 0..60 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let y_desc = scene.body(car_id).unwrap().pos.y;
+        assert!(
+            y_desc < y_braked - 1.1,
+            "reversing pulley motor should lower elevator: braked={y_braked}, desc={y_desc}"
+        );
+    }
+
+    #[test]
+    fn belt_driven_winch_pulley_lifts_single_rope_elevator() {
+        use crate::model::{Belt, BeltConnector, BeltNode};
+
+        let mut scene = Scene::default();
+        // Motorized driver cogwheel on left.
+        let cog_pos = Vec2::new(-3.0, 7.0);
+        let cog_id = scene.alloc_id();
+        let mut cog = Body::new(
+            cog_id,
+            "Drive Cog",
+            Shape::Cogwheel {
+                radius: 0.75,
+                teeth: 12,
+                tooth_depth: 0.12,
+            },
+            cog_pos,
+        );
+        cog.mass = 3.0;
+        scene.bodies.push(cog);
+        let cog_pin_id = scene.alloc_id();
+        let mut cog_pin = PinJoint::new(
+            cog_pin_id,
+            "Cog Motor",
+            Anchor::Body {
+                body_id: cog_id,
+                local: Vec2::ZERO,
+            },
+            Anchor::World(cog_pos),
+        );
+        cog_pin.motor_enabled = true;
+        cog_pin.motor_speed = 5.0;
+        cog_pin.max_motor_torque = 140.0;
+        scene.pins.push(cog_pin);
+
+        // Rotatable winch pulley on right (NO motor of its own — driven strictly by Belt!).
+        let pul_pos = Vec2::new(1.5, 7.0);
+        let pul_id = scene.alloc_id();
+        scene
+            .bodies
+            .push(Body::new(pul_id, "Winch Pulley", Shape::Pulley { radius: 0.45 }, pul_pos));
+        scene.ensure_pulley_rotatable(pul_id).unwrap();
+
+        // Connect cogwheel and winch pulley with a Belt.
+        let bc1_id = scene.alloc_id();
+        let mut bc1 = BeltConnector::new_on_body(bc1_id, "BC1", scene.body(cog_id).unwrap(), Vec2::ZERO);
+        bc1.radius = 0.45;
+        let bc2_id = scene.alloc_id();
+        let mut bc2 = BeltConnector::new_on_body(bc2_id, "BC2", scene.body(pul_id).unwrap(), Vec2::ZERO);
+        bc2.radius = 0.45;
+        scene.belt_connectors.extend([bc1, bc2]);
+
+        let belt_id = scene.alloc_id();
+        scene.belts.push(Belt::new(
+            belt_id,
+            "Hoist Belt",
+            vec![
+                BeltNode { connector_id: bc1_id, side: 1.0 },
+                BeltNode { connector_id: bc2_id, side: 1.0 },
+            ],
+        ));
+
+        // Single-rope cargo lift anchored directly to the winch pulley (no counterweight!).
+        let car_id = scene.alloc_id();
+        let mut car = Body::new(
+            car_id,
+            "Cargo Lift",
+            Shape::Box {
+                width: 1.0,
+                height: 0.8,
+            },
+            Vec2::new(1.5, 2.0),
+        );
+        car.mass = 3.0;
+        scene.bodies.push(car);
+
+        let cid = scene.alloc_id();
+        let mut cable = Cable {
+            id: cid,
+            label: "Winch Rope".into(),
+            a: Anchor::Body {
+                body_id: pul_id,
+                local: Vec2::ZERO,
+            },
+            b: Anchor::Body {
+                body_id: car_id,
+                local: Vec2::new(0.0, 0.4),
+            },
+            pulleys: Vec::new(),
+            length: 0.0,
+            color: [90, 102, 120],
+        };
+        cable.length = compute_cable_geometry(&scene, &cable).unwrap().length;
+        scene.cables.push(cable);
+
+        let mut tel = SimTelemetry::default();
+        for _ in 0..90 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+
+        let car_y = scene.body(car_id).unwrap().pos.y;
+        let pul_w = scene.body(pul_id).unwrap().omega;
+        // Expected lift: omega ~5 rad/s * R 0.45 m * 1.5 s ~ 3.375 m -> y ~ 5.3 m.
+        assert!(
+            car_y > 4.7 && car_y < 5.7,
+            "belt-driven winch pulley should lift cargo car to ~5.3 m, got y={car_y}, pul_w={pul_w}"
+        );
+        assert!(
+            scene.cables[0].length < 2.2,
+            "winch cable length should shorten as it spools in: L={}",
+            scene.cables[0].length
+        );
+    }
+
+    #[test]
+    fn electric_circuit_motor_on_pulley_drives_elevator() {
+        let mut scene = Scene::default();
+        let pul_pos = Vec2::new(0.0, 7.5);
+        let pul_id = scene.alloc_id();
+        scene
+            .bodies
+            .push(Body::new(pul_id, "Electric Winch", Shape::Pulley { radius: 0.45 }, pul_pos));
+        let axle_id = scene.ensure_pulley_rotatable(pul_id).unwrap();
+
+        let schematic = crate::circuit::CircuitSchematic::from_template(
+            crate::circuit::CircuitTemplate::MotorDrive,
+        );
+        let out_port = schematic.workspace_output_ports()[0].0;
+        let cm_id = scene.alloc_id();
+        scene.circuits.push(crate::model::CircuitModule {
+            id: cm_id,
+            label: "Lift Power".into(),
+            pos: Vec2::new(-3.5, 7.5),
+            schematic,
+            in_links: Vec::new(),
+            mounted_body: None,
+        });
+
+        let mot_id = scene.alloc_id();
+        let mut mot = crate::model::ElectricDevice::new(
+            mot_id,
+            "Pulley Motor",
+            ElectricDeviceKind::Motor,
+            pul_pos,
+        );
+        mot.target_pin_id = Some(axle_id);
+        mot.source_circuit_id = Some(cm_id);
+        mot.source_port_id = Some(out_port);
+        scene.electric_devices.push(mot);
+
+        let car_id = scene.alloc_id();
+        let mut car = Body::new(
+            car_id,
+            "Electric Lift",
+            Shape::Box {
+                width: 0.9,
+                height: 0.8,
+            },
+            Vec2::new(0.0, 2.0),
+        );
+        car.mass = 2.5;
+        scene.bodies.push(car);
+
+        let cid = scene.alloc_id();
+        let mut cable = Cable {
+            id: cid,
+            label: "Hoist".into(),
+            a: Anchor::Body {
+                body_id: pul_id,
+                local: Vec2::ZERO,
+            },
+            b: Anchor::Body {
+                body_id: car_id,
+                local: Vec2::new(0.0, 0.4),
+            },
+            pulleys: Vec::new(),
+            length: 0.0,
+            color: [90, 102, 120],
+        };
+        cable.length = compute_cable_geometry(&scene, &cable).unwrap().length;
+        scene.cables.push(cable);
+
+        let mut tel = SimTelemetry::default();
+        for _ in 0..60 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let car_y = scene.body(car_id).unwrap().pos.y;
+        assert!(
+            car_y > 3.5,
+            "electric motor on pulley should hoist elevator car upward, got y={car_y}"
         );
     }
 }

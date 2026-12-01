@@ -30,6 +30,7 @@ pub enum PresetId {
     CustomPolygons,
     CogwheelGearTrain,
     BeltDriveCircuit,
+    MotorizedElevator,
     ElectricCircuitLab,
     BlankCanvas,
 }
@@ -53,6 +54,7 @@ impl PresetId {
         PresetId::CustomPolygons,
         PresetId::CogwheelGearTrain,
         PresetId::BeltDriveCircuit,
+        PresetId::MotorizedElevator,
         PresetId::ElectricCircuitLab,
         PresetId::BlankCanvas,
     ];
@@ -76,6 +78,7 @@ impl PresetId {
             Self::CustomPolygons => "polygons",
             Self::CogwheelGearTrain => "gears",
             Self::BeltDriveCircuit => "belts",
+            Self::MotorizedElevator => "elevator",
             Self::ElectricCircuitLab => "circuit-lab",
             Self::BlankCanvas => "blank",
         }
@@ -101,6 +104,7 @@ impl PresetId {
                     Some(Self::CogwheelGearTrain)
                 }
                 "belt" | "belt-drive" | "beltdrive" => Some(Self::BeltDriveCircuit),
+                "elevators" | "lift" | "hoist" | "winch" => Some(Self::MotorizedElevator),
                 "circuit" | "circuits" | "electric" | "solar" | "pump" => {
                     Some(Self::ElectricCircuitLab)
                 }
@@ -128,6 +132,7 @@ impl PresetId {
             Self::CustomPolygons => "Custom Polygons (Bowl & Tumblers)",
             Self::CogwheelGearTrain => "Cogwheel Gear Train (10T : 20T : 10T)",
             Self::BeltDriveCircuit => "Belt Drive Circuit (4-Connector Loop)",
+            Self::MotorizedElevator => "Elevator (Motor & Belt Pulley Hoist)",
             Self::ElectricCircuitLab => "Electric Circuit (Motor, Lamp, Pump)",
             Self::BlankCanvas => "Blank Canvas (Ground Only)",
         }
@@ -152,6 +157,7 @@ impl PresetId {
             Self::CustomPolygons => "Concave fixed catch-bowl and custom dynamic convex & concave polygons",
             Self::CogwheelGearTrain => "Motorized 10-tooth driver meshing with 20-tooth reducer and 10-tooth output cogwheel",
             Self::BeltDriveCircuit => "4-connector drive belt linking a motorized cogwheel, idler pulley, reversed wheel, and dynamo cogwheel",
+            Self::MotorizedElevator => "Side-by-side motorized counterweight traction elevator and belt-driven winch pulley hoist",
             Self::ElectricCircuitLab => "Solar + Battery circuit box powering a motorized cogwheel, lamp, and fluid pump",
             Self::BlankCanvas => "Clean horizontal ground floor ready for custom problem drawing",
         }
@@ -195,6 +201,7 @@ pub fn build_preset(preset: PresetId) -> Scene {
         PresetId::CustomPolygons => custom_polygons(),
         PresetId::CogwheelGearTrain => cogwheel_gear_train(),
         PresetId::BeltDriveCircuit => belt_drive_circuit(),
+        PresetId::MotorizedElevator => motorized_elevator(),
         PresetId::ElectricCircuitLab => electric_circuit_lab(),
         PresetId::BlankCanvas => blank_canvas(),
     }
@@ -1928,6 +1935,172 @@ fn belt_drive_circuit() -> Scene {
     lamp.source_circuit_id = Some(cm_id);
     lamp.source_port_id = Some(out_port);
     s.electric_devices.push(lamp);
+
+    s
+}
+
+fn motorized_elevator() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::MotorizedElevator.title().into();
+    add_ground(&mut s, 0.0, 22.0);
+
+    // Left: Motorized traction sheave elevator with counterweight.
+    let p1_pos = Vec2::new(-3.5, 7.2);
+    let p1_rad = 0.65;
+    let p1_id = s.alloc_id();
+    s.bodies
+        .push(Body::new(p1_id, "Traction Pulley", Shape::Pulley { radius: p1_rad }, p1_pos));
+    let p1_pin_id = s.ensure_pulley_rotatable(p1_id).unwrap();
+    if let Some(pin) = s.pins.iter_mut().find(|p| p.id == p1_pin_id) {
+        pin.label = "Lift Motor".into();
+        pin.motor_enabled = true;
+        pin.motor_speed = -1.3;
+        pin.max_motor_torque = 120.0;
+    }
+
+    let car_id = s.alloc_id();
+    let mut car = Body::new(
+        car_id,
+        "Elevator Car",
+        Shape::Box {
+            width: 1.0,
+            height: 1.0,
+        },
+        Vec2::new(p1_pos.x - p1_rad, 1.1),
+    );
+    car.mass = 4.0;
+    car.color = [56, 152, 208];
+    s.bodies.push(car);
+
+    let cw_id = s.alloc_id();
+    let mut cw = Body::new(
+        cw_id,
+        "Counterweight",
+        Shape::Box {
+            width: 0.5,
+            height: 0.9,
+        },
+        Vec2::new(p1_pos.x + p1_rad, 5.7),
+    );
+    cw.mass = 2.5;
+    cw.color = [100, 116, 139];
+    s.bodies.push(cw);
+
+    let c1_id = s.alloc_id();
+    let mut c1 = Cable {
+        id: c1_id,
+        label: "Traction Cable".into(),
+        a: Anchor::Body {
+            body_id: car_id,
+            local: Vec2::new(0.0, 0.5),
+        },
+        b: Anchor::Body {
+            body_id: cw_id,
+            local: Vec2::new(0.0, 0.45),
+        },
+        pulleys: vec![PulleyWaypoint {
+            body_id: p1_id,
+            side: -1.0,
+            wrapped: true,
+        }],
+        length: 0.0,
+        color: [71, 85, 105],
+    };
+    c1.length = compute_cable_geometry(&s, &c1).unwrap().length;
+    s.cables.push(c1);
+
+    // Right: Belt-driven winch pulley hoisting a single-rope cargo lift.
+    let cog_pos = Vec2::new(1.5, 7.2);
+    let cog_id = s.alloc_id();
+    let mut cog = Body::new(
+        cog_id,
+        "Drive Cog",
+        Shape::Cogwheel {
+            radius: 0.65,
+            teeth: 12,
+            tooth_depth: default_cogwheel_tooth_depth(0.65, 12),
+        },
+        cog_pos,
+    );
+    cog.mass = 3.0;
+    cog.color = [217, 155, 56];
+    s.bodies.push(cog);
+    let cog_pin_id = s.alloc_id();
+    let mut cog_pin = PinJoint::new(
+        cog_pin_id,
+        "Belt Motor",
+        Anchor::Body {
+            body_id: cog_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(cog_pos),
+    );
+    cog_pin.motor_enabled = true;
+    cog_pin.motor_speed = 1.8;
+    cog_pin.max_motor_torque = 120.0;
+    s.pins.push(cog_pin);
+
+    let p2_pos = Vec2::new(4.5, 7.2);
+    let p2_rad = 0.45;
+    let p2_id = s.alloc_id();
+    s.bodies
+        .push(Body::new(p2_id, "Winch Pulley", Shape::Pulley { radius: p2_rad }, p2_pos));
+    s.ensure_pulley_rotatable(p2_id).unwrap();
+
+    let bc1_id = s.alloc_id();
+    let mut bc1 = BeltConnector::new_on_body(bc1_id, "BC1", s.body(cog_id).unwrap(), Vec2::ZERO);
+    bc1.radius = p2_rad;
+    let bc2_id = s.alloc_id();
+    let mut bc2 = BeltConnector::new_on_body(bc2_id, "BC2", s.body(p2_id).unwrap(), Vec2::ZERO);
+    bc2.radius = p2_rad;
+    s.belt_connectors.extend([bc1, bc2]);
+
+    let belt_id = s.alloc_id();
+    let mut belt = Belt::new(
+        belt_id,
+        "Hoist Belt",
+        vec![
+            BeltNode { connector_id: bc1_id, side: 1.0 },
+            BeltNode { connector_id: bc2_id, side: 1.0 },
+        ],
+    );
+    belt.rest_length = compute_belt_geometry(&s, &belt)
+        .map(|g| g.length)
+        .unwrap_or(0.0);
+    s.belts.push(belt);
+
+    let cargo_id = s.alloc_id();
+    let mut cargo = Body::new(
+        cargo_id,
+        "Cargo Lift",
+        Shape::Box {
+            width: 1.1,
+            height: 0.9,
+        },
+        Vec2::new(p2_pos.x, 1.1),
+    );
+    cargo.mass = 3.0;
+    cargo.color = [16, 185, 129];
+    s.bodies.push(cargo);
+
+    let c2_id = s.alloc_id();
+    let mut c2 = Cable {
+        id: c2_id,
+        label: "Winch Rope".into(),
+        a: Anchor::Body {
+            body_id: p2_id,
+            local: Vec2::ZERO,
+        },
+        b: Anchor::Body {
+            body_id: cargo_id,
+            local: Vec2::new(0.0, 0.45),
+        },
+        pulleys: Vec::new(),
+        length: 0.0,
+        color: [71, 85, 105],
+    };
+    c2.length = compute_cable_geometry(&s, &c2).unwrap().length;
+    s.cables.push(c2);
 
     s
 }

@@ -150,11 +150,11 @@ impl Tool {
             Tool::Polygon => "Click vertices then click start / double-click / Enter to close (or pick N-gon/Star/L-Bar + Dynamic/Static in HUD)",
             Tool::Cogwheel => "Click center and drag outward to draw a cogwheel (snaps & meshes automatically near another gear)",
             Tool::Wheel => "Click center and drag outward to draw a wheel with selectable tire grip (auto-pins onto dynamic body)",
-            Tool::Pulley => "Click to place a pulley wheel (toggle Fixed/Movable in Inspector)",
+            Tool::Pulley => "Click to place a pulley wheel (attach Pin/Motor, Electric Motor, or Belt to drive elevators)",
             Tool::Fluid => "Click and drag to create a liquid buoyancy tank (Archimedes FA = ρVg)",
-            Tool::Electric => "Place Dynamo (on cogwheel), Motor, Lamp, Pump, Magnet, or wire Circuit Box IN/OUT pins",
+            Tool::Electric => "Place Dynamo (on cogwheel/pulley), Motor (on pulley/wheel/cog), Lamp, Pump, Magnet, or wire Circuit Box",
             Tool::Spring => "Click anchor A and drag to anchor B to attach a Hookean spring (resort)",
-            Tool::Cable => "Click start anchor, optionally click pulleys to route around, then click end anchor (Esc cancels)",
+            Tool::Cable => "Click start anchor (or pulley winch), optionally click pulleys to route over, then click end anchor",
             Tool::Belt => "Click belt connectors, cogwheels, pulleys, or wheels to form an X-connector belt circuit (click #1 or Enter to close)",
             Tool::Rod => "Click anchor A and drag to anchor B to attach a rigid massless rod",
             Tool::Pin => "Click a body (or overlap of two bodies) to place a hinge pin or angular motor",
@@ -978,16 +978,20 @@ impl RustedPhysicsApp {
         let (pin_id, pin_pos) = if let Some(found) = existing_pin {
             found
         } else {
-            let b = self
+            let (bid, center, is_pulley) = self
                 .scene
                 .bodies
                 .iter()
                 .rev()
-                .find(|b| !b.is_static && b.contains_world_point(world_pos))?;
-            let bid = b.id;
-            let center = b.pos;
-            // Reuse an existing center axle pin on this cogwheel/wheel/body instead of duplicating pins.
-            if let Some(axle) = self.scene.pins.iter().rev().find(|p| {
+                .find(|b| {
+                    (!b.is_static || matches!(b.shape, Shape::Pulley { .. }))
+                        && b.contains_world_point(world_pos)
+                })
+                .map(|b| (b.id, b.pos, matches!(b.shape, Shape::Pulley { .. })))?;
+            if is_pulley {
+                let pid = self.scene.ensure_pulley_rotatable(bid)?;
+                (pid, center)
+            } else if let Some(axle) = self.scene.pins.iter().rev().find(|p| {
                 matches!(
                     (p.a, p.b),
                     (Anchor::Body { body_id: id, local }, _)
@@ -1100,6 +1104,9 @@ impl RustedPhysicsApp {
         let label = format!("BC{}", self.scene.belt_connectors.len() + 1);
         let snap_center = (16.0 / self.camera.ppm).max(0.18);
         let (conn, msg) = if let Some(b) = self.belt_host_body_at(world_pos).cloned() {
+            if matches!(b.shape, Shape::Pulley { .. }) {
+                self.scene.ensure_pulley_rotatable(b.id);
+            }
             let local = if world_pos.distance(b.pos)
                 <= snap_center.max(b.shape.bounding_radius() * 0.45)
             {
@@ -1123,6 +1130,17 @@ impl RustedPhysicsApp {
 
     fn resolve_or_create_belt_connector(&mut self, world_pos: Vec2) -> Option<u64> {
         if let Some(cid) = hit_belt_connector(&self.scene, world_pos, &self.camera) {
+            if let Some(bid) = self.scene.belt_connector(cid).and_then(|c| c.body_id) {
+                if self
+                    .scene
+                    .body(bid)
+                    .is_some_and(|b| matches!(b.shape, Shape::Pulley { .. }) && (b.is_static || b.lock_rotation))
+                {
+                    self.push_undo();
+                    self.scene.ensure_pulley_rotatable(bid);
+                    self.commit_edit();
+                }
+            }
             return Some(cid);
         }
         if let Some(b) = self.belt_host_body_at(world_pos).cloned() {
@@ -1132,9 +1150,18 @@ impl RustedPhysicsApp {
                 .iter()
                 .find(|bc| bc.body_id == Some(b.id) && bc.local_offset.length() < 0.15)
             {
-                return Some(existing.id);
+                let existing_id = existing.id;
+                if matches!(b.shape, Shape::Pulley { .. }) && (b.is_static || b.lock_rotation) {
+                    self.push_undo();
+                    self.scene.ensure_pulley_rotatable(b.id);
+                    self.commit_edit();
+                }
+                return Some(existing_id);
             }
             self.push_undo();
+            if matches!(b.shape, Shape::Pulley { .. }) {
+                self.scene.ensure_pulley_rotatable(b.id);
+            }
             let id = self.scene.alloc_id();
             let label = format!("BC{}", self.scene.belt_connectors.len() + 1);
             let conn = BeltConnector::new_on_body(id, label, &b, Vec2::ZERO);
@@ -2516,6 +2543,8 @@ impl RustedPhysicsApp {
 
         match sel {
             Selection::Body(id) => {
+                let mut pulley_add_motor = false;
+                let mut pulley_connect_belt = false;
                 if let Some(b) = self.scene.body_mut(id) {
                     let prev_rho = b.density();
                     let mut shape_resized = false;
@@ -3105,12 +3134,76 @@ impl RustedPhysicsApp {
                             });
                     }
 
+                    if matches!(b.shape, Shape::Pulley { .. }) {
+                        ui.separator();
+                        ui.strong("Elevator / Pulley Drive");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button("⚙ Add / Edit Motor")
+                                .on_hover_text("Unlock pulley rotation, attach center axle motor, and select it")
+                                .clicked()
+                            {
+                                pulley_add_motor = true;
+                            }
+                            if ui
+                                .button("➰ Connect Belt")
+                                .on_hover_text("Unlock pulley rotation, mount Belt Connector, and start a Belt circuit")
+                                .clicked()
+                            {
+                                pulley_connect_belt = true;
+                            }
+                        });
+                    }
+
                     ui.separator();
                     if ui.button("🗑 Delete Body").clicked() {
                         want_delete = true;
                     }
                 } else {
                     self.selection = None;
+                }
+                if pulley_add_motor {
+                    self.push_undo();
+                    if let Some(pid) = self.scene.ensure_pulley_rotatable(id) {
+                        if let Some(pin) = self.scene.pins.iter_mut().find(|p| p.id == pid) {
+                            if !pin.motor_enabled {
+                                pin.motor_enabled = true;
+                                pin.motor_speed = 3.0;
+                                pin.max_motor_torque = 80.0;
+                            }
+                        }
+                        self.selection = Some(Selection::Pin(pid));
+                        self.commit_edit();
+                        self.set_status("Pulley motor ready — adjust speed & torque for elevator lift");
+                    }
+                } else if pulley_connect_belt {
+                    self.push_undo();
+                    self.scene.ensure_pulley_rotatable(id);
+                    let existing_bc = self
+                        .scene
+                        .belt_connectors
+                        .iter()
+                        .find(|bc| bc.body_id == Some(id) && bc.local_offset.length() < 0.15)
+                        .map(|bc| bc.id);
+                    let cid = if let Some(eid) = existing_bc {
+                        eid
+                    } else if let Some(b_snap) = self.scene.body(id).cloned() {
+                        let new_id = self.scene.alloc_id();
+                        let label = format!("BC{}", self.scene.belt_connectors.len() + 1);
+                        self.scene
+                            .belt_connectors
+                            .push(BeltConnector::new_on_body(new_id, label, &b_snap, Vec2::ZERO));
+                        new_id
+                    } else {
+                        0
+                    };
+                    if cid != 0 {
+                        self.commit_edit();
+                        self.tool = Tool::Belt;
+                        self.belt_mode = BeltPlaceMode::BeltLoop;
+                        self.drag = DragState::CreateBelt { nodes: vec![cid] };
+                        self.set_status("Click another cogwheel, wheel, or pulley to complete elevator belt");
+                    }
                 }
             }
             Selection::Spring(id) => {
@@ -5820,6 +5913,17 @@ impl RustedPhysicsApp {
             let clicked_next = primary_down && canvas_hit;
 
             if clicked_next || should_finish_drag {
+                let start_pulley_id = match start_anchor {
+                    Anchor::Body { body_id, .. }
+                        if self
+                            .scene
+                            .body(body_id)
+                            .is_some_and(|b| matches!(b.shape, Shape::Pulley { .. })) =>
+                    {
+                        Some(body_id)
+                    }
+                    _ => None,
+                };
                 if clicked_next {
                     if let Some(pulley_body) = self
                         .scene
@@ -5828,6 +5932,7 @@ impl RustedPhysicsApp {
                         .rev()
                         .find(|b| {
                             matches!(b.shape, Shape::Pulley { .. })
+                                && Some(b.id) != start_pulley_id
                                 && b.contains_world_point(world_pos)
                         })
                     {
@@ -5848,8 +5953,26 @@ impl RustedPhysicsApp {
                     }
                 }
 
-                let (end_anchor, end_world) =
-                    resolve_anchor(&self.scene, world_pos, &self.camera, &self.view, false);
+                // Direct drag from a body onto a pulley anchors a single-rope winch onto the pulley center.
+                let (end_anchor, end_world) = if should_finish_drag {
+                    if let Some(p_body) = self.scene.bodies.iter().rev().find(|b| {
+                        matches!(b.shape, Shape::Pulley { .. })
+                            && Some(b.id) != start_pulley_id
+                            && b.contains_world_point(world_pos)
+                    }) {
+                        (
+                            Anchor::Body {
+                                body_id: p_body.id,
+                                local: Vec2::ZERO,
+                            },
+                            p_body.pos,
+                        )
+                    } else {
+                        resolve_anchor(&self.scene, world_pos, &self.camera, &self.view, false)
+                    }
+                } else {
+                    resolve_anchor(&self.scene, world_pos, &self.camera, &self.view, false)
+                };
                 if end_world.distance(start_world) > 0.1 || !pulleys.is_empty() {
                     let mut waypoints = pulleys;
                     for i in 0..waypoints.len() {
@@ -6304,8 +6427,19 @@ impl RustedPhysicsApp {
                     };
                 }
                 Tool::Cable => {
-                    let (a, wp) =
-                        resolve_anchor(&self.scene, world_pos, &self.camera, &self.view, false);
+                    let (a, wp) = if let Some(p_body) = self.scene.bodies.iter().rev().find(|b| {
+                        matches!(b.shape, Shape::Pulley { .. }) && b.contains_world_point(world_pos)
+                    }) {
+                        (
+                            Anchor::Body {
+                                body_id: p_body.id,
+                                local: Vec2::ZERO,
+                            },
+                            p_body.pos,
+                        )
+                    } else {
+                        resolve_anchor(&self.scene, world_pos, &self.camera, &self.view, false)
+                    };
                     self.drag = DragState::CreateCable {
                         start_anchor: a,
                         start_world: wp,
@@ -6334,36 +6468,55 @@ impl RustedPhysicsApp {
                         .collect();
                     if let Some(&id_a) = hits.first() {
                         self.push_undo();
-                        let b_a = self.scene.body(id_a).unwrap();
-                        let snap_pos = if world_pos.distance(b_a.pos) < 12.0 / self.camera.ppm {
-                            b_a.pos
-                        } else {
-                            self.snap_point(world_pos)
-                        };
-                        let anchor_a = Anchor::Body {
-                            body_id: id_a,
-                            local: b_a.world_to_local(snap_pos),
-                        };
-                        let anchor_b = if let Some(&id_b) = hits.get(1) {
-                            let b_b = self.scene.body(id_b).unwrap();
-                            Anchor::Body {
-                                body_id: id_b,
-                                local: b_b.world_to_local(snap_pos),
+                        let is_pulley = self
+                            .scene
+                            .body(id_a)
+                            .is_some_and(|b| matches!(b.shape, Shape::Pulley { .. }));
+                        if is_pulley && hits.len() == 1 {
+                            if let Some(pid) = self.scene.ensure_pulley_rotatable(id_a) {
+                                if let Some(pin) = self.scene.pins.iter_mut().find(|p| p.id == pid) {
+                                    if !pin.motor_enabled {
+                                        pin.motor_enabled = true;
+                                        pin.motor_speed = 3.0;
+                                        pin.max_motor_torque = 80.0;
+                                    }
+                                }
+                                self.selection = Some(Selection::Pin(pid));
+                                self.commit_edit();
+                                self.set_status("Attached motor to pulley wheel (adjust speed & torque in Inspector)");
                             }
                         } else {
-                            Anchor::World(snap_pos)
-                        };
-                        let pid = self.scene.alloc_id();
-                        self.scene.pins.push(PinJoint::new(
-                            pid,
-                            format!("H{}", self.scene.pins.len() + 1),
-                            anchor_a,
-                            anchor_b,
-                        ));
-                        self.selection = Some(Selection::Pin(pid));
-                        self.commit_edit();
+                            let b_a = self.scene.body(id_a).unwrap();
+                            let snap_pos = if world_pos.distance(b_a.pos) < 12.0 / self.camera.ppm {
+                                b_a.pos
+                            } else {
+                                self.snap_point(world_pos)
+                            };
+                            let anchor_a = Anchor::Body {
+                                body_id: id_a,
+                                local: b_a.world_to_local(snap_pos),
+                            };
+                            let anchor_b = if let Some(&id_b) = hits.get(1) {
+                                let b_b = self.scene.body(id_b).unwrap();
+                                Anchor::Body {
+                                    body_id: id_b,
+                                    local: b_b.world_to_local(snap_pos),
+                                }
+                            } else {
+                                Anchor::World(snap_pos)
+                            };
+                            let pid = self.scene.alloc_id();
+                            self.scene.pins.push(PinJoint::new(
+                                pid,
+                                format!("H{}", self.scene.pins.len() + 1),
+                                anchor_a,
+                                anchor_b,
+                            ));
+                            self.selection = Some(Selection::Pin(pid));
+                            self.commit_edit();
+                        }
                     } else {
-                        self.set_status("Click on a body to attach a pin / motor");
+                        self.set_status("Click on a body or pulley to attach a pin / motor");
                     }
                 }
                 Tool::Force => {
@@ -6429,10 +6582,40 @@ impl RustedPhysicsApp {
                                 pushed_undo: true,
                             };
                         }
+                        let mut moved_pulley_prev = None;
                         if let Some(b) = self.scene.body_mut(body_id) {
+                            if !self.running && matches!(b.shape, Shape::Pulley { .. }) {
+                                moved_pulley_prev = Some(b.pos);
+                            }
                             b.pos = target;
                             b.vel = Vec2::ZERO;
                             b.omega = 0.0;
+                        }
+                        if let Some(prev_p) = moved_pulley_prev {
+                            for pin in &mut self.scene.pins {
+                                match (&mut pin.a, &mut pin.b) {
+                                    (
+                                        Anchor::Body {
+                                            body_id: bid,
+                                            local,
+                                        },
+                                        Anchor::World(wp),
+                                    )
+                                    | (
+                                        Anchor::World(wp),
+                                        Anchor::Body {
+                                            body_id: bid,
+                                            local,
+                                        },
+                                    ) if *bid == body_id
+                                        && local.length() < 0.2
+                                        && wp.distance(prev_p) < 0.2 =>
+                                    {
+                                        *wp = target;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         for c in &mut self.scene.cables {
                             for pw in &mut c.pulleys {
@@ -8184,5 +8367,49 @@ mod tests {
         assert_eq!(app.scene.belt_connectors.len(), 2);
         assert_eq!(app.scene.belts.len(), 1);
         assert_eq!(app.scene.belts[0].nodes.len(), 2);
+    }
+
+    #[test]
+    fn pulley_becomes_rotatable_when_attaching_electric_motor_or_belt() {
+        let mut app = new_test_app();
+        app.scene = build_preset(PresetId::BlankCanvas);
+
+        let p1_id = app.scene.alloc_id();
+        app.scene.bodies.push(Body::new(
+            p1_id,
+            "Motor Pulley",
+            Shape::Pulley { radius: 0.45 },
+            Vec2::new(-2.0, 4.0),
+        ));
+        assert!(app.scene.body(p1_id).unwrap().is_static);
+        let dev_id = app
+            .attach_rotary_device_to_body_or_pin(
+                Vec2::new(-2.0, 4.0),
+                ElectricDeviceKind::Motor,
+                None,
+            )
+            .expect("electric motor should attach directly to static pulley");
+        let p1 = app.scene.body(p1_id).unwrap();
+        assert!(!p1.is_static && !p1.lock_rotation && p1.inv_inertia() > 0.0);
+        assert!(app
+            .scene
+            .electric_devices
+            .iter()
+            .any(|d| d.id == dev_id && d.target_pin_id.is_some()));
+
+        let p2_id = app.scene.alloc_id();
+        app.scene.bodies.push(Body::new(
+            p2_id,
+            "Belt Pulley",
+            Shape::Pulley { radius: 0.45 },
+            Vec2::new(2.0, 4.0),
+        ));
+        assert!(app.scene.body(p2_id).unwrap().is_static);
+        let bc_id = app
+            .resolve_or_create_belt_connector(Vec2::new(2.0, 4.0))
+            .expect("belt connector should mount on static pulley");
+        let p2 = app.scene.body(p2_id).unwrap();
+        assert!(!p2.is_static && !p2.lock_rotation && p2.inv_inertia() > 0.0);
+        assert!(app.scene.belt_connector(bc_id).is_some());
     }
 }
