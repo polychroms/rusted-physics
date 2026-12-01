@@ -1058,6 +1058,145 @@ pub struct Cable {
     pub color: [u8; 3],
 }
 
+fn default_belt_max_force() -> f64 {
+    400.0
+}
+
+fn default_belt_grip() -> f64 {
+    1.0
+}
+
+fn default_belt_color() -> [u8; 3] {
+    [46, 52, 64]
+}
+
+/// Belt sheave/connector mounted on a cogwheel, pulley, wheel, body, or freestanding as an idler.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeltConnector {
+    pub id: u64,
+    pub label: String,
+    #[serde(default)]
+    pub body_id: Option<u64>,
+    #[serde(default)]
+    pub local_offset: Vec2,
+    #[serde(default)]
+    pub pos: Vec2,
+    pub radius: f64,
+    /// Visual rotation angle (rad) for freestanding or static-mounted idlers.
+    #[serde(default)]
+    pub idler_spin: f64,
+}
+
+impl BeltConnector {
+    pub fn default_radius_for_body(body: &Body) -> f64 {
+        match &body.shape {
+            Shape::Cogwheel { radius, .. } => (radius * 0.72).clamp(0.18, 2.5),
+            Shape::Wheel { radius, .. } => (radius * 0.68).clamp(0.18, 2.5),
+            Shape::Pulley { radius } => radius.clamp(0.18, 2.5),
+            Shape::Circle { radius } => (radius * 0.85).clamp(0.18, 2.5),
+            _ => (body.shape.bounding_radius() * 0.45).clamp(0.22, 1.2),
+        }
+    }
+
+    pub fn new_on_body(
+        id: u64,
+        label: impl Into<String>,
+        body: &Body,
+        local_offset: Vec2,
+    ) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            body_id: Some(body.id),
+            local_offset,
+            pos: body.local_to_world(local_offset),
+            radius: Self::default_radius_for_body(body),
+            idler_spin: 0.0,
+        }
+    }
+
+    pub fn new_free(id: u64, label: impl Into<String>, pos: Vec2, radius: f64) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            body_id: None,
+            local_offset: Vec2::ZERO,
+            pos,
+            radius: radius.clamp(0.14, 2.5),
+            idler_spin: 0.0,
+        }
+    }
+
+    pub fn world_pos(&self, scene: &Scene) -> Vec2 {
+        if let Some(bid) = self.body_id {
+            if let Some(b) = scene.body(bid) {
+                return b.local_to_world(self.local_offset);
+            }
+        }
+        self.pos
+    }
+
+    pub fn spin_angle(&self, scene: &Scene) -> f64 {
+        if let Some(bid) = self.body_id {
+            if let Some(b) = scene.body(bid) {
+                if !b.is_static && !b.lock_rotation {
+                    return b.angle;
+                }
+                if matches!(b.shape, Shape::Pulley { .. }) {
+                    return b.pulley_spin;
+                }
+            }
+        }
+        self.idler_spin
+    }
+}
+
+/// One connector waypoint inside a closed belt loop (`side`: +1.0 = CCW wrap, -1.0 = CW/crossed).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BeltNode {
+    pub connector_id: u64,
+    #[serde(default = "default_belt_side")]
+    pub side: f64,
+}
+
+fn default_belt_side() -> f64 {
+    1.0
+}
+
+/// Closed rotational drive belt connecting `X >= 2` [`BeltConnector`] sheaves into a circuit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Belt {
+    pub id: u64,
+    pub label: String,
+    pub nodes: Vec<BeltNode>,
+    #[serde(default = "default_belt_max_force")]
+    pub max_force: f64,
+    #[serde(default = "default_belt_grip")]
+    pub grip: f64,
+    #[serde(default)]
+    pub rest_length: f64,
+    #[serde(default = "default_belt_color")]
+    pub color: [u8; 3],
+    /// Accumulated belt travel distance (m) for animated rib rendering.
+    #[serde(skip)]
+    pub visual_offset: f64,
+}
+
+impl Belt {
+    pub fn new(id: u64, label: impl Into<String>, nodes: Vec<BeltNode>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            nodes,
+            max_force: default_belt_max_force(),
+            grip: default_belt_grip(),
+            rest_length: 0.0,
+            color: default_belt_color(),
+            visual_offset: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rod {
     pub id: u64,
@@ -1542,6 +1681,10 @@ pub struct Scene {
     #[serde(default)]
     pub cables: Vec<Cable>,
     #[serde(default)]
+    pub belt_connectors: Vec<BeltConnector>,
+    #[serde(default)]
+    pub belts: Vec<Belt>,
+    #[serde(default)]
     pub rods: Vec<Rod>,
     #[serde(default)]
     pub pins: Vec<PinJoint>,
@@ -1646,6 +1789,8 @@ impl Default for Scene {
             bodies: Vec::new(),
             springs: Vec::new(),
             cables: Vec::new(),
+            belt_connectors: Vec::new(),
+            belts: Vec::new(),
             rods: Vec::new(),
             pins: Vec::new(),
             forces: Vec::new(),
@@ -1673,6 +1818,22 @@ impl Scene {
 
     pub fn body_mut(&mut self, id: u64) -> Option<&mut Body> {
         self.bodies.iter_mut().find(|b| b.id == id)
+    }
+
+    pub fn belt_connector(&self, id: u64) -> Option<&BeltConnector> {
+        self.belt_connectors.iter().find(|c| c.id == id)
+    }
+
+    pub fn belt_connector_mut(&mut self, id: u64) -> Option<&mut BeltConnector> {
+        self.belt_connectors.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn belt(&self, id: u64) -> Option<&Belt> {
+        self.belts.iter().find(|b| b.id == id)
+    }
+
+    pub fn belt_mut(&mut self, id: u64) -> Option<&mut Belt> {
+        self.belts.iter_mut().find(|b| b.id == id)
     }
 
     pub fn anchor_world(&self, anchor: Anchor) -> Option<Vec2> {
@@ -1732,6 +1893,34 @@ impl Scene {
                 dev.target_pin_id = None;
             }
         }
+        let removed_conns: Vec<u64> = self
+            .belt_connectors
+            .iter()
+            .filter(|c| c.body_id == Some(body_id))
+            .map(|c| c.id)
+            .collect();
+        if !removed_conns.is_empty() {
+            self.belt_connectors
+                .retain(|c| !removed_conns.contains(&c.id));
+            self.prune_belts();
+        }
+    }
+
+    pub fn remove_belt_connector(&mut self, conn_id: u64) {
+        self.belt_connectors.retain(|c| c.id != conn_id);
+        self.prune_belts();
+    }
+
+    pub fn remove_belt(&mut self, belt_id: u64) {
+        self.belts.retain(|b| b.id != belt_id);
+    }
+
+    fn prune_belts(&mut self) {
+        let valid: Vec<u64> = self.belt_connectors.iter().map(|c| c.id).collect();
+        for belt in &mut self.belts {
+            belt.nodes.retain(|n| valid.contains(&n.connector_id));
+        }
+        self.belts.retain(|b| b.nodes.len() >= 2);
     }
 
     pub fn remove_circuit(&mut self, circuit_id: u64) {
@@ -1789,6 +1978,14 @@ pub struct CableTelemetry {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct BeltTelemetry {
+    pub current_length: f64,
+    pub belt_speed: f64,
+    pub tension: f64,
+    pub path_points: Vec<Vec2>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RodTelemetry {
     pub current_length: f64,
     pub axial_force: f64,
@@ -1827,6 +2024,7 @@ pub struct SimTelemetry {
     pub bodies: HashMap<u64, BodyTelemetry>,
     pub springs: HashMap<u64, SpringTelemetry>,
     pub cables: HashMap<u64, CableTelemetry>,
+    pub belts: HashMap<u64, BeltTelemetry>,
     pub rods: HashMap<u64, RodTelemetry>,
     pub pins: HashMap<u64, PinTelemetry>,
     pub circuits: HashMap<u64, CircuitEvalTelemetry>,

@@ -4,8 +4,9 @@ use crate::circuit::{
 use crate::collision::{detect_contacts, Contact};
 use crate::math::{cross_scalar_vec, Vec2};
 use crate::model::{
-    Anchor, Body, BodyTelemetry, Cable, CableTelemetry, CircuitInSource, ElectricDeviceKind,
-    ElectricDeviceTelemetry, PinTelemetry, RodTelemetry, Scene, Shape, SimTelemetry, SpringTelemetry,
+    polygon_signed_area, Anchor, Belt, BeltTelemetry, Body, BodyTelemetry, Cable, CableTelemetry,
+    CircuitInSource, ElectricDeviceKind, ElectricDeviceTelemetry, PinTelemetry, RodTelemetry,
+    Scene, Shape, SimTelemetry, SpringTelemetry,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +25,123 @@ pub struct CableGeometry {
     pub grad_b: Vec2,
     pub pulley_grads: Vec<PulleyContactGrad>,
     pub path_points: Vec<Vec2>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BeltGeometry {
+    pub length: f64,
+    pub path_points: Vec<Vec2>,
+}
+
+/// Default wrap side (`+1.0` CCW or `-1.0` CW) so newly drafted closed belt loops hug the exterior.
+pub fn default_belt_wrap_side(centers: &[Vec2]) -> f64 {
+    if centers.len() < 3 || polygon_signed_area(centers) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Computes exact closed-loop tangent-arc geometry for `X >= 2` sheaves `(center, radius, side)`.
+pub fn compute_belt_geometry_from_sheaves(sheaves: &[(Vec2, f64, f64)]) -> Option<BeltGeometry> {
+    let m = sheaves.len();
+    if m < 2 {
+        return None;
+    }
+
+    let mut r_in = vec![Vec2::Y; m];
+    let mut r_out = vec![Vec2::Y; m];
+
+    for k in 0..m {
+        let next = (k + 1) % m;
+        let (c1, r1_raw, s1_raw) = sheaves[k];
+        let (c2, r2_raw, s2_raw) = sheaves[next];
+        let r1 = r1_raw.max(0.05);
+        let r2 = r2_raw.max(0.05);
+        let s1 = if s1_raw >= 0.0 { 1.0 } else { -1.0 };
+        let s2 = if s2_raw >= 0.0 { 1.0 } else { -1.0 };
+
+        let diff = c2 - c1;
+        let d = diff.length();
+        if d < 1e-6 {
+            r_out[k] = Vec2::Y;
+            r_in[next] = Vec2::Y;
+            continue;
+        }
+        let e_hat = diff / d;
+        if s1 * s2 > 0.0 {
+            let cos_a = ((r1 - r2) / d).clamp(-1.0, 1.0);
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            let rad_dir = e_hat * cos_a - e_hat.perp() * (s1 * sin_a);
+            r_out[k] = rad_dir;
+            r_in[next] = rad_dir;
+        } else {
+            let cos_a = ((r1 + r2) / d).clamp(-1.0, 1.0);
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            let rad_dir = e_hat * cos_a - e_hat.perp() * (s1 * sin_a);
+            r_out[k] = rad_dir;
+            r_in[next] = -rad_dir;
+        }
+    }
+
+    let tau = std::f64::consts::TAU;
+    let mut total_length = 0.0;
+    let mut path_points = Vec::with_capacity(m * 16 + 1);
+
+    for k in 0..m {
+        let (ck, rk_raw, sk_raw) = sheaves[k];
+        let rk = rk_raw.max(0.05);
+        let sk = if sk_raw >= 0.0 { 1.0 } else { -1.0 };
+        let theta_in = r_in[k].angle();
+        let theta_out = r_out[k].angle();
+        let raw_arc = if sk > 0.0 {
+            (theta_out - theta_in).rem_euclid(tau)
+        } else {
+            (theta_in - theta_out).rem_euclid(tau)
+        };
+        let arc_angle = if raw_arc > tau - 1e-4 { 0.0 } else { raw_arc };
+        total_length += rk * arc_angle;
+
+        if arc_angle > 1e-4 {
+            let arc_steps = ((arc_angle / 0.22).ceil() as usize).clamp(2, 32);
+            for s in 0..=arc_steps {
+                let frac = s as f64 / arc_steps as f64;
+                let ang = theta_in + sk * arc_angle * frac;
+                path_points.push(ck + Vec2::from_angle(ang) * rk);
+            }
+        } else {
+            path_points.push(ck + r_in[k] * rk);
+        }
+
+        let next = (k + 1) % m;
+        let (cn, rn_raw, _) = sheaves[next];
+        let rn = rn_raw.max(0.05);
+        let t_out = ck + r_out[k] * rk;
+        let t_in_next = cn + r_in[next] * rn;
+        total_length += t_out.distance(t_in_next);
+    }
+
+    if let Some(&first) = path_points.first() {
+        path_points.push(first);
+    }
+
+    Some(BeltGeometry {
+        length: total_length,
+        path_points,
+    })
+}
+
+/// Computes exact closed-loop geometry for a `Belt` over its `BeltConnector`s.
+pub fn compute_belt_geometry(scene: &Scene, belt: &Belt) -> Option<BeltGeometry> {
+    if belt.nodes.len() < 2 {
+        return None;
+    }
+    let mut sheaves = Vec::with_capacity(belt.nodes.len());
+    for node in &belt.nodes {
+        let conn = scene.belt_connector(node.connector_id)?;
+        sheaves.push((conn.world_pos(scene), conn.radius, node.side));
+    }
+    compute_belt_geometry_from_sheaves(&sheaves)
 }
 
 /// Computes analytical projectile preview points `(points, apex, range_impact)` for a body
@@ -678,6 +796,7 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     telemetry.bodies.clear();
     telemetry.springs.clear();
     telemetry.cables.clear();
+    telemetry.belts.clear();
     telemetry.rods.clear();
     telemetry.pins.clear();
     telemetry.circuits.clear();
@@ -803,6 +922,20 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
                     current_length: geom.length,
                     tension: 0.0,
                     is_taut: geom.length >= c.length - 1e-4,
+                    path_points: geom.path_points,
+                },
+            );
+        }
+    }
+
+    for belt in &scene.belts {
+        if let Some(geom) = compute_belt_geometry(scene, belt) {
+            telemetry.belts.insert(
+                belt.id,
+                BeltTelemetry {
+                    current_length: geom.length,
+                    belt_speed: 0.0,
+                    tension: 0.0,
                     path_points: geom.path_points,
                 },
             );
@@ -1003,6 +1136,12 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         .enumerate()
         .map(|(i, b)| (b.id, i))
         .collect();
+    let conn_id_map: HashMap<u64, usize> = scene
+        .belt_connectors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id, i))
+        .collect();
 
     let mut sum_grav = vec![Vec2::ZERO; n_bodies];
     let mut sum_normal = vec![Vec2::ZERO; n_bodies];
@@ -1015,6 +1154,8 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     let mut last_contact_normal: Vec<Option<Vec2>> = vec![None; n_bodies];
 
     let mut sum_cable_tension = vec![0.0f64; scene.cables.len()];
+    let mut sum_belt_tension = vec![0.0f64; scene.belts.len()];
+    let mut sum_belt_speed = vec![0.0f64; scene.belts.len()];
     let mut sum_rod_force = vec![0.0f64; scene.rods.len()];
     let mut sum_pin_reaction = vec![Vec2::ZERO; scene.pins.len()];
     let mut sum_pin_motor_torque = vec![0.0f64; scene.pins.len()];
@@ -1706,6 +1847,22 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             }
         }
 
+        // Solve closed-loop rotational drive belts connecting X >= 2 belt connectors.
+        if !scene.belts.is_empty() {
+            let belt_passes = if scene.belts.len() > 1 { 2 } else { 1 };
+            for pass in 0..belt_passes {
+                let advance_visual = pass + 1 == belt_passes;
+                for bi in 0..scene.belts.len() {
+                    let (v_belt, tension) =
+                        solve_belt_substep(scene, bi, &id_map, &conn_id_map, h, advance_visual);
+                    sum_belt_tension[bi] += tension;
+                    if advance_visual {
+                        sum_belt_speed[bi] += v_belt;
+                    }
+                }
+            }
+        }
+
         for ci in 0..scene.cables.len() {
             sum_cable_tension[ci] += sub_cable_lambda[ci] * inv_h2;
         }
@@ -1722,6 +1879,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     telemetry.bodies.clear();
     telemetry.springs.clear();
     telemetry.cables.clear();
+    telemetry.belts.clear();
     telemetry.rods.clear();
     telemetry.pins.clear();
     telemetry.circuits.clear();
@@ -1807,6 +1965,20 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         }
     }
 
+    for (bi, belt) in scene.belts.iter().enumerate() {
+        if let Some(geom) = compute_belt_geometry(scene, belt) {
+            telemetry.belts.insert(
+                belt.id,
+                BeltTelemetry {
+                    current_length: geom.length,
+                    belt_speed: sum_belt_speed[bi] * inv_sub,
+                    tension: sum_belt_tension[bi] * inv_sub,
+                    path_points: geom.path_points,
+                },
+            );
+        }
+    }
+
     for (ri, r) in scene.rods.iter().enumerate() {
         if let (Some(pa), Some(pb)) = (scene.anchor_world(r.a), scene.anchor_world(r.b)) {
             telemetry.rods.insert(
@@ -1835,6 +2007,156 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
     telemetry.circuits = last_circuit_tels;
     telemetry.electric_devices = prev_dev_tel;
     telemetry.record_history(scene);
+}
+
+/// Solves rotational impulse exchange across all `BeltConnector`s in `scene.belts[bi]`
+/// conserving net belt impulse (`sum J_i = 0`) with per-sheave slip clamping (`|J_i| <= max_force * h`).
+/// Returns `(belt_speed_m_s, transmitted_tension_N)`.
+fn solve_belt_substep(
+    scene: &mut Scene,
+    bi: usize,
+    id_map: &HashMap<u64, usize>,
+    conn_id_map: &HashMap<u64, usize>,
+    h: f64,
+    advance_visual: bool,
+) -> (f64, f64) {
+    struct DynNode {
+        body_idx: usize,
+        side: f64,
+        radius: f64,
+        inv_i: f64,
+        eff_mass: f64,
+        rim_vel: f64,
+    }
+
+    let (nodes, grip, max_force) = {
+        let belt = &scene.belts[bi];
+        if belt.nodes.len() < 2 {
+            return (0.0, 0.0);
+        }
+        (
+            belt.nodes.clone(),
+            belt.grip.clamp(0.0, 1.0),
+            belt.max_force.max(0.0),
+        )
+    };
+
+    let mut dyn_nodes: Vec<DynNode> = Vec::with_capacity(nodes.len());
+    let mut idlers: Vec<(usize, Option<usize>, f64, f64)> = Vec::new();
+
+    for node in &nodes {
+        let Some(&conn_idx) = conn_id_map.get(&node.connector_id) else {
+            continue;
+        };
+        let conn = &scene.belt_connectors[conn_idx];
+        let r = conn.radius.max(0.05);
+        let s = if node.side >= 0.0 { 1.0 } else { -1.0 };
+        let b_idx_opt = conn.body_id.and_then(|bid| id_map.get(&bid).copied());
+
+        if let Some(b_idx) = b_idx_opt {
+            let inv_i = scene.bodies[b_idx].inv_inertia();
+            if inv_i > 1e-12 {
+                if !dyn_nodes.iter().any(|d| d.body_idx == b_idx) {
+                    let eff_mass = 1.0 / (inv_i * r * r);
+                    let rim_vel = s * r * scene.bodies[b_idx].omega;
+                    dyn_nodes.push(DynNode {
+                        body_idx: b_idx,
+                        side: s,
+                        radius: r,
+                        inv_i,
+                        eff_mass,
+                        rim_vel,
+                    });
+                }
+                continue;
+            }
+        }
+        idlers.push((conn_idx, b_idx_opt, s, r));
+    }
+
+    let (v_belt, tension) = if dyn_nodes.is_empty() {
+        (0.0, 0.0)
+    } else if dyn_nodes.len() == 1 {
+        (dyn_nodes[0].rim_vel, 0.0)
+    } else {
+        let n = dyn_nodes.len();
+        let j_lim = max_force * h;
+        let total_m: f64 = dyn_nodes.iter().map(|d| d.eff_mass).sum();
+        if grip <= 1e-6 || j_lim <= 1e-12 || total_m <= 1e-12 {
+            let v_avg = dyn_nodes.iter().map(|d| d.eff_mass * d.rim_vel).sum::<f64>()
+                / total_m.max(1e-12);
+            (v_avg, 0.0)
+        } else {
+            let mut clamped: Vec<Option<f64>> = vec![None; n];
+            let mut v_cand = 0.0;
+            for _ in 0..=n {
+                let mut sum_m = 0.0;
+                let mut sum_mu = 0.0;
+                let mut sum_jc = 0.0;
+                for (k, d) in dyn_nodes.iter().enumerate() {
+                    if let Some(jc) = clamped[k] {
+                        sum_jc += jc;
+                    } else {
+                        sum_m += d.eff_mass;
+                        sum_mu += d.eff_mass * d.rim_vel;
+                    }
+                }
+                if sum_m <= 1e-12 {
+                    break;
+                }
+                v_cand = (sum_mu - sum_jc / grip) / sum_m;
+                let mut worst_idx = None;
+                let mut worst_excess = 1e-12;
+                let mut worst_j = 0.0;
+                for (k, d) in dyn_nodes.iter().enumerate() {
+                    if clamped[k].is_none() {
+                        let jk = grip * d.eff_mass * (v_cand - d.rim_vel);
+                        let excess = jk.abs() - j_lim;
+                        if excess > worst_excess {
+                            worst_excess = excess;
+                            worst_idx = Some(k);
+                            worst_j = jk.clamp(-j_lim, j_lim);
+                        }
+                    }
+                }
+                if let Some(wi) = worst_idx {
+                    clamped[wi] = Some(worst_j);
+                } else {
+                    break;
+                }
+            }
+
+            let mut abs_j_sum = 0.0;
+            for (k, d) in dyn_nodes.iter().enumerate() {
+                let jk = clamped[k].unwrap_or_else(|| {
+                    (grip * d.eff_mass * (v_cand - d.rim_vel)).clamp(-j_lim, j_lim)
+                });
+                scene.bodies[d.body_idx].omega += d.side * d.radius * jk * d.inv_i;
+                abs_j_sum += jk.abs();
+            }
+            let v_post = dyn_nodes
+                .iter()
+                .map(|d| d.eff_mass * (d.side * d.radius * scene.bodies[d.body_idx].omega))
+                .sum::<f64>()
+                / total_m;
+            (v_post, 0.5 * abs_j_sum / h.max(1e-9))
+        }
+    };
+
+    if advance_visual {
+        scene.belts[bi].visual_offset += v_belt * h;
+        for (conn_idx, b_idx_opt, s, r) in idlers {
+            let dtheta = s * v_belt * h / r;
+            scene.belt_connectors[conn_idx].idler_spin += dtheta;
+            if let Some(b_idx) = b_idx_opt {
+                if matches!(scene.bodies[b_idx].shape, Shape::Pulley { .. }) {
+                    scene.bodies[b_idx].pulley_spin += dtheta;
+                }
+            }
+        }
+    }
+
+    (v_belt, tension)
 }
 
 #[cfg(test)]
@@ -2691,6 +3013,249 @@ mod tests {
             scene.body(cog_id).unwrap().omega < 7.95,
             "electrical load should apply real braking torque to cogwheel: omega={}",
             scene.body(cog_id).unwrap().omega
+        );
+    }
+
+    #[test]
+    fn belt_geometry_matches_analytical_perimeter_and_crossed_tangents() {
+        let open = compute_belt_geometry_from_sheaves(&[
+            (Vec2::new(0.0, 0.0), 1.0, 1.0),
+            (Vec2::new(4.0, 0.0), 1.0, 1.0),
+        ])
+        .unwrap();
+        let expected_open = 8.0 + std::f64::consts::TAU;
+        assert!(
+            (open.length - expected_open).abs() < 1e-6,
+            "open belt length {} != {expected_open}",
+            open.length
+        );
+
+        let crossed = compute_belt_geometry_from_sheaves(&[
+            (Vec2::new(0.0, 0.0), 1.0, 1.0),
+            (Vec2::new(4.0, 0.0), 1.0, -1.0),
+        ])
+        .unwrap();
+        let expected_crossed = 4.0 * 3.0_f64.sqrt() + 8.0 * std::f64::consts::FRAC_PI_3;
+        assert!(
+            (crossed.length - expected_crossed).abs() < 1e-6,
+            "crossed belt length {} != {expected_crossed}",
+            crossed.length
+        );
+
+        let tri_centers = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 0.0),
+            Vec2::new(2.0, 2.0 * 3.0_f64.sqrt()),
+        ];
+        let side = default_belt_wrap_side(&tri_centers);
+        assert!(side > 0.0);
+        let tri = compute_belt_geometry_from_sheaves(&[
+            (tri_centers[0], 0.5, side),
+            (tri_centers[1], 0.5, side),
+            (tri_centers[2], 0.5, side),
+        ])
+        .unwrap();
+        let expected_tri = 12.0 + std::f64::consts::PI;
+        assert!(
+            (tri.length - expected_tri).abs() < 1e-6,
+            "3-connector belt length {} != {expected_tri}",
+            tri.length
+        );
+    }
+
+    #[test]
+    fn multi_connector_belt_circuit_drives_cogwheel_pulley_wheel_and_dynamo() {
+        use crate::model::{Belt, BeltConnector, BeltNode};
+
+        let mut scene = Scene::default();
+        scene.settings.gravity = 0.0;
+
+        // 1. Motorized driver cogwheel.
+        let driver_id = scene.alloc_id();
+        let mut driver = Body::new(
+            driver_id,
+            "Driver Cog",
+            Shape::Cogwheel {
+                radius: 0.85,
+                teeth: 12,
+                tooth_depth: 0.14,
+            },
+            Vec2::new(0.0, 2.0),
+        );
+        driver.mass = 3.0;
+        scene.bodies.push(driver);
+        let p_drv = scene.alloc_id();
+        let mut drv_pin = PinJoint::new(
+            p_drv,
+            "Drive Pin",
+            Anchor::Body {
+                body_id: driver_id,
+                local: Vec2::ZERO,
+            },
+            Anchor::World(Vec2::new(0.0, 2.0)),
+        );
+        drv_pin.motor_enabled = true;
+        drv_pin.motor_speed = 6.0;
+        drv_pin.max_motor_torque = 120.0;
+        scene.pins.push(drv_pin);
+
+        // 2. Static idler pulley wheel.
+        let pulley_id = scene.alloc_id();
+        let pulley = Body::new(
+            pulley_id,
+            "Idler Pulley",
+            Shape::Pulley { radius: 0.4 },
+            Vec2::new(3.0, 4.0),
+        );
+        scene.bodies.push(pulley);
+
+        // 3. Driven wheel (half connector radius, crossed wrap -> 2:1 step-up & reversed spin).
+        let wheel_id = scene.alloc_id();
+        let mut wheel = Body::new(
+            wheel_id,
+            "Driven Wheel",
+            Shape::Wheel {
+                radius: 0.55,
+                grip: 1.0,
+            },
+            Vec2::new(6.0, 2.0),
+        );
+        wheel.mass = 1.5;
+        scene.bodies.push(wheel);
+        let p_whl = scene.alloc_id();
+        scene.pins.push(PinJoint::new(
+            p_whl,
+            "Wheel Pin",
+            Anchor::Body {
+                body_id: wheel_id,
+                local: Vec2::ZERO,
+            },
+            Anchor::World(Vec2::new(6.0, 2.0)),
+        ));
+
+        // 4. Output cogwheel with external Dynamo feeding a DynamoLab circuit + Lamp.
+        let out_cog_id = scene.alloc_id();
+        let mut out_cog = Body::new(
+            out_cog_id,
+            "Dynamo Cog",
+            Shape::Cogwheel {
+                radius: 0.85,
+                teeth: 12,
+                tooth_depth: 0.14,
+            },
+            Vec2::new(3.0, 0.0),
+        );
+        out_cog.mass = 2.0;
+        scene.bodies.push(out_cog);
+        let p_out = scene.alloc_id();
+        scene.pins.push(PinJoint::new(
+            p_out,
+            "Dynamo Pin",
+            Anchor::Body {
+                body_id: out_cog_id,
+                local: Vec2::ZERO,
+            },
+            Anchor::World(Vec2::new(3.0, 0.0)),
+        ));
+
+        // Mount 4 belt connectors and close a 4-connector belt circuit.
+        let c1 = scene.alloc_id();
+        let mut bc1 = BeltConnector::new_on_body(c1, "BC1", scene.body(driver_id).unwrap(), Vec2::ZERO);
+        bc1.radius = 0.6;
+        let c2 = scene.alloc_id();
+        let bc2 = BeltConnector::new_on_body(c2, "BC2", scene.body(pulley_id).unwrap(), Vec2::ZERO);
+        let c3 = scene.alloc_id();
+        let mut bc3 = BeltConnector::new_on_body(c3, "BC3", scene.body(wheel_id).unwrap(), Vec2::ZERO);
+        bc3.radius = 0.3;
+        let c4 = scene.alloc_id();
+        let mut bc4 = BeltConnector::new_on_body(c4, "BC4", scene.body(out_cog_id).unwrap(), Vec2::ZERO);
+        bc4.radius = 0.6;
+        scene.belt_connectors.extend([bc1, bc2, bc3, bc4]);
+
+        let belt_id = scene.alloc_id();
+        let belt = Belt::new(
+            belt_id,
+            "Main Belt",
+            vec![
+                BeltNode { connector_id: c1, side: 1.0 },
+                BeltNode { connector_id: c4, side: 1.0 },
+                BeltNode { connector_id: c3, side: -1.0 },
+                BeltNode { connector_id: c2, side: 1.0 },
+            ],
+        );
+        scene.belts.push(belt);
+
+        // External dynamo on out_cog -> DynamoLab circuit -> Lamp.
+        let dyn_id = scene.alloc_id();
+        let mut dyn_dev = crate::model::ElectricDevice::new(
+            dyn_id,
+            "Belt Dynamo",
+            ElectricDeviceKind::Dynamo,
+            Vec2::ZERO,
+        );
+        dyn_dev.target_pin_id = Some(p_out);
+        scene.electric_devices.push(dyn_dev);
+
+        let schematic = crate::circuit::CircuitSchematic::from_template(
+            crate::circuit::CircuitTemplate::DynamoLab,
+        );
+        let in_port_id = schematic.workspace_input_ports()[0].0;
+        let out_port_id = schematic.workspace_output_ports()[0].0;
+        let cm_id = scene.alloc_id();
+        let mut cm = crate::model::CircuitModule {
+            id: cm_id,
+            label: "Circuit Box".to_string(),
+            pos: Vec2::new(6.5, 0.0),
+            schematic,
+            in_links: Vec::new(),
+            mounted_body: None,
+        };
+        cm.set_link(in_port_id, Some(CircuitInSource::Dynamo(dyn_id)));
+        scene.circuits.push(cm);
+
+        let lamp_id = scene.alloc_id();
+        let mut lamp = crate::model::ElectricDevice::new(
+            lamp_id,
+            "Belt Lamp",
+            ElectricDeviceKind::Light,
+            Vec2::new(9.0, 0.0),
+        );
+        lamp.source_circuit_id = Some(cm_id);
+        lamp.source_port_id = Some(out_port_id);
+        scene.electric_devices.push(lamp);
+
+        let mut tel = SimTelemetry::default();
+        for _ in 0..90 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+
+        let w_drv = scene.body(driver_id).unwrap().omega;
+        let w_whl = scene.body(wheel_id).unwrap().omega;
+        let w_out = scene.body(out_cog_id).unwrap().omega;
+        let p_spin = scene.body(pulley_id).unwrap().pulley_spin;
+        let b_tel = &tel.belts[&belt_id];
+        let lamp_tel = &tel.electric_devices[&lamp_id];
+
+        assert!((w_drv - 6.0).abs() < 0.3, "driver omega={w_drv}");
+        assert!(
+            (w_whl - (-12.0)).abs() < 0.7,
+            "crossed 0.6:0.3 wheel should spin at ~ -12 rad/s, got {w_whl}"
+        );
+        assert!(
+            (w_out - 6.0).abs() < 0.4,
+            "1:1 output dynamo cog should spin at ~ 6 rad/s, got {w_out}"
+        );
+        assert!(
+            p_spin > 5.0,
+            "static idler pulley should spin visually with belt, got {p_spin}"
+        );
+        assert!(
+            (b_tel.belt_speed - 3.6).abs() < 0.3 && b_tel.tension > 0.5,
+            "belt telemetry mismatch: {b_tel:?}"
+        );
+        assert!(
+            lamp_tel.power > 3.0,
+            "belt-driven dynamo should power circuit lamp: {lamp_tel:?}"
         );
     }
 }

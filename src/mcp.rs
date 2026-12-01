@@ -1029,6 +1029,8 @@ impl McpServer {
             "bodies": bodies,
             "springs": self.scene.springs,
             "cables": self.scene.cables,
+            "belt_connectors": self.scene.belt_connectors,
+            "belts": self.scene.belts,
             "rods": self.scene.rods,
             "pins": self.scene.pins,
             "forces": self.scene.forces,
@@ -1092,12 +1094,29 @@ impl McpServer {
                 })
             })
             .collect();
+        let belts: Vec<Value> = self
+            .scene
+            .belts
+            .iter()
+            .map(|b| {
+                let bt = self.telemetry.belts.get(&b.id);
+                json!({
+                    "id": b.id,
+                    "label": b.label,
+                    "connectors": b.nodes.len(),
+                    "belt_speed_ms": round4(bt.map(|x| x.belt_speed).unwrap_or(0.0)),
+                    "tension_n": round4(bt.map(|x| x.tension).unwrap_or(0.0)),
+                    "current_length_m": round4(bt.map(|x| x.current_length).unwrap_or(b.rest_length))
+                })
+            })
+            .collect();
         json!({
             "scene": self.scene.name,
             "sim_time": round4(self.telemetry.sim_time),
             "energy": self.energy_json(),
             "dynamic_bodies": dynamic_bodies,
             "cables": cables,
+            "belts": belts,
             "springs": springs
         })
     }

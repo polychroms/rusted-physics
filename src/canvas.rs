@@ -2,11 +2,14 @@
 
 use crate::math::{dist_to_segment, Vec2};
 use crate::model::{
-    cogwheel_params, Anchor, Body, Cable, CircuitInSource, CircuitModule, ElectricDevice,
-    ElectricDeviceKind, FluidZone, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry,
-    Spring,
+    cogwheel_params, Anchor, Belt, BeltConnector, Body, Cable, CircuitInSource, CircuitModule,
+    ElectricDevice, ElectricDeviceKind, FluidZone, PinJoint, PulleyWaypoint, Rod, Scene, Shape,
+    SimTelemetry, Spring,
 };
-use crate::physics::{compute_cable_geometry, compute_projectile_preview};
+use crate::physics::{
+    compute_belt_geometry, compute_belt_geometry_from_sheaves, compute_cable_geometry,
+    compute_projectile_preview, default_belt_wrap_side,
+};
 use crate::theme::StudioTheme;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2,
@@ -17,6 +20,8 @@ pub enum Selection {
     Body(u64),
     Spring(u64),
     Cable(u64),
+    BeltConnector(u64),
+    Belt(u64),
     Rod(u64),
     Pin(u64),
     Force(u64),
@@ -127,6 +132,14 @@ impl Camera {
             max_x = max_x.max(fmax.x);
             min_y = min_y.min(fmin.y);
             max_y = max_y.max(fmax.y);
+        }
+        for bc in &scene.belt_connectors {
+            has_focus = true;
+            let wp = bc.world_pos(scene);
+            min_x = min_x.min(wp.x - bc.radius);
+            max_x = max_x.max(wp.x + bc.radius);
+            min_y = min_y.min(wp.y - bc.radius);
+            max_y = max_y.max(wp.y + bc.radius);
         }
         if !has_focus {
             self.center = Vec2::new(0.0, 3.0);
@@ -333,6 +346,18 @@ pub fn hit_circuit_pin(
     None
 }
 
+/// Generous disc hit-test for `BeltConnector`s while routing belts or placing connectors.
+pub fn hit_belt_connector(scene: &Scene, world_pos: Vec2, cam: &Camera) -> Option<u64> {
+    let min_r = 16.0 / cam.ppm;
+    for bc in scene.belt_connectors.iter().rev() {
+        let wp = bc.world_pos(scene);
+        if wp.distance(world_pos) <= bc.radius.max(min_r) {
+            return Some(bc.id);
+        }
+    }
+    None
+}
+
 /// Hit-tests all scene elements at `world_pos`.
 pub fn hit_test(
     scene: &Scene,
@@ -360,6 +385,19 @@ pub fn hit_test(
             if pos.distance(world_pos) <= tol * 1.25 {
                 return Some(Selection::Pin(p.id));
             }
+        }
+    }
+
+    for bc in scene.belt_connectors.iter().rev() {
+        let wp = bc.world_pos(scene);
+        let d = wp.distance(world_pos);
+        let hit = if bc.body_id.is_none() {
+            d <= bc.radius.max(tol * 1.35)
+        } else {
+            (d - bc.radius).abs() <= tol * 0.95
+        };
+        if hit {
+            return Some(Selection::BeltConnector(bc.id));
         }
     }
 
@@ -406,6 +444,19 @@ pub fn hit_test(
         for w in pts.windows(2) {
             if dist_to_segment(world_pos, w[0], w[1]) <= tol {
                 return Some(Selection::Cable(c.id));
+            }
+        }
+    }
+    for belt in scene.belts.iter().rev() {
+        let pts = telemetry
+            .belts
+            .get(&belt.id)
+            .map(|bt| bt.path_points.clone())
+            .or_else(|| compute_belt_geometry(scene, belt).map(|g| g.path_points))
+            .unwrap_or_default();
+        for w in pts.windows(2) {
+            if dist_to_segment(world_pos, w[0], w[1]) <= tol * 1.25 {
+                return Some(Selection::Belt(belt.id));
             }
         }
     }
@@ -499,6 +550,14 @@ pub fn draw_scene(
     for c in &scene.cables {
         let sel = selection == Some(Selection::Cable(c.id));
         draw_cable(painter, rect, scene, c, telemetry, cam, &pal, sel);
+    }
+    for bc in &scene.belt_connectors {
+        let sel = selection == Some(Selection::BeltConnector(bc.id));
+        draw_belt_connector(painter, rect, scene, bc, cam, &pal, sel);
+    }
+    for belt in &scene.belts {
+        let sel = selection == Some(Selection::Belt(belt.id));
+        draw_belt(painter, rect, scene, belt, telemetry, cam, &pal, sel);
     }
     for r in &scene.rods {
         let sel = selection == Some(Selection::Rod(r.id));
@@ -1863,6 +1922,277 @@ pub fn draw_cable_preview(
             cam.world_to_screen(cursor_world, rect) + EguiVec2::new(14.0, -16.0),
             &label,
             pal.selection,
+            pal,
+        );
+    }
+}
+
+fn draw_belt_connector(
+    painter: &Painter,
+    rect: Rect,
+    scene: &Scene,
+    bc: &BeltConnector,
+    cam: &Camera,
+    pal: &Palette,
+    selected: bool,
+) {
+    let wp = bc.world_pos(scene);
+    let c = cam.world_to_screen(wp, rect);
+    let r_px = (bc.radius * cam.ppm) as f32;
+    let spin = bc.spin_angle(scene);
+    let is_dark = pal.bg.r() < 40;
+
+    // Translucent metallic sheave flange so cogwheel teeth underneath stay legible.
+    let fill = if bc.body_id.is_none() {
+        if is_dark {
+            Color32::from_rgba_unmultiplied(100, 116, 139, 170)
+        } else {
+            Color32::from_rgba_unmultiplied(148, 163, 184, 185)
+        }
+    } else if is_dark {
+        Color32::from_rgba_unmultiplied(51, 65, 85, 115)
+    } else {
+        Color32::from_rgba_unmultiplied(148, 163, 184, 110)
+    };
+    let flange_col = if selected {
+        pal.selection
+    } else if is_dark {
+        Color32::from_rgb(186, 204, 224)
+    } else {
+        Color32::from_rgb(51, 65, 85)
+    };
+    let groove_col = if is_dark {
+        Color32::from_rgb(30, 41, 59)
+    } else {
+        Color32::from_rgb(100, 116, 139)
+    };
+
+    painter.circle_filled(c, r_px.max(5.0), fill);
+    if r_px > 6.0 {
+        painter.circle_stroke(c, (r_px - 2.0).max(3.0), Stroke::new(2.0_f32, groove_col));
+    }
+    painter.circle_stroke(
+        c,
+        r_px.max(5.0),
+        Stroke::new(if selected { 2.8_f32 } else { 1.7_f32 }, flange_col),
+    );
+
+    // Three spinning groove ticks showing angular speed clearly on cogwheels, wheels, pulleys & idlers.
+    let spoke_in = (r_px * 0.32).max(2.5);
+    let spoke_out = (r_px * 0.86).max(4.0);
+    for k in 0..3 {
+        let ang = spin + (k as f64) * std::f64::consts::TAU / 3.0;
+        let dir = Vec2::from_angle(ang);
+        let p0 = Pos2::new(c.x + dir.x as f32 * spoke_in, c.y - dir.y as f32 * spoke_in);
+        let p1 = Pos2::new(c.x + dir.x as f32 * spoke_out, c.y - dir.y as f32 * spoke_out);
+        painter.line_segment([p0, p1], Stroke::new(1.5_f32, flange_col));
+    }
+    painter.circle_filled(c, (r_px * 0.22).clamp(2.8, 5.5), flange_col);
+    painter.circle_filled(c, (r_px * 0.10).clamp(1.3, 2.6), pal.bg);
+
+    if selected {
+        draw_badge(
+            painter,
+            c + EguiVec2::new(0.0, -(r_px + 14.0)),
+            &format!("{} (R={:.2}m)", bc.label, bc.radius),
+            pal.selection,
+            pal,
+        );
+    }
+}
+
+fn draw_belt(
+    painter: &Painter,
+    rect: Rect,
+    scene: &Scene,
+    belt: &Belt,
+    telemetry: &SimTelemetry,
+    cam: &Camera,
+    pal: &Palette,
+    selected: bool,
+) {
+    let (pts, belt_speed, tension) = if let Some(bt) = telemetry.belts.get(&belt.id) {
+        (bt.path_points.clone(), bt.belt_speed, bt.tension)
+    } else if let Some(geom) = compute_belt_geometry(scene, belt) {
+        (geom.path_points, 0.0, 0.0)
+    } else {
+        return;
+    };
+    if pts.len() < 2 {
+        return;
+    }
+
+    let spts: Vec<Pos2> = pts.iter().map(|&p| cam.world_to_screen(p, rect)).collect();
+    let is_dark = pal.bg.r() < 40;
+    let body_col = if selected {
+        pal.selection
+    } else if is_dark {
+        Color32::from_rgb(
+            belt.color[0].saturating_add(44),
+            belt.color[1].saturating_add(50),
+            belt.color[2].saturating_add(62),
+        )
+    } else {
+        Color32::from_rgb(belt.color[0], belt.color[1], belt.color[2])
+    };
+    let outline_col = if selected {
+        Color32::from_rgba_unmultiplied(251, 191, 36, 90)
+    } else if is_dark {
+        Color32::from_rgb(15, 23, 42)
+    } else {
+        Color32::from_rgb(148, 163, 184)
+    };
+    let rib_col = if selected {
+        Color32::from_rgb(255, 251, 235)
+    } else if is_dark {
+        Color32::from_rgb(245, 158, 11)
+    } else {
+        Color32::from_rgb(217, 119, 6)
+    };
+
+    painter.add(egui::Shape::line(
+        spts.clone(),
+        Stroke::new(if selected { 7.5_f32 } else { 6.0_f32 }, outline_col),
+    ));
+    painter.add(egui::Shape::line(
+        spts,
+        Stroke::new(if selected { 4.4_f32 } else { 3.6_f32 }, body_col),
+    ));
+
+    // Animated belt tread ribs spaced along perimeter by `belt.visual_offset`.
+    let spacing_m = (20.0 / cam.ppm).clamp(0.16, 0.55);
+    let mut dist_accum = 0.0;
+    let mut next_mark = belt.visual_offset.rem_euclid(spacing_m);
+    for w in pts.windows(2) {
+        let seg = w[1] - w[0];
+        let seg_len = seg.length();
+        if seg_len <= 1e-6 {
+            continue;
+        }
+        let dir = seg / seg_len;
+        let perp = dir.perp();
+        let seg_end = dist_accum + seg_len;
+        while next_mark <= seg_end {
+            let local_t = ((next_mark - dist_accum) / seg_len).clamp(0.0, 1.0);
+            let wp = w[0] + seg * local_t;
+            let sp = cam.world_to_screen(wp, rect);
+            let half = EguiVec2::new(perp.x as f32 * 3.0, -perp.y as f32 * 3.0);
+            painter.line_segment([sp - half, sp + half], Stroke::new(1.7_f32, rib_col));
+            next_mark += spacing_m;
+        }
+        dist_accum = seg_end;
+    }
+
+    if selected || tension > 0.25 {
+        let mid_idx = pts.len() / 2;
+        let sp = cam.world_to_screen(pts[mid_idx], rect);
+        let txt = if tension > 0.25 || belt_speed.abs() > 0.05 {
+            format!("{} · {:.1} m/s · {:.1} N", belt.label, belt_speed.abs(), tension)
+        } else {
+            format!("{} ({} conn)", belt.label, belt.nodes.len())
+        };
+        draw_badge(
+            painter,
+            sp + EguiVec2::new(0.0, -14.0),
+            &txt,
+            if selected {
+                pal.selection
+            } else {
+                Color32::from_rgb(245, 158, 11)
+            },
+            pal,
+        );
+    }
+}
+
+/// Live preview while drafting a closed belt circuit across `X >= 2` connectors.
+pub fn draw_belt_preview(
+    painter: &Painter,
+    rect: Rect,
+    scene: &Scene,
+    node_ids: &[u64],
+    hover_world: Vec2,
+    hover_conn_id: Option<u64>,
+    cam: &Camera,
+    pal: &Palette,
+) {
+    let mut centers: Vec<Vec2> = Vec::with_capacity(node_ids.len() + 1);
+    let mut radii: Vec<f64> = Vec::with_capacity(node_ids.len() + 1);
+
+    for (idx, &cid) in node_ids.iter().enumerate() {
+        let Some(bc) = scene.belt_connector(cid) else {
+            continue;
+        };
+        let wp = bc.world_pos(scene);
+        centers.push(wp);
+        radii.push(bc.radius);
+        let sp = cam.world_to_screen(wp, rect);
+        let r_px = (bc.radius * cam.ppm) as f32;
+        let ring_col = if idx == 0 && node_ids.len() >= 2 {
+            Color32::from_rgb(34, 197, 94)
+        } else {
+            pal.selection
+        };
+        painter.circle_stroke(sp, r_px.max(8.0) + 3.0, Stroke::new(2.4_f32, ring_col));
+        draw_badge(
+            painter,
+            sp + EguiVec2::new(0.0, -(r_px.max(8.0) + 12.0)),
+            &format!("#{}", idx + 1),
+            ring_col,
+            pal,
+        );
+    }
+
+    let closing_first = node_ids.len() >= 2 && hover_conn_id == node_ids.first().copied();
+    if !closing_first {
+        if let Some(hcid) = hover_conn_id {
+            if !node_ids.contains(&hcid) {
+                if let Some(bc) = scene.belt_connector(hcid) {
+                    centers.push(bc.world_pos(scene));
+                    radii.push(bc.radius);
+                }
+            }
+        } else {
+            centers.push(hover_world);
+            radii.push(0.28);
+        }
+    }
+
+    let side = default_belt_wrap_side(&centers);
+    let sheaves: Vec<(Vec2, f64, f64)> = centers
+        .iter()
+        .zip(radii.iter())
+        .map(|(&c, &r)| (c, r, side))
+        .collect();
+
+    if let Some(geom) = compute_belt_geometry_from_sheaves(&sheaves) {
+        let spts: Vec<Pos2> = geom
+            .path_points
+            .iter()
+            .map(|&p| cam.world_to_screen(p, rect))
+            .collect();
+        let stroke_col = if closing_first {
+            Color32::from_rgb(34, 197, 94)
+        } else {
+            pal.selection
+        };
+        painter.add(egui::Shape::line(spts, Stroke::new(3.2_f32, stroke_col)));
+        let label = if closing_first {
+            format!("Close belt ({} connectors · {:.2} m)", node_ids.len(), geom.length)
+        } else if node_ids.len() >= 2 {
+            format!(
+                "Belt: {} connectors · {:.2} m (click #1 or Enter to close)",
+                node_ids.len(),
+                geom.length
+            )
+        } else {
+            format!("Belt: {} connector · click next wheel/pulley/connector", node_ids.len())
+        };
+        draw_badge(
+            painter,
+            cam.world_to_screen(hover_world, rect) + EguiVec2::new(14.0, -16.0),
+            &label,
+            stroke_col,
             pal,
         );
     }

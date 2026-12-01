@@ -144,6 +144,7 @@ pub enum ToolIconKind {
     Pulley,
     Spring,
     Cable,
+    Belt,
     Rod,
     PinMotor,
     Force,
@@ -282,6 +283,24 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, kind: ToolIconKind, color:
             painter.add(egui::Shape::line(pts, s));
             painter.circle_filled(Pos2::new(r.left() + 1.0, r.top() + 2.0), 2.0, color);
             painter.circle_filled(Pos2::new(r.right() - 1.0, r.top() + 2.0), 2.0, color);
+        }
+        ToolIconKind::Belt => {
+            let c1 = Pos2::new(r.left() + r.width() * 0.28, c.y + 1.5);
+            let c2 = Pos2::new(r.right() - r.width() * 0.24, c.y - 1.5);
+            let r1 = (r.width().min(r.height()) * 0.28).max(3.0);
+            let r2 = (r1 * 0.72).max(2.2);
+            painter.circle_stroke(c1, r1, Stroke::new(1.5_f32, color));
+            painter.circle_filled(c1, 1.5, color);
+            painter.circle_stroke(c2, r2, Stroke::new(1.5_f32, color));
+            painter.circle_filled(c2, 1.3, color);
+            painter.line_segment(
+                [Pos2::new(c1.x, c1.y - r1), Pos2::new(c2.x, c2.y - r2)],
+                Stroke::new(1.6_f32, color),
+            );
+            painter.line_segment(
+                [Pos2::new(c1.x, c1.y + r1), Pos2::new(c2.x, c2.y + r2)],
+                Stroke::new(1.6_f32, color),
+            );
         }
         ToolIconKind::Rod => {
             let a = Pos2::new(r.left() + 2.0, r.bottom() - 2.0);

@@ -1,8 +1,8 @@
 use crate::canvas::{
     body_rotation_handle_world, body_velocity_handle_world, draw_arrow, draw_badge,
-    draw_cable_preview, draw_electric_wire_curve, draw_measurement_overlay, draw_scale_bar,
-    draw_scene, draw_selection_handles, draw_spring_coil, hit_circuit_pin, hit_test, palette,
-    resolve_anchor, Camera, Selection, ViewOptions,
+    draw_belt_preview, draw_cable_preview, draw_electric_wire_curve, draw_measurement_overlay,
+    draw_scale_bar, draw_scene, draw_selection_handles, draw_spring_coil, hit_belt_connector,
+    hit_circuit_pin, hit_test, palette, resolve_anchor, Camera, Selection, ViewOptions,
 };
 use crate::circuit::CircuitCompKind;
 use crate::circuit_ui::{CircuitLabAction, CircuitLabState};
@@ -17,13 +17,17 @@ use crate::model::{
     default_cogwheel_tooth_depth, l_shape_polygon_vertices, normalize_polygon_ccw_and_centroid,
     polygon_is_convex, polygon_self_intersects, polygon_signed_area, preset_filename,
     regular_polygon_vertices, star_polygon_vertices, wheel_friction_from_grip, Anchor,
-    AppliedForce, Body, Cable, CircuitInSource, CircuitModule, ElectricDevice, ElectricDeviceKind,
-    FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape, SimTelemetry, Spring,
-    COGWHEEL_TEETH_PRESETS, MAX_COGWHEEL_TEETH, MIN_COGWHEEL_TEETH, WHEEL_GRIP_PRESETS,
+    AppliedForce, Belt, BeltConnector, BeltNode, Body, Cable, CircuitInSource, CircuitModule,
+    ElectricDevice, ElectricDeviceKind, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod,
+    Scene, Shape, SimTelemetry, Spring, COGWHEEL_TEETH_PRESETS, MAX_COGWHEEL_TEETH,
+    MIN_COGWHEEL_TEETH, WHEEL_GRIP_PRESETS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::PRESET_FILE_EXT;
-use crate::physics::{compute_cable_geometry, compute_static_telemetry, step_scene};
+use crate::physics::{
+    compute_belt_geometry, compute_cable_geometry, compute_static_telemetry,
+    default_belt_wrap_side, step_scene,
+};
 use crate::presets::{build_preset, PresetId};
 use crate::theme::{apply_studio_theme, paint_tool_icon, StudioTheme, ToolIconKind};
 #[cfg(not(target_arch = "wasm32"))]
@@ -105,6 +109,7 @@ enum Tool {
     Electric,
     Spring,
     Cable,
+    Belt,
     Rod,
     Pin,
     Force,
@@ -127,6 +132,7 @@ impl Tool {
         (Tool::Electric, "Electric", "E", ToolIconKind::Electric),
         (Tool::Spring, "Spring", "S", ToolIconKind::Spring),
         (Tool::Cable, "Cable", "L", ToolIconKind::Cable),
+        (Tool::Belt, "Belt", "N", ToolIconKind::Belt),
         (Tool::Rod, "Rod", "D", ToolIconKind::Rod),
         (Tool::Pin, "Pin/Mot", "H", ToolIconKind::PinMotor),
         (Tool::Force, "Force", "F", ToolIconKind::Force),
@@ -149,6 +155,7 @@ impl Tool {
             Tool::Electric => "Place Dynamo (on cogwheel), Motor, Lamp, Pump, Magnet, or wire Circuit Box IN/OUT pins",
             Tool::Spring => "Click anchor A and drag to anchor B to attach a Hookean spring (resort)",
             Tool::Cable => "Click start anchor, optionally click pulleys to route around, then click end anchor (Esc cancels)",
+            Tool::Belt => "Click belt connectors, cogwheels, pulleys, or wheels to form an X-connector belt circuit (click #1 or Enter to close)",
             Tool::Rod => "Click anchor A and drag to anchor B to attach a rigid massless rod",
             Tool::Pin => "Click a body (or overlap of two bodies) to place a hinge pin or angular motor",
             Tool::Force => "Click a dynamic body and drag outward to attach an external force vector (constant or harmonic)",
@@ -213,6 +220,14 @@ enum DragState {
         start_world: Vec2,
         pulleys: Vec<PulleyWaypoint>,
         dragged: bool,
+    },
+    CreateBelt {
+        nodes: Vec<u64>,
+    },
+    MoveBeltConnector {
+        conn_id: u64,
+        grab_offset: Vec2,
+        pushed_undo: bool,
     },
     CreateForce {
         body_id: u64,
@@ -289,6 +304,21 @@ impl ElectricPlaceMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BeltPlaceMode {
+    BeltLoop,
+    Connector,
+}
+
+impl BeltPlaceMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BeltLoop => "Belt Circuit",
+            Self::Connector => "Connector",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Inspector,
     Outliner,
@@ -326,6 +356,7 @@ pub struct RustedPhysicsApp {
     workspace_tab: WorkspaceTab,
     circuit_lab: CircuitLabState,
     electric_mode: ElectricPlaceMode,
+    belt_mode: BeltPlaceMode,
     drag: DragState,
     multi_touch_lock: bool,
     selection: Option<Selection>,
@@ -462,6 +493,7 @@ impl RustedPhysicsApp {
             workspace_tab: WorkspaceTab::Physics,
             circuit_lab: CircuitLabState::default(),
             electric_mode: ElectricPlaceMode::Wire,
+            belt_mode: BeltPlaceMode::BeltLoop,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,
@@ -674,6 +706,8 @@ impl RustedPhysicsApp {
             Selection::Body(id) => self.scene.remove_body(id),
             Selection::Spring(id) => self.scene.springs.retain(|s| s.id != id),
             Selection::Cable(id) => self.scene.cables.retain(|c| c.id != id),
+            Selection::BeltConnector(id) => self.scene.remove_belt_connector(id),
+            Selection::Belt(id) => self.scene.remove_belt(id),
             Selection::Rod(id) => self.scene.rods.retain(|r| r.id != id),
             Selection::Pin(id) => self.scene.pins.retain(|p| p.id != id),
             Selection::Force(id) => self.scene.forces.retain(|f| f.id != id),
@@ -746,6 +780,28 @@ impl RustedPhysicsApp {
                     if let DragState::DrawPolygon { ref mut vertices } = self.drag {
                         vertices.pop();
                         if vertices.is_empty() {
+                            self.drag = DragState::None;
+                        }
+                    }
+                    return;
+                }
+            }
+            if matches!(self.drag, DragState::CreateBelt { .. }) {
+                if i.key_pressed(Key::Enter) {
+                    let finish_nodes = match &self.drag {
+                        DragState::CreateBelt { nodes } if nodes.len() >= 2 => Some(nodes.clone()),
+                        _ => None,
+                    };
+                    if let Some(nodes) = finish_nodes {
+                        self.drag = DragState::None;
+                        self.commit_belt_loop(&nodes);
+                    }
+                    return;
+                }
+                if i.key_pressed(Key::Backspace) || (!i.modifiers.ctrl && i.key_pressed(Key::Z)) {
+                    if let DragState::CreateBelt { ref mut nodes } = self.drag {
+                        nodes.pop();
+                        if nodes.is_empty() {
                             self.drag = DragState::None;
                         }
                     }
@@ -831,6 +887,9 @@ impl RustedPhysicsApp {
                 }
                 if i.key_pressed(Key::L) {
                     set_tool(Tool::Cable, &mut self.tool, &mut self.drag);
+                }
+                if i.key_pressed(Key::N) {
+                    set_tool(Tool::Belt, &mut self.tool, &mut self.drag);
                 }
                 if i.key_pressed(Key::D) {
                     set_tool(Tool::Rod, &mut self.tool, &mut self.drag);
@@ -1020,6 +1079,110 @@ impl RustedPhysicsApp {
             }
         }
         (r, out_teeth, depth, angle, meshed)
+    }
+
+    fn belt_host_body_at(&self, world_pos: Vec2) -> Option<&Body> {
+        for pass_static in [false, true] {
+            for b in self.scene.bodies.iter().rev() {
+                let is_rot_or_pulley =
+                    !b.is_static || matches!(b.shape, Shape::Pulley { .. });
+                if (is_rot_or_pulley == !pass_static) && b.contains_world_point(world_pos) {
+                    return Some(b);
+                }
+            }
+        }
+        None
+    }
+
+    fn place_belt_connector_at(&mut self, world_pos: Vec2) -> u64 {
+        self.push_undo();
+        let id = self.scene.alloc_id();
+        let label = format!("BC{}", self.scene.belt_connectors.len() + 1);
+        let snap_center = (16.0 / self.camera.ppm).max(0.18);
+        let (conn, msg) = if let Some(b) = self.belt_host_body_at(world_pos).cloned() {
+            let local = if world_pos.distance(b.pos)
+                <= snap_center.max(b.shape.bounding_radius() * 0.45)
+            {
+                Vec2::ZERO
+            } else {
+                b.world_to_local(self.snap_point(world_pos))
+            };
+            let c = BeltConnector::new_on_body(id, label, &b, local);
+            (c, format!("Mounted belt connector on {}", b.label))
+        } else {
+            let p = self.snap_point(world_pos);
+            let c = BeltConnector::new_free(id, label, p, 0.35);
+            (c, "Placed freestanding idler belt connector".to_string())
+        };
+        self.scene.belt_connectors.push(conn);
+        self.selection = Some(Selection::BeltConnector(id));
+        self.commit_edit();
+        self.set_status(msg);
+        id
+    }
+
+    fn resolve_or_create_belt_connector(&mut self, world_pos: Vec2) -> Option<u64> {
+        if let Some(cid) = hit_belt_connector(&self.scene, world_pos, &self.camera) {
+            return Some(cid);
+        }
+        if let Some(b) = self.belt_host_body_at(world_pos).cloned() {
+            if let Some(existing) = self
+                .scene
+                .belt_connectors
+                .iter()
+                .find(|bc| bc.body_id == Some(b.id) && bc.local_offset.length() < 0.15)
+            {
+                return Some(existing.id);
+            }
+            self.push_undo();
+            let id = self.scene.alloc_id();
+            let label = format!("BC{}", self.scene.belt_connectors.len() + 1);
+            let conn = BeltConnector::new_on_body(id, label, &b, Vec2::ZERO);
+            self.scene.belt_connectors.push(conn);
+            self.commit_edit();
+            return Some(id);
+        }
+        Some(self.place_belt_connector_at(world_pos))
+    }
+
+    fn commit_belt_loop(&mut self, node_ids: &[u64]) {
+        let valid_ids: Vec<u64> = node_ids
+            .iter()
+            .copied()
+            .filter(|&cid| self.scene.belt_connector(cid).is_some())
+            .collect();
+        if valid_ids.len() < 2 {
+            self.set_status("Belt circuit needs at least 2 belt connectors");
+            return;
+        }
+        let centers: Vec<Vec2> = valid_ids
+            .iter()
+            .filter_map(|&cid| {
+                self.scene
+                    .belt_connector(cid)
+                    .map(|bc| bc.world_pos(&self.scene))
+            })
+            .collect();
+        let side = default_belt_wrap_side(&centers);
+        let nodes: Vec<BeltNode> = valid_ids
+            .iter()
+            .map(|&cid| BeltNode {
+                connector_id: cid,
+                side,
+            })
+            .collect();
+
+        self.push_undo();
+        let bid = self.scene.alloc_id();
+        let mut belt = Belt::new(bid, format!("B{}", self.scene.belts.len() + 1), nodes);
+        belt.rest_length = compute_belt_geometry(&self.scene, &belt)
+            .map(|g| g.length)
+            .unwrap_or(0.0);
+        let n_conn = belt.nodes.len();
+        self.scene.belts.push(belt);
+        self.selection = Some(Selection::Belt(bid));
+        self.commit_edit();
+        self.set_status(format!("Closed belt circuit across {n_conn} connectors"));
     }
 
     fn commit_custom_polygon(&mut self, world_verts: &[Vec2], is_static: bool) {
@@ -1603,6 +1766,8 @@ impl RustedPhysicsApp {
                             self.scene.bodies.len()
                                 + self.scene.springs.len()
                                 + self.scene.cables.len()
+                                + self.scene.belts.len()
+                                + self.scene.belt_connectors.len()
                                 + self.scene.rods.len()
                                 + self.scene.pins.len()
                                 + self.scene.forces.len()
@@ -1833,8 +1998,10 @@ impl RustedPhysicsApp {
         let show_density =
             matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel | Tool::Wheel)
                 || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-        if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric)
-            || show_density
+        if matches!(
+            self.tool,
+            Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric | Tool::Belt
+        ) || show_density
         {
             egui::TopBottomPanel::bottom("phone_tool_opts")
                 .frame(
@@ -1847,6 +2014,43 @@ impl RustedPhysicsApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
+                                if matches!(self.tool, Tool::Belt) {
+                                    for mode in [BeltPlaceMode::BeltLoop, BeltPlaceMode::Connector] {
+                                        if ui
+                                            .selectable_label(self.belt_mode == mode, mode.label())
+                                            .clicked()
+                                        {
+                                            self.belt_mode = mode;
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                    let node_count = match &self.drag {
+                                        DragState::CreateBelt { nodes } => nodes.len(),
+                                        _ => 0,
+                                    };
+                                    if node_count > 0 {
+                                        ui.separator();
+                                        ui.monospace(format!("{node_count} conn"));
+                                        if node_count >= 2 && ui.small_button("✓ Close").clicked() {
+                                            if let DragState::CreateBelt { nodes } =
+                                                std::mem::replace(&mut self.drag, DragState::None)
+                                            {
+                                                self.commit_belt_loop(&nodes);
+                                            }
+                                        }
+                                        if ui.small_button("Undo").clicked() {
+                                            if let DragState::CreateBelt { ref mut nodes } = self.drag {
+                                                nodes.pop();
+                                                if nodes.is_empty() {
+                                                    self.drag = DragState::None;
+                                                }
+                                            }
+                                        }
+                                        if ui.small_button("✕").clicked() {
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                }
                                 if matches!(self.tool, Tool::Electric) {
                                     for mode in [
                                         ElectricPlaceMode::Wire,
@@ -2003,6 +2207,8 @@ impl RustedPhysicsApp {
                             self.scene.bodies.len()
                                 + self.scene.springs.len()
                                 + self.scene.cables.len()
+                                + self.scene.belts.len()
+                                + self.scene.belt_connectors.len()
                                 + self.scene.rods.len()
                                 + self.scene.pins.len()
                                 + self.scene.forces.len()
@@ -3027,6 +3233,174 @@ impl RustedPhysicsApp {
                     self.selection = None;
                 }
             }
+            Selection::BeltConnector(id) => {
+                let host_info: Option<(String, f64)> = self
+                    .scene
+                    .belt_connector(id)
+                    .and_then(|bc| bc.body_id)
+                    .and_then(|bid| self.scene.body(bid))
+                    .map(|b| (b.label.clone(), BeltConnector::default_radius_for_body(b)));
+                let mut start_belt = false;
+                if let Some(bc) = self.scene.belt_connector_mut(id) {
+                    ui.heading(format!("Belt Connector: {}", bc.label));
+                    ui.separator();
+                    edited |= ui.text_edit_singleline(&mut bc.label).changed();
+                    if let Some((ref host_lbl, def_r)) = host_info {
+                        ui.label(RichText::new(format!("Mounted on: {host_lbl}")).weak());
+                        egui::Grid::new("belt_conn_props")
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label("Sheave Radius R (m)");
+                                edited |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut bc.radius)
+                                            .speed(0.02)
+                                            .range(0.12..=2.5),
+                                    )
+                                    .changed();
+                                ui.end_row();
+                            });
+                        if ui.button("Match Host Body Radius").clicked() {
+                            bc.radius = def_r;
+                            edited = true;
+                        }
+                    } else {
+                        ui.label(RichText::new("Freestanding Idler Sheave").weak());
+                        egui::Grid::new("belt_conn_props")
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label("Sheave Radius R (m)");
+                                edited |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut bc.radius)
+                                            .speed(0.02)
+                                            .range(0.12..=2.5),
+                                    )
+                                    .changed();
+                                ui.end_row();
+                                ui.label("X (m)");
+                                edited |= ui.add(egui::DragValue::new(&mut bc.pos.x).speed(0.05)).changed();
+                                ui.end_row();
+                                ui.label("Y (m)");
+                                edited |= ui.add(egui::DragValue::new(&mut bc.pos.y).speed(0.05)).changed();
+                                ui.end_row();
+                            });
+                    }
+                    ui.separator();
+                    if ui.button("➕ Start Belt Circuit Here").clicked() {
+                        start_belt = true;
+                    }
+                    ui.separator();
+                    if ui.button("🗑 Delete Connector").clicked() {
+                        want_delete = true;
+                    }
+                } else {
+                    self.selection = None;
+                }
+                if start_belt {
+                    self.tool = Tool::Belt;
+                    self.belt_mode = BeltPlaceMode::BeltLoop;
+                    self.drag = DragState::CreateBelt { nodes: vec![id] };
+                    self.set_status("Click more connectors, cogwheels, pulleys, or wheels to form belt circuit");
+                }
+            }
+            Selection::Belt(id) => {
+                let btel = self.telemetry.belts.get(&id).cloned();
+                let node_labels: Vec<String> = self
+                    .scene
+                    .belt(id)
+                    .map(|belt| {
+                        belt.nodes
+                            .iter()
+                            .map(|n| {
+                                self.scene
+                                    .belt_connector(n.connector_id)
+                                    .map(|bc| {
+                                        if let Some(host) =
+                                            bc.body_id.and_then(|bid| self.scene.body(bid))
+                                        {
+                                            format!("{} ({})", bc.label, host.label)
+                                        } else {
+                                            format!("{} (Idler)", bc.label)
+                                        }
+                                    })
+                                    .unwrap_or_else(|| format!("#{}", n.connector_id))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(belt) = self.scene.belt_mut(id) {
+                    ui.heading(format!("Belt: {}", belt.label));
+                    ui.separator();
+                    edited |= ui.text_edit_singleline(&mut belt.label).changed();
+                    egui::Grid::new("belt_props")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label("Belt Grip");
+                            edited |= ui
+                                .add(
+                                    egui::Slider::new(&mut belt.grip, 0.05..=1.0)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+                            ui.end_row();
+                            ui.label("Max Force (N)");
+                            edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut belt.max_force)
+                                        .speed(5.0)
+                                        .range(5.0..=5000.0),
+                                )
+                                .changed();
+                            ui.end_row();
+                        });
+                    ui.separator();
+                    ui.strong(format!("Circuit Connectors ({})", belt.nodes.len()));
+                    let can_remove = belt.nodes.len() > 2;
+                    let mut remove_idx = None;
+                    for (idx, node) in belt.nodes.iter_mut().enumerate() {
+                        let lbl = node_labels.get(idx).map(String::as_str).unwrap_or("?");
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{}. {} ({})",
+                                idx + 1,
+                                lbl,
+                                if node.side >= 0.0 { "CCW" } else { "CW" }
+                            ));
+                            if ui
+                                .small_button("↻ Flip")
+                                .on_hover_text("Flip wrap direction (cross belt / backside tensioner)")
+                                .clicked()
+                            {
+                                node.side = -node.side;
+                                edited = true;
+                            }
+                            if can_remove && ui.small_button("✕").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(ri) = remove_idx {
+                        belt.nodes.remove(ri);
+                        edited = true;
+                    }
+                    if let Some(bt) = btel {
+                        ui.separator();
+                        ui.monospace(format!("Length L = {:.2} m", bt.current_length));
+                        ui.monospace(format!("Belt Speed v = {:+.2} m/s", bt.belt_speed));
+                        ui.monospace(format!("Transmitted F = {:.1} N", bt.tension));
+                    }
+                    ui.separator();
+                    if ui.button("🗑 Delete Belt").clicked() {
+                        want_delete = true;
+                    }
+                } else {
+                    self.selection = None;
+                }
+            }
             Selection::Rod(id) => {
                 if let Some(r) = self.scene.rods.iter_mut().find(|x| x.id == id) {
                     ui.heading(format!("Rigid Rod: {}", r.label));
@@ -3903,6 +4277,59 @@ impl RustedPhysicsApp {
             ui.separator();
         }
 
+        if !self.scene.belts.is_empty() {
+            ui.strong("Belts");
+            for belt in &self.scene.belts {
+                let s = Selection::Belt(belt.id);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            to_select == Some(s),
+                            format!("➰ {} ({} conn)", belt.label, belt.nodes.len()),
+                        )
+                        .clicked()
+                    {
+                        to_select = Some(s);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            del_sel = Some(s);
+                        }
+                    });
+                });
+            }
+            ui.separator();
+        }
+
+        if !self.scene.belt_connectors.is_empty() {
+            ui.strong("Belt Connectors");
+            for bc in &self.scene.belt_connectors {
+                let s = Selection::BeltConnector(bc.id);
+                let host = bc
+                    .body_id
+                    .and_then(|bid| self.scene.body(bid))
+                    .map(|b| b.label.as_str())
+                    .unwrap_or("Idler");
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            to_select == Some(s),
+                            format!("◎ {} ({host}, R={:.2}m)", bc.label, bc.radius),
+                        )
+                        .clicked()
+                    {
+                        to_select = Some(s);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            del_sel = Some(s);
+                        }
+                    });
+                });
+            }
+            ui.separator();
+        }
+
         if !self.scene.rods.is_empty() {
             ui.strong("Rods");
             for r in &self.scene.rods {
@@ -4645,8 +5072,10 @@ impl RustedPhysicsApp {
                 let show_density_hud =
                     matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel | Tool::Wheel)
                         || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
-                if matches!(self.tool, Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric)
-                    || show_density_hud
+                if matches!(
+                    self.tool,
+                    Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric | Tool::Belt
+                ) || show_density_hud
                 {
                     ui.add_space(5.0);
                     egui::Frame::NONE
@@ -4661,6 +5090,44 @@ impl RustedPhysicsApp {
                             ui.set_max_width(inner_max_w);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                if matches!(self.tool, Tool::Belt) {
+                                    ui.label(RichText::new("Mode:").weak().size(11.0));
+                                    for mode in [BeltPlaceMode::BeltLoop, BeltPlaceMode::Connector] {
+                                        if ui
+                                            .selectable_label(self.belt_mode == mode, mode.label())
+                                            .clicked()
+                                        {
+                                            self.belt_mode = mode;
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                    let node_count = match &self.drag {
+                                        DragState::CreateBelt { nodes } => nodes.len(),
+                                        _ => 0,
+                                    };
+                                    if node_count > 0 {
+                                        ui.separator();
+                                        ui.monospace(format!("{node_count} conn"));
+                                        if node_count >= 2 && ui.small_button("✓ Close Belt").clicked() {
+                                            if let DragState::CreateBelt { nodes } =
+                                                std::mem::replace(&mut self.drag, DragState::None)
+                                            {
+                                                self.commit_belt_loop(&nodes);
+                                            }
+                                        }
+                                        if ui.small_button("↶ Undo").clicked() {
+                                            if let DragState::CreateBelt { ref mut nodes } = self.drag {
+                                                nodes.pop();
+                                                if nodes.is_empty() {
+                                                    self.drag = DragState::None;
+                                                }
+                                            }
+                                        }
+                                        if ui.small_button("✕").clicked() {
+                                            self.drag = DragState::None;
+                                        }
+                                    }
+                                }
                                 if matches!(self.tool, Tool::Electric) {
                                     ui.label(RichText::new("Mode:").weak().size(11.0));
                                     for mode in [
@@ -4970,7 +5437,7 @@ impl RustedPhysicsApp {
                             ("0 / Home", "Auto-fit camera to scene"),
                             ("V / M", "Select & Handles / Ruler & Protractor"),
                             ("B / C / R / W / O / K / T / P / U / E", "Block / Ball / Ramp / Wall / Poly / Cog / Wheel / Pulley / Water / Electric"),
-                            ("S / L / D / H / F / I", "Spring / Cable / Rod / Pin / Force / Launch v0"),
+                            ("S / L / N / D / H / F / I", "Spring / Cable / Belt / Rod / Pin / Force / Launch v0"),
                             ("Enter / Backspace (Poly)", "Finish / Undo point while drawing custom polygon"),
                             ("Right-Click Body", "Quick material & body context menu"),
                             ("Middle / Right-Drag", "Pan camera · Scroll wheel to zoom"),
@@ -5321,7 +5788,10 @@ impl RustedPhysicsApp {
 
         if !matches!(
             self.drag,
-            DragState::None | DragState::CreateCable { .. } | DragState::DrawPolygon { .. }
+            DragState::None
+                | DragState::CreateCable { .. }
+                | DragState::CreateBelt { .. }
+                | DragState::DrawPolygon { .. }
         ) && primary_down
         {
             self.drag = DragState::None;
@@ -5460,6 +5930,35 @@ impl RustedPhysicsApp {
             return;
         }
 
+        // Multi-step X-connector closed belt circuit routing.
+        if let DragState::CreateBelt { mut nodes } = self.drag.clone() {
+            if primary_down && canvas_hit {
+                let double_clicked =
+                    ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+                let hit_conn = hit_belt_connector(&self.scene, world_pos, &self.camera);
+                let clicked_first = nodes.len() >= 2 && hit_conn == nodes.first().copied();
+                if clicked_first || (double_clicked && nodes.len() >= 2) {
+                    self.drag = DragState::None;
+                    self.commit_belt_loop(&nodes);
+                    return;
+                }
+                if let Some(cid) = self.resolve_or_create_belt_connector(world_pos) {
+                    if nodes.len() >= 2 && Some(cid) == nodes.first().copied() {
+                        self.drag = DragState::None;
+                        self.commit_belt_loop(&nodes);
+                        return;
+                    }
+                    if !nodes.contains(&cid) {
+                        nodes.push(cid);
+                    }
+                }
+                self.drag = DragState::CreateBelt { nodes };
+                return;
+            }
+            self.drag = DragState::CreateBelt { nodes };
+            return;
+        }
+
         if primary_down && canvas_hit && self.context_menu.is_none() {
             match self.tool {
                 Tool::Select => {
@@ -5570,6 +6069,19 @@ impl RustedPhysicsApp {
                                 self.drag = DragState::MoveElectricDevice {
                                     dev_id: id,
                                     grab_offset: pos - world_pos,
+                                    pushed_undo: false,
+                                };
+                            }
+                        }
+                        Some(Selection::BeltConnector(id)) => {
+                            if let Some(wp) = self
+                                .scene
+                                .belt_connector(id)
+                                .map(|bc| bc.world_pos(&self.scene))
+                            {
+                                self.drag = DragState::MoveBeltConnector {
+                                    conn_id: id,
+                                    grab_offset: wp - world_pos,
                                     pushed_undo: false,
                                 };
                             }
@@ -5801,6 +6313,16 @@ impl RustedPhysicsApp {
                         dragged: false,
                     };
                 }
+                Tool::Belt => match self.belt_mode {
+                    BeltPlaceMode::Connector => {
+                        self.place_belt_connector_at(world_pos);
+                    }
+                    BeltPlaceMode::BeltLoop => {
+                        if let Some(cid) = self.resolve_or_create_belt_connector(world_pos) {
+                            self.drag = DragState::CreateBelt { nodes: vec![cid] };
+                        }
+                    }
+                },
                 Tool::Pin => {
                     let hits: Vec<u64> = self
                         .scene
@@ -5989,6 +6511,44 @@ impl RustedPhysicsApp {
                     }
                     if let Some(d) = self.scene.electric_devices.iter_mut().find(|d| d.id == dev_id) {
                         d.pos = target;
+                    }
+                    self.commit_edit();
+                } else {
+                    self.drag = DragState::None;
+                }
+                return;
+            }
+            DragState::MoveBeltConnector {
+                conn_id,
+                grab_offset,
+                pushed_undo,
+            } => {
+                if ui.input(|i| i.pointer.primary_down()) {
+                    let target = self.snap_point(world_pos + grab_offset);
+                    if !pushed_undo {
+                        self.push_undo();
+                        self.drag = DragState::MoveBeltConnector {
+                            conn_id,
+                            grab_offset,
+                            pushed_undo: true,
+                        };
+                    }
+                    let host_bid = self.scene.belt_connector(conn_id).and_then(|c| c.body_id);
+                    if let Some(bid) = host_bid {
+                        let new_local = self.scene.body(bid).map(|b| {
+                            if target.distance(b.pos) <= (14.0 / self.camera.ppm).max(0.12) {
+                                Vec2::ZERO
+                            } else {
+                                b.world_to_local(target)
+                            }
+                        });
+                        if let (Some(local), Some(bc)) =
+                            (new_local, self.scene.belt_connector_mut(conn_id))
+                        {
+                            bc.local_offset = local;
+                        }
+                    } else if let Some(bc) = self.scene.belt_connector_mut(conn_id) {
+                        bc.pos = target;
                     }
                     self.commit_edit();
                 } else {
@@ -6646,6 +7206,35 @@ impl RustedPhysicsApp {
                 painter.circle_stroke(sp, 6.0_f32, Stroke::new(1.8_f32, pal.selection));
             }
         }
+        if matches!(self.tool, Tool::Belt) && matches!(self.drag, DragState::None) {
+            if let Some(cid) = hit_belt_connector(&self.scene, world_pos, &self.camera) {
+                if let Some(bc) = self.scene.belt_connector(cid) {
+                    let sp = self.camera.world_to_screen(bc.world_pos(&self.scene), rect);
+                    let r_px = (bc.radius * self.camera.ppm) as f32;
+                    painter.circle_stroke(sp, r_px.max(8.0) + 3.0, Stroke::new(2.2_f32, pal.selection));
+                }
+            } else if let Some(b) = self.belt_host_body_at(world_pos) {
+                let r = BeltConnector::default_radius_for_body(b);
+                let sp = self.camera.world_to_screen(b.pos, rect);
+                painter.circle_stroke(
+                    sp,
+                    (r * self.camera.ppm) as f32,
+                    Stroke::new(2.0_f32, pal.selection),
+                );
+                draw_badge(
+                    painter,
+                    sp + EguiVec2::new(14.0, -14.0),
+                    &format!("Mount Connector on {} (R={:.2}m)", b.label, r),
+                    pal.selection,
+                    &pal,
+                );
+            } else {
+                let p = self.snap_point(world_pos);
+                let sp = self.camera.world_to_screen(p, rect);
+                let r_px = (0.35 * self.camera.ppm) as f32;
+                painter.circle_stroke(sp, r_px, Stroke::new(1.8_f32, pal.selection));
+            }
+        }
 
         match &self.drag {
             DragState::CreateBox { start, is_wall } => {
@@ -7024,6 +7613,19 @@ impl RustedPhysicsApp {
                     &pal,
                 );
             }
+            DragState::CreateBelt { nodes } => {
+                let hover_conn = hit_belt_connector(&self.scene, world_pos, &self.camera);
+                draw_belt_preview(
+                    painter,
+                    rect,
+                    &self.scene,
+                    nodes,
+                    self.snap_point(world_pos),
+                    hover_conn,
+                    &self.camera,
+                    &pal,
+                );
+            }
             DragState::CreateForce { start_world, .. } => {
                 let diff = world_pos - *start_world;
                 let px = diff.length() * self.camera.ppm;
@@ -7223,6 +7825,7 @@ mod tests {
             workspace_tab: WorkspaceTab::Physics,
             circuit_lab: CircuitLabState::default(),
             electric_mode: ElectricPlaceMode::Wire,
+            belt_mode: BeltPlaceMode::BeltLoop,
             drag: DragState::None,
             multi_touch_lock: false,
             selection: None,
@@ -7532,5 +8135,54 @@ mod tests {
         assert!(app.selection.is_none(), "selection must clear on empty right-click");
         assert_eq!(app.tool, Tool::Select, "tool must reset to Tool::Select on empty right-click");
         assert!(app.context_menu.is_none());
+    }
+
+    #[test]
+    fn belt_tool_creates_closed_circuit_across_multiple_connectors() {
+        let mut app = new_test_app();
+        app.scene = build_preset(PresetId::BlankCanvas);
+        let cog_id = app.scene.alloc_id();
+        app.scene.bodies.push(Body::new(
+            cog_id,
+            "Cog",
+            Shape::Cogwheel {
+                radius: 0.75,
+                teeth: 12,
+                tooth_depth: 0.12,
+            },
+            Vec2::new(-2.0, 2.5),
+        ));
+        let pul_id = app.scene.alloc_id();
+        app.scene.bodies.push(Body::new(
+            pul_id,
+            "Pulley",
+            Shape::Pulley { radius: 0.4 },
+            Vec2::new(0.0, 4.0),
+        ));
+        let whl_id = app.scene.alloc_id();
+        app.scene.bodies.push(Body::new(
+            whl_id,
+            "Wheel",
+            Shape::Wheel {
+                radius: 0.65,
+                grip: 1.0,
+            },
+            Vec2::new(2.0, 2.5),
+        ));
+
+        let c1 = app.resolve_or_create_belt_connector(Vec2::new(-2.0, 2.5)).unwrap();
+        let c2 = app.resolve_or_create_belt_connector(Vec2::new(0.0, 4.0)).unwrap();
+        let c3 = app.resolve_or_create_belt_connector(Vec2::new(2.0, 2.5)).unwrap();
+        app.commit_belt_loop(&[c1, c2, c3]);
+
+        assert_eq!(app.scene.belt_connectors.len(), 3);
+        assert_eq!(app.scene.belts.len(), 1);
+        assert_eq!(app.scene.belts[0].nodes.len(), 3);
+        assert!(app.scene.belts[0].rest_length > 6.0);
+        // Deleting a hosted body must remove its connector and keep the remaining 2-connector belt intact.
+        app.scene.remove_body(pul_id);
+        assert_eq!(app.scene.belt_connectors.len(), 2);
+        assert_eq!(app.scene.belts.len(), 1);
+        assert_eq!(app.scene.belts[0].nodes.len(), 2);
     }
 }

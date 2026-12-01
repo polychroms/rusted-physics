@@ -1,6 +1,6 @@
 use crate::math::Vec2;
 use crate::model::{cogwheel_params, ElectricDeviceKind, Scene, Shape, SimTelemetry};
-use crate::physics::compute_cable_geometry;
+use crate::physics::{compute_belt_geometry, compute_cable_geometry};
 use std::fmt::Write;
 
 /// Exports telemetry history recorded in GUI/CLI into a clean CSV table.
@@ -452,6 +452,45 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
             let _ = writeln!(
                 svg,
                 r##"  <polyline points="{poly}" fill="none" stroke="#334155" stroke-width="2.3" stroke-linecap="round"/>"##
+            );
+        }
+    }
+
+    // Belt connectors and closed drive belts.
+    for bc in &scene.belt_connectors {
+        let wp = bc.world_pos(scene);
+        let cx_s = to_sx(wp.x);
+        let cy_s = to_sy(wp.y);
+        let r_s = (bc.radius * ppm).max(4.0);
+        let _ = writeln!(
+            svg,
+            r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="{r_s:.1}" fill="#94A3B8" fill-opacity="0.38" stroke="#334155" stroke-width="2"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"  <circle cx="{cx_s:.1}" cy="{cy_s:.1}" r="3.5" fill="#1E293B"/>"##
+        );
+    }
+    for belt in &scene.belts {
+        let pts = telemetry
+            .belts
+            .get(&belt.id)
+            .map(|bt| bt.path_points.clone())
+            .or_else(|| compute_belt_geometry(scene, belt).map(|g| g.path_points))
+            .unwrap_or_default();
+        if pts.len() >= 2 {
+            let poly: String = pts
+                .iter()
+                .map(|p| format!("{:.1},{:.1}", to_sx(p.x), to_sy(p.y)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(
+                svg,
+                r##"  <polyline points="{poly}" fill="none" stroke="#1E293B" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>"##
+            );
+            let _ = writeln!(
+                svg,
+                r##"  <polyline points="{poly}" fill="none" stroke="#F59E0B" stroke-width="1.4" stroke-dasharray="4,7"/>"##
             );
         }
     }

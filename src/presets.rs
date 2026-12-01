@@ -5,11 +5,11 @@ use crate::math::Vec2;
 use crate::model::{
     cogwheel_mesh_angle, default_cogwheel_tooth_depth, l_shape_polygon_vertices,
     normalize_polygon_ccw_and_centroid, regular_polygon_vertices, star_polygon_vertices, Anchor,
-    AppliedForce, Body, Cable, CircuitInLink, CircuitInSource, CircuitModule, ElectricDevice,
-    ElectricDeviceKind, FluidZone, MaterialPreset, PinJoint, PulleyWaypoint, Rod, Scene, Shape,
-    Spring,
+    AppliedForce, Belt, BeltConnector, BeltNode, Body, Cable, CircuitInLink, CircuitInSource,
+    CircuitModule, ElectricDevice, ElectricDeviceKind, FluidZone, MaterialPreset, PinJoint,
+    PulleyWaypoint, Rod, Scene, Shape, Spring,
 };
-use crate::physics::compute_cable_geometry;
+use crate::physics::{compute_belt_geometry, compute_cable_geometry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetId {
@@ -29,6 +29,7 @@ pub enum PresetId {
     BilliardCollision,
     CustomPolygons,
     CogwheelGearTrain,
+    BeltDriveCircuit,
     ElectricCircuitLab,
     BlankCanvas,
 }
@@ -51,6 +52,7 @@ impl PresetId {
         PresetId::BilliardCollision,
         PresetId::CustomPolygons,
         PresetId::CogwheelGearTrain,
+        PresetId::BeltDriveCircuit,
         PresetId::ElectricCircuitLab,
         PresetId::BlankCanvas,
     ];
@@ -73,6 +75,7 @@ impl PresetId {
             Self::BilliardCollision => "billiards",
             Self::CustomPolygons => "polygons",
             Self::CogwheelGearTrain => "gears",
+            Self::BeltDriveCircuit => "belts",
             Self::ElectricCircuitLab => "circuit-lab",
             Self::BlankCanvas => "blank",
         }
@@ -97,6 +100,7 @@ impl PresetId {
                 "gear" | "cog" | "cogs" | "cogwheel" | "cogwheels" | "geartrain" => {
                     Some(Self::CogwheelGearTrain)
                 }
+                "belt" | "belt-drive" | "beltdrive" => Some(Self::BeltDriveCircuit),
                 "circuit" | "circuits" | "electric" | "solar" | "pump" => {
                     Some(Self::ElectricCircuitLab)
                 }
@@ -123,6 +127,7 @@ impl PresetId {
             Self::BilliardCollision => "2D Elastic Billiard Collision",
             Self::CustomPolygons => "Custom Polygons (Bowl & Tumblers)",
             Self::CogwheelGearTrain => "Cogwheel Gear Train (10T : 20T : 10T)",
+            Self::BeltDriveCircuit => "Belt Drive Circuit (4-Connector Loop)",
             Self::ElectricCircuitLab => "Electric Circuit (Motor, Lamp, Pump)",
             Self::BlankCanvas => "Blank Canvas (Ground Only)",
         }
@@ -146,6 +151,7 @@ impl PresetId {
             Self::BilliardCollision => "Zero-gravity oblique elastic collision demonstrating 90° equal-mass scattering",
             Self::CustomPolygons => "Concave fixed catch-bowl and custom dynamic convex & concave polygons",
             Self::CogwheelGearTrain => "Motorized 10-tooth driver meshing with 20-tooth reducer and 10-tooth output cogwheel",
+            Self::BeltDriveCircuit => "4-connector drive belt linking a motorized cogwheel, idler pulley, reversed wheel, and dynamo cogwheel",
             Self::ElectricCircuitLab => "Solar + Battery circuit box powering a motorized cogwheel, lamp, and fluid pump",
             Self::BlankCanvas => "Clean horizontal ground floor ready for custom problem drawing",
         }
@@ -188,6 +194,7 @@ pub fn build_preset(preset: PresetId) -> Scene {
         PresetId::BilliardCollision => billiard_collision(),
         PresetId::CustomPolygons => custom_polygons(),
         PresetId::CogwheelGearTrain => cogwheel_gear_train(),
+        PresetId::BeltDriveCircuit => belt_drive_circuit(),
         PresetId::ElectricCircuitLab => electric_circuit_lab(),
         PresetId::BlankCanvas => blank_canvas(),
     }
@@ -1758,6 +1765,169 @@ fn electric_circuit_lab() -> Scene {
     ball.mass = 1.1;
     ball.color = [234, 112, 52];
     s.bodies.push(ball);
+
+    s
+}
+
+fn belt_drive_circuit() -> Scene {
+    let mut s = Scene::default();
+    s.name = PresetId::BeltDriveCircuit.title().into();
+    add_ground(&mut s, 0.0, 22.0);
+
+    // 1. Motorized 12-tooth driver cogwheel on the left.
+    let drv_pos = Vec2::new(-3.0, 2.5);
+    let drv_id = s.alloc_id();
+    let mut drv = Body::new(
+        drv_id,
+        "Driver Cog",
+        Shape::Cogwheel {
+            radius: 0.78,
+            teeth: 12,
+            tooth_depth: default_cogwheel_tooth_depth(0.78, 12),
+        },
+        drv_pos,
+    );
+    drv.mass = 2.6;
+    drv.color = [56, 152, 208];
+    s.bodies.push(drv);
+    let drv_pin_id = s.alloc_id();
+    let mut drv_pin = PinJoint::new(
+        drv_pin_id,
+        "Drive Motor",
+        Anchor::Body {
+            body_id: drv_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(drv_pos),
+    );
+    drv_pin.motor_enabled = true;
+    drv_pin.motor_speed = 5.5;
+    drv_pin.max_motor_torque = 95.0;
+    s.pins.push(drv_pin);
+
+    // 2. Top static idler pulley wheel.
+    let pul_pos = Vec2::new(0.0, 4.4);
+    let pul_id = s.alloc_id();
+    s.bodies.push(Body::new(
+        pul_id,
+        "Idler Pulley",
+        Shape::Pulley { radius: 0.42 },
+        pul_pos,
+    ));
+
+    // 3. High-speed crossed driven wheel on the right (smaller belt connector -> step-up + reverse).
+    let whl_pos = Vec2::new(3.0, 2.5);
+    let whl_id = s.alloc_id();
+    let mut whl = Body::new(
+        whl_id,
+        "Fast Wheel",
+        Shape::Wheel {
+            radius: 0.56,
+            grip: 1.0,
+        },
+        whl_pos,
+    );
+    whl.mass = 1.4;
+    s.bodies.push(whl);
+    let whl_pin_id = s.alloc_id();
+    s.pins.push(PinJoint::new(
+        whl_pin_id,
+        "Wheel Axle",
+        Anchor::Body {
+            body_id: whl_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(whl_pos),
+    ));
+
+    // 4. Bottom output cogwheel driving an external Dynamo -> Circuit Box -> Lamp.
+    let gen_pos = Vec2::new(0.0, 1.3);
+    let gen_id = s.alloc_id();
+    let mut gen_cog = Body::new(
+        gen_id,
+        "Dynamo Cog",
+        Shape::Cogwheel {
+            radius: 0.72,
+            teeth: 12,
+            tooth_depth: default_cogwheel_tooth_depth(0.72, 12),
+        },
+        gen_pos,
+    );
+    gen_cog.mass = 2.0;
+    gen_cog.color = [16, 185, 129];
+    s.bodies.push(gen_cog);
+    let gen_pin_id = s.alloc_id();
+    s.pins.push(PinJoint::new(
+        gen_pin_id,
+        "Dynamo Axle",
+        Anchor::Body {
+            body_id: gen_id,
+            local: Vec2::ZERO,
+        },
+        Anchor::World(gen_pos),
+    ));
+
+    // Mount 4 belt connectors and close a 4-connector belt circuit.
+    let c1 = s.alloc_id();
+    let mut bc1 = BeltConnector::new_on_body(c1, "BC1", s.body(drv_id).unwrap(), Vec2::ZERO);
+    bc1.radius = 0.58;
+    let c2 = s.alloc_id();
+    let bc2 = BeltConnector::new_on_body(c2, "BC2", s.body(pul_id).unwrap(), Vec2::ZERO);
+    let c3 = s.alloc_id();
+    let mut bc3 = BeltConnector::new_on_body(c3, "BC3", s.body(whl_id).unwrap(), Vec2::ZERO);
+    bc3.radius = 0.30;
+    let c4 = s.alloc_id();
+    let mut bc4 = BeltConnector::new_on_body(c4, "BC4", s.body(gen_id).unwrap(), Vec2::ZERO);
+    bc4.radius = 0.52;
+    s.belt_connectors.extend([bc1, bc2, bc3, bc4]);
+
+    let belt_id = s.alloc_id();
+    let mut belt = Belt::new(
+        belt_id,
+        "Drive Belt",
+        vec![
+            BeltNode { connector_id: c1, side: 1.0 },
+            BeltNode { connector_id: c4, side: 1.0 },
+            BeltNode { connector_id: c3, side: -1.0 },
+            BeltNode { connector_id: c2, side: 1.0 },
+        ],
+    );
+    belt.rest_length = compute_belt_geometry(&s, &belt)
+        .map(|g| g.length)
+        .unwrap_or(0.0);
+    s.belts.push(belt);
+
+    // Wire external Dynamo on Dynamo Cog -> DynamoLab Circuit Box -> Lamp.
+    let dyn_id = s.alloc_id();
+    let mut dynamo = ElectricDevice::new(dyn_id, "Belt Dynamo", ElectricDeviceKind::Dynamo, gen_pos);
+    dynamo.target_pin_id = Some(gen_pin_id);
+    s.electric_devices.push(dynamo);
+
+    let schematic = CircuitSchematic::from_template(CircuitTemplate::DynamoLab);
+    let in_port = schematic.workspace_input_ports()[0].0;
+    let out_port = schematic.workspace_output_ports()[0].0;
+    let cm_id = s.alloc_id();
+    let mut cm = CircuitModule {
+        id: cm_id,
+        label: "Dynamo Circuit".into(),
+        pos: Vec2::new(5.4, 3.8),
+        schematic,
+        in_links: Vec::new(),
+        mounted_body: None,
+    };
+    cm.set_link(in_port, Some(CircuitInSource::Dynamo(dyn_id)));
+    s.circuits.push(cm);
+
+    let lamp_id = s.alloc_id();
+    let mut lamp = ElectricDevice::new(
+        lamp_id,
+        "Belt Lamp",
+        ElectricDeviceKind::Light,
+        Vec2::new(7.6, 3.8),
+    );
+    lamp.source_circuit_id = Some(cm_id);
+    lamp.source_port_id = Some(out_port);
+    s.electric_devices.push(lamp);
 
     s
 }
