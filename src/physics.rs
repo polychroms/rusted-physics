@@ -443,6 +443,31 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
     })
 }
 
+fn pin_motor_omega(scene: &Scene, id_map: &HashMap<u64, usize>, pin_id: u64) -> f64 {
+    let Some(pin) = scene.pins.iter().find(|p| p.id == pin_id) else {
+        return 0.0;
+    };
+    let idx_a = match pin.a {
+        Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
+        Anchor::World(_) => None,
+    };
+    let idx_b = match pin.b {
+        Anchor::Body { body_id, .. } => id_map.get(&body_id).copied(),
+        Anchor::World(_) => None,
+    };
+    let inv_ia = idx_a.map(|i| scene.bodies[i].inv_inertia()).unwrap_or(0.0);
+    let inv_ib = idx_b.map(|i| scene.bodies[i].inv_inertia()).unwrap_or(0.0);
+    let wa = idx_a.map(|i| scene.bodies[i].omega).unwrap_or(0.0);
+    let wb = idx_b.map(|i| scene.bodies[i].omega).unwrap_or(0.0);
+    if idx_a.is_none() || inv_ia == 0.0 {
+        wb
+    } else if idx_b.is_none() || inv_ib == 0.0 {
+        wa
+    } else {
+        wb - wa
+    }
+}
+
 fn pin_relative_omega(scene: &Scene, id_map: &HashMap<u64, usize>, pin_id: u64) -> f64 {
     let Some(pin) = scene.pins.iter().find(|p| p.id == pin_id) else {
         return 0.0;
@@ -538,7 +563,7 @@ fn evaluate_electrical_step(
         let eb = if dev.kind == ElectricDeviceKind::Motor {
             if let Some(pid) = dev.target_pin_id {
                 if dev.kv.abs() > 1e-6 {
-                    pin_relative_omega(scene, id_map, pid) / dev.kv
+                    pin_motor_omega(scene, id_map, pid) / dev.kv
                 } else {
                     0.0
                 }
@@ -1225,6 +1250,53 @@ fn sync_cable_span_lengths(spans: &mut Vec<f64>, geom_spans: &[f64], total_lengt
     }
 }
 
+fn anchor_body_clearance(bodies: &[Body], id_map: &HashMap<u64, usize>, anchor: Anchor) -> f64 {
+    let Anchor::Body { body_id, local } = anchor else {
+        return 0.0;
+    };
+    let Some(&idx) = id_map.get(&body_id) else {
+        return 0.0;
+    };
+    let b = &bodies[idx];
+    if matches!(b.shape, Shape::Pulley { .. }) {
+        return 0.0;
+    }
+    (b.shape.bounding_radius() - local.length()).max(0.0)
+}
+
+fn cable_min_spans(
+    bodies: &[Body],
+    id_map: &HashMap<u64, usize>,
+    cable: &Cable,
+    geom: &CableGeometry,
+    driven: &[usize],
+    winch_a: Option<(usize, f64)>,
+    winch_b: Option<(usize, f64)>,
+) -> Vec<f64> {
+    if driven.is_empty() {
+        let r_w = winch_a
+            .map(|(_, r)| r)
+            .unwrap_or(0.0)
+            .max(winch_b.map(|(_, r)| r).unwrap_or(0.0));
+        let clr = anchor_body_clearance(bodies, id_map, cable.a)
+            .max(anchor_body_clearance(bodies, id_map, cable.b));
+        return vec![(r_w + clr + 0.18).max(0.35)];
+    }
+    let mut mins = Vec::with_capacity(driven.len() + 1);
+    let pg0 = &geom.pulley_grads[driven[0]];
+    let clr_a = anchor_body_clearance(bodies, id_map, cable.a);
+    mins.push((0.5 * pg0.arc_length + pg0.radius + clr_a + 0.16).max(0.4));
+    for j in 1..driven.len() {
+        let prev_pg = &geom.pulley_grads[driven[j - 1]];
+        let next_pg = &geom.pulley_grads[driven[j]];
+        mins.push((0.5 * (prev_pg.arc_length + next_pg.arc_length) + 0.15).max(0.25));
+    }
+    let pg_last = &geom.pulley_grads[*driven.last().unwrap()];
+    let clr_b = anchor_body_clearance(bodies, id_map, cable.b);
+    mins.push((0.5 * pg_last.arc_length + pg_last.radius + clr_b + 0.16).max(0.4));
+    mins
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_driven_cable_spans(
     bodies: &mut [Body],
@@ -1236,6 +1308,7 @@ fn solve_driven_cable_spans(
     winch_b: Option<(usize, f64)>,
     driven: &[usize],
     span_rest_lengths: &[f64],
+    min_spans: &[f64],
     sub_span_lambda: &mut [f64],
     sum_tension: &mut [Vec2],
     inv_h2: f64,
@@ -1248,30 +1321,61 @@ fn solve_driven_cable_spans(
     };
     let geom_spans = cable_span_geom_lengths(geom, driven);
     let n_spans = driven.len() + 1;
-    if span_rest_lengths.len() != n_spans || sub_span_lambda.len() != n_spans {
+    if span_rest_lengths.len() != n_spans
+        || min_spans.len() != n_spans
+        || sub_span_lambda.len() != n_spans
+    {
         return;
     }
+
+    // Clutch end-stop gating: if a driven pulley tries to feed past an adjacent span's stop clearance,
+    // slip that pulley cleanly while still holding both spans taut at their stop lengths.
+    let mut traction_active = vec![true; driven.len()];
+    for (j, &dk) in driven.iter().enumerate() {
+        let pg = &geom.pulley_grads[dk];
+        let feed = pg.side * pg.radius * (bodies[pg.body_idx].angle - prev_angle[pg.body_idx]);
+        let blocked_pos = feed > 0.0 && span_rest_lengths[j] <= min_spans[j] + 1e-4;
+        let blocked_neg = feed < 0.0 && span_rest_lengths[j + 1] <= min_spans[j + 1] + 1e-4;
+        if blocked_pos || blocked_neg {
+            traction_active[j] = false;
+        }
+    }
+    let winch_a_active = winch_a.is_some_and(|(wi, wr)| {
+        let reel = wr * (bodies[wi].angle - prev_angle[wi]);
+        !(reel > 0.0 && span_rest_lengths[0] <= min_spans[0] + 1e-4)
+    });
+    let winch_b_active = winch_b.is_some_and(|(wi, wr)| {
+        let reel = wr * (bodies[wi].angle - prev_angle[wi]);
+        !(reel > 0.0 && span_rest_lengths[n_spans - 1] <= min_spans[n_spans - 1] + 1e-4)
+    });
+    let max_dlambda = 1500.0 / inv_h2;
 
     for j in 0..n_spans {
         let mut rot = [(0usize, 0.0f64); 2];
         let mut rot_len = 0usize;
         if j == 0 {
-            if let Some((wi, wr)) = winch_a {
-                rot[rot_len] = (wi, wr);
-                rot_len += 1;
+            if winch_a_active {
+                if let Some((wi, wr)) = winch_a {
+                    rot[rot_len] = (wi, wr);
+                    rot_len += 1;
+                }
             }
-        } else {
+        } else if traction_active[j - 1] {
             let pg = &geom.pulley_grads[driven[j - 1]];
             rot[rot_len] = (pg.body_idx, -pg.side * pg.radius);
             rot_len += 1;
         }
         if j < driven.len() {
-            let pg = &geom.pulley_grads[driven[j]];
-            rot[rot_len] = (pg.body_idx, pg.side * pg.radius);
-            rot_len += 1;
-        } else if let Some((wi, wr)) = winch_b {
-            rot[rot_len] = (wi, wr);
-            rot_len += 1;
+            if traction_active[j] {
+                let pg = &geom.pulley_grads[driven[j]];
+                rot[rot_len] = (pg.body_idx, pg.side * pg.radius);
+                rot_len += 1;
+            }
+        } else if winch_b_active {
+            if let Some((wi, wr)) = winch_b {
+                rot[rot_len] = (wi, wr);
+                rot_len += 1;
+            }
         }
 
         let mut c_val = geom_spans[j] - span_rest_lengths[j];
@@ -1333,7 +1437,7 @@ fn solve_driven_cable_spans(
             continue;
         }
 
-        let dlambda = c_val / w_sum;
+        let dlambda = (c_val / w_sum).min(max_dlambda);
         if j == 0 {
             if let Some(ia) = idx_a {
                 let imp = -geom.grad_a * dlambda;
@@ -1754,14 +1858,17 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         let mut sub_rod_lambda = vec![0.0f64; scene.rods.len()];
         let mut sub_pin_imp = vec![Vec2::ZERO; scene.pins.len()];
 
-        // Snapshot per-span rest lengths for driven traction/winch cables for this substep.
+        // Snapshot per-span rest lengths and stop clearances for driven traction/winch cables for this substep.
         let mut sub_driven_spans: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
+        let mut sub_min_spans: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
         let mut sub_span_lambdas: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
         for ci in 0..scene.cables.len() {
             if !cable_is_driven(&scene.bodies, &id_map, &scene.cables[ci]) {
                 continue;
             }
             if let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) {
+                let winch_a = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].a);
+                let winch_b = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].b);
                 let driven: Vec<usize> = geom
                     .pulley_grads
                     .iter()
@@ -1775,6 +1882,15 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                     .entry(scene.cables[ci].id)
                     .or_default();
                 sync_cable_span_lengths(spans, &geom_spans, scene.cables[ci].length);
+                sub_min_spans[ci] = cable_min_spans(
+                    &scene.bodies,
+                    &id_map,
+                    &scene.cables[ci],
+                    &geom,
+                    &driven,
+                    winch_a,
+                    winch_b,
+                );
                 sub_driven_spans[ci] = spans.clone();
                 sub_span_lambdas[ci] = vec![0.0; spans.len()];
             }
@@ -1887,6 +2003,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                             winch_b,
                             &driven,
                             &sub_driven_spans[ci],
+                            &sub_min_spans[ci],
                             &mut sub_span_lambdas[ci],
                             &mut sum_tension,
                             inv_h2,
@@ -2037,9 +2154,16 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                         let w_sum = wa + wb;
                         if w_sum > 1e-12 {
                             let dlambda_t = slip / w_sum;
-                            let mu_s = (scene.bodies[ia].mu_s * scene.bodies[ib].mu_s)
-                                .max(0.0)
-                                .sqrt();
+                            let pulley_contact =
+                                matches!(scene.bodies[ia].shape, Shape::Pulley { .. })
+                                    || matches!(scene.bodies[ib].shape, Shape::Pulley { .. });
+                            let mu_s = if pulley_contact {
+                                0.02
+                            } else {
+                                (scene.bodies[ia].mu_s * scene.bodies[ib].mu_s)
+                                    .max(0.0)
+                                    .sqrt()
+                            };
                             if c.lambda_t + dlambda_t <= mu_s * c.lambda_n {
                                 c.lambda_t += dlambda_t;
                                 c.static_locked = true;
@@ -2084,39 +2208,60 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 .cable_span_lengths
                 .entry(scene.cables[ci].id)
                 .or_default();
-            if spans.len() != driven.len() + 1 {
+            if spans.len() != driven.len() + 1 || sub_min_spans[ci].len() != spans.len() {
                 continue;
             }
+            let geom_spans_after = cable_span_geom_lengths(&geom, &driven);
             for (j, &dk) in driven.iter().enumerate() {
                 let pg = &geom.pulley_grads[dk];
                 let dtheta = scene.bodies[pg.body_idx].angle - prev_angle[pg.body_idx];
-                let feed = pg.side * pg.radius * dtheta;
-                let min_span = (pg.radius + 0.15).max(0.25);
-                let max_pos = (spans[j] - min_span).max(0.0);
-                let max_neg = (spans[j + 1] - min_span).max(0.0);
+                let mut feed = pg.side * pg.radius * dtheta;
+                // Do not reel a span shorter if rigid contact (ceiling/pulley stop) blocked the body.
+                if (feed > 0.0 && geom_spans_after[j] > spans[j] + 0.002)
+                    || (feed < 0.0 && geom_spans_after[j + 1] > spans[j + 1] + 0.002)
+                {
+                    feed = 0.0;
+                }
+                let max_pos = (spans[j] - sub_min_spans[ci][j]).max(0.0);
+                let max_neg = (spans[j + 1] - sub_min_spans[ci][j + 1]).max(0.0);
                 let clamped = feed.clamp(-max_neg, max_pos);
                 spans[j] -= clamped;
                 spans[j + 1] += clamped;
             }
             if let Some((wi, wr)) = winch_a {
                 let dtheta = scene.bodies[wi].angle - prev_angle[wi];
-                let min_len = (wr + 0.2).max(0.3);
+                let mut reel = wr * dtheta;
+                if reel > 0.0 && geom_spans_after[0] > spans[0] + 0.002 {
+                    reel = 0.0;
+                }
+                let min_len = sub_min_spans[ci][0];
                 let old_len = scene.cables[ci].length;
-                let new_len = (old_len - wr * dtheta).clamp(min_len, 60.0);
+                let new_len = if reel > 0.0 {
+                    (old_len - reel).max(min_len.min(old_len))
+                } else {
+                    (old_len - reel).min(60.0)
+                };
                 let delta = new_len - old_len;
                 scene.cables[ci].length = new_len;
                 spans[0] = (spans[0] + delta).max(0.15);
             }
             if let Some((wi, wr)) = winch_b {
                 let dtheta = scene.bodies[wi].angle - prev_angle[wi];
-                let min_len = (wr + 0.2).max(0.3);
+                let last_idx = spans.len() - 1;
+                let mut reel = wr * dtheta;
+                if reel > 0.0 && geom_spans_after[last_idx] > spans[last_idx] + 0.002 {
+                    reel = 0.0;
+                }
+                let min_len = sub_min_spans[ci][last_idx];
                 let old_len = scene.cables[ci].length;
-                let new_len = (old_len - wr * dtheta).clamp(min_len, 60.0);
+                let new_len = if reel > 0.0 {
+                    (old_len - reel).max(min_len.min(old_len))
+                } else {
+                    (old_len - reel).min(60.0)
+                };
                 let delta = new_len - old_len;
                 scene.cables[ci].length = new_len;
-                if let Some(last) = spans.last_mut() {
-                    *last = (*last + delta).max(0.15);
-                }
+                spans[last_idx] = (spans[last_idx] + delta).max(0.15);
             }
         }
 
@@ -2210,9 +2355,16 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                     let wb = generalized_inv_mass(&scene.bodies[ib], pb, t_dir);
                     let w_sum = wa + wb;
                     if w_sum > 1e-12 {
-                        let mu_k = (scene.bodies[ia].mu_k * scene.bodies[ib].mu_k)
-                            .max(0.0)
-                            .sqrt();
+                        let pulley_contact =
+                            matches!(scene.bodies[ia].shape, Shape::Pulley { .. })
+                                || matches!(scene.bodies[ib].shape, Shape::Pulley { .. });
+                        let mu_k = if pulley_contact {
+                            0.02
+                        } else {
+                            (scene.bodies[ia].mu_k * scene.bodies[ib].mu_k)
+                                .max(0.0)
+                                .sqrt()
+                        };
                         let j_max = mu_k * (c.lambda_n * inv_h);
                         let j_stop = speed_t / w_sum;
                         let jt = j_max.min(j_stop);
@@ -3963,6 +4115,159 @@ mod tests {
         assert!(
             car_y > 3.5,
             "electric motor on pulley should hoist elevator car upward, got y={car_y}"
+        );
+    }
+
+    #[test]
+    fn electric_motor_on_inclined_plane_pulley_stops_cleanly_without_exploding() {
+        for kv_sign in [1.0, -1.0] {
+            let mut scene =
+                crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
+            let pul_id = scene.bodies.iter().find(|b| b.label == "Pulley").unwrap().id;
+            let pul_pos = scene.body(pul_id).unwrap().pos;
+            let axle_id = scene.ensure_pulley_rotatable(pul_id).unwrap();
+
+            let schematic = crate::circuit::CircuitSchematic::from_template(
+                crate::circuit::CircuitTemplate::MotorDrive,
+            );
+            let out_port = schematic.workspace_output_ports()[0].0;
+            let cm_id = scene.alloc_id();
+            scene.circuits.push(crate::model::CircuitModule {
+                id: cm_id,
+                label: "Supply".into(),
+                pos: Vec2::new(-5.0, 5.0),
+                schematic,
+                in_links: Vec::new(),
+                mounted_body: None,
+            });
+
+            let mot_id = scene.alloc_id();
+            let mut mot = crate::model::ElectricDevice::new(
+                mot_id,
+                "Motor 1",
+                ElectricDeviceKind::Motor,
+                pul_pos,
+            );
+            mot.kv *= kv_sign;
+            mot.target_pin_id = Some(axle_id);
+            mot.source_circuit_id = Some(cm_id);
+            mot.source_port_id = Some(out_port);
+            scene.electric_devices.push(mot);
+
+            let mut tel = SimTelemetry::default();
+            for frame in 0..480 {
+                step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+                for b in &scene.bodies {
+                    assert!(
+                        b.pos.is_finite() && b.vel.is_finite(),
+                        "kv_sign={kv_sign} frame {frame}: non-finite {}",
+                        b.label
+                    );
+                    assert!(
+                        b.vel.length() < 8.5,
+                        "kv_sign={kv_sign} frame {frame}: {} whipped/exploded vel={:?} pos={:?}",
+                        b.label,
+                        b.vel,
+                        b.pos
+                    );
+                }
+            }
+            // After reaching the end-stop, both masses must stay calm (not jittering/orbiting).
+            let m1_v = scene.bodies.iter().find(|b| b.label == "m1").unwrap().vel.length();
+            let m2_v = scene.bodies.iter().find(|b| b.label == "m2").unwrap().vel.length();
+            assert!(
+                m1_v < 1.5 && m2_v < 1.5,
+                "kv_sign={kv_sign}: masses should settle calmly at end-stop: m1_v={m1_v}, m2_v={m2_v}"
+            );
+        }
+    }
+
+    #[test]
+    fn winch_elevator_hitting_ceiling_wall_does_not_explode() {
+        let mut scene = Scene::default();
+        let pul_pos = Vec2::new(0.0, 7.5);
+        let pul_id = scene.alloc_id();
+        scene
+            .bodies
+            .push(Body::new(pul_id, "Winch", Shape::Pulley { radius: 0.45 }, pul_pos));
+        let axle_id = scene.ensure_pulley_rotatable(pul_id).unwrap();
+        let axle = scene.pins.iter_mut().find(|p| p.id == axle_id).unwrap();
+        axle.motor_enabled = true;
+        axle.motor_speed = 6.0;
+        axle.max_motor_torque = 120.0;
+
+        // Rigid ceiling wall at y = 5.0 blocking the elevator before reaching the pulley!
+        let ceil_id = scene.alloc_id();
+        let mut ceil = Body::new(
+            ceil_id,
+            "Ceiling",
+            Shape::Box {
+                width: 4.0,
+                height: 0.4,
+            },
+            Vec2::new(0.0, 5.2),
+        );
+        ceil.is_static = true;
+        scene.bodies.push(ceil);
+
+        let car_id = scene.alloc_id();
+        let mut car = Body::new(
+            car_id,
+            "Car",
+            Shape::Box {
+                width: 1.0,
+                height: 0.8,
+            },
+            Vec2::new(0.0, 2.0),
+        );
+        car.mass = 3.0;
+        scene.bodies.push(car);
+
+        let cid = scene.alloc_id();
+        let mut cable = Cable {
+            id: cid,
+            label: "Winch Rope".into(),
+            a: Anchor::Body {
+                body_id: pul_id,
+                local: Vec2::ZERO,
+            },
+            b: Anchor::Body {
+                body_id: car_id,
+                local: Vec2::new(0.0, 0.4),
+            },
+            pulleys: Vec::new(),
+            length: 0.0,
+            color: [90, 102, 120],
+        };
+        cable.length = compute_cable_geometry(&scene, &cable).unwrap().length;
+        scene.cables.push(cable);
+
+        let mut tel = SimTelemetry::default();
+        for frame in 0..240 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+            let c = scene.body(car_id).unwrap();
+            assert!(
+                c.pos.is_finite() && c.vel.length() < 6.0,
+                "frame {frame}: car exploded against ceiling: pos={:?} vel={:?}",
+                c.pos,
+                c.vel
+            );
+        }
+        let y_blocked = scene.body(car_id).unwrap().pos.y;
+        assert!(
+            (y_blocked - 4.6).abs() < 0.15,
+            "car should rest calmly below ceiling y=5.0 (center~4.6), got {y_blocked}"
+        );
+
+        // Reverse motor -> car immediately lowers cleanly!
+        scene.pins.iter_mut().find(|p| p.id == axle_id).unwrap().motor_speed = -4.0;
+        for _ in 0..60 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let y_desc = scene.body(car_id).unwrap().pos.y;
+        assert!(
+            y_desc < y_blocked - 1.0,
+            "reversing winch after ceiling stop should immediately lower car: blocked={y_blocked}, desc={y_desc}"
         );
     }
 }
