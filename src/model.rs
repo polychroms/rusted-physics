@@ -2058,6 +2058,20 @@ pub struct HistorySample {
     pub ep: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DrivenPulleyArc {
+    pub body_id: u64,
+    pub theta_in: f64,
+    pub theta_out: f64,
+    pub phi_ref: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DrivenCableState {
+    pub spans: Vec<f64>,
+    pub pulleys: Vec<DrivenPulleyArc>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimTelemetry {
     pub sim_time: f64,
@@ -2077,8 +2091,8 @@ pub struct SimTelemetry {
     pub body_history: HashMap<u64, VecDeque<HistorySample>>,
     pub cable_history: HashMap<u64, VecDeque<(f64, f64)>>,
     pub spring_history: HashMap<u64, VecDeque<(f64, f64)>>,
-    /// Per-span rest lengths for cables routed over driven rotatable traction pulleys.
-    pub cable_span_lengths: HashMap<u64, Vec<f64>>,
+    /// Per-span rest lengths and continuous unwrapped pulley angles for driven cables.
+    pub cable_driven_states: HashMap<u64, DrivenCableState>,
 }
 
 impl SimTelemetry {
@@ -2093,7 +2107,7 @@ impl SimTelemetry {
         self.body_history.clear();
         self.cable_history.clear();
         self.spring_history.clear();
-        self.cable_span_lengths.clear();
+        self.cable_driven_states.clear();
     }
 
     pub fn record_history(&mut self, scene: &Scene) {

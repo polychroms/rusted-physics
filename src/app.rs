@@ -6617,9 +6617,23 @@ impl RustedPhysicsApp {
                                 }
                             }
                         }
-                        for c in &mut self.scene.cables {
-                            for pw in &mut c.pulleys {
+                        for ci in 0..self.scene.cables.len() {
+                            for pw in &mut self.scene.cables[ci].pulleys {
                                 pw.wrapped = true;
+                            }
+                            if !self.running {
+                                let touches = matches!(self.scene.cables[ci].a, Anchor::Body { body_id: id, .. } if id == body_id)
+                                    || matches!(self.scene.cables[ci].b, Anchor::Body { body_id: id, .. } if id == body_id)
+                                    || self.scene.cables[ci].pulleys.iter().any(|pw| pw.body_id == body_id);
+                                if touches {
+                                    if let Some(geom) =
+                                        compute_cable_geometry(&self.scene, &self.scene.cables[ci])
+                                    {
+                                        if geom.length > self.scene.cables[ci].length {
+                                            self.scene.cables[ci].length = geom.length;
+                                        }
+                                    }
+                                }
                             }
                         }
                         self.commit_edit();

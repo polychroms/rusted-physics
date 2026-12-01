@@ -5,8 +5,9 @@ use crate::collision::{detect_contacts, Contact};
 use crate::math::{cross_scalar_vec, Vec2};
 use crate::model::{
     polygon_signed_area, Anchor, Belt, BeltTelemetry, Body, BodyTelemetry, Cable, CableTelemetry,
-    CircuitInSource, ElectricDeviceKind, ElectricDeviceTelemetry, PinTelemetry, RodTelemetry,
-    Scene, Shape, SimTelemetry, SpringTelemetry,
+    CircuitInSource, DrivenCableState, DrivenPulleyArc, ElectricDeviceKind,
+    ElectricDeviceTelemetry, PinTelemetry, RodTelemetry, Scene, Shape, SimTelemetry,
+    SpringTelemetry,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +20,8 @@ pub struct PulleyContactGrad {
     pub side: f64,
     pub radius: f64,
     pub arc_length: f64,
+    pub theta_in: f64,
+    pub theta_out: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -430,6 +433,8 @@ pub fn compute_cable_geometry(scene: &Scene, cable: &Cable) -> Option<CableGeome
             side: plist[k].side,
             radius: plist[k].radius,
             arc_length: pulley_arc_lens[k],
+            theta_in: r_in[k].angle(),
+            theta_out: r_out[k].angle(),
         })
         .collect();
 
@@ -838,7 +843,7 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     telemetry.bodies.clear();
     telemetry.springs.clear();
     telemetry.cables.clear();
-    telemetry.cable_span_lengths.clear();
+    telemetry.cable_driven_states.clear();
     telemetry.belts.clear();
     telemetry.rods.clear();
     telemetry.pins.clear();
@@ -1193,61 +1198,208 @@ fn cable_is_driven(bodies: &[Body], id_map: &HashMap<u64, usize>, cable: &Cable)
     })
 }
 
-fn cable_span_geom_lengths(geom: &CableGeometry, driven: &[usize]) -> Vec<f64> {
+#[inline]
+fn wrap_pi(a: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    (a + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI
+}
+
+fn advance_driven_pulley_arcs(
+    arcs: &mut [DrivenPulleyArc],
+    geom: &CableGeometry,
+    driven: &[usize],
+) {
+    for (arc, &dk) in arcs.iter_mut().zip(driven.iter()) {
+        let pg = &geom.pulley_grads[dk];
+        arc.theta_in += wrap_pi(pg.theta_in - arc.theta_in);
+        arc.theta_out += wrap_pi(pg.theta_out - arc.theta_out);
+    }
+}
+
+struct DrivenSpanGeom {
+    len: f64,
+    dir_start: Vec2,
+    dir_end: Vec2,
+    non_seg: f64,
+}
+
+/// Evaluates exact conservative involute span lengths & gradients relative to each driven pulley's
+/// fixed `phi_ref`. If an endpoint unwraps past `phi_ref` (`arc < 0`), it transitions `C^1`-smoothly
+/// to the straight tether `|p - p_ref|` so spans can never go negative or manufacture phantom rope.
+fn eval_driven_spans(
+    bodies: &[Body],
+    pa: Vec2,
+    pb: Vec2,
+    geom: &CableGeometry,
+    driven: &[usize],
+    arcs: &[DrivenPulleyArc],
+) -> Vec<DrivenSpanGeom> {
     if driven.is_empty() {
-        return vec![geom.length];
+        return vec![DrivenSpanGeom {
+            len: geom.length,
+            dir_start: geom.grad_a,
+            dir_end: geom.grad_b,
+            non_seg: 0.0,
+        }];
     }
     let m = geom.pulley_grads.len();
     let mut out = Vec::with_capacity(driven.len() + 1);
 
-    // Span 0: anchor_a -> midpoint of driven[0].
-    let d0 = driven[0];
-    let mut l0 = geom.seg_lengths[0];
-    for i in 0..d0 {
-        l0 += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
-    }
-    l0 += 0.5 * geom.pulley_grads[d0].arc_length;
-    out.push(l0);
+    let raw_arc_in = |j: usize| -> f64 {
+        let pg = &geom.pulley_grads[driven[j]];
+        let a = arcs[j];
+        let cur_in = a.theta_in + wrap_pi(pg.theta_in - a.theta_in);
+        pg.radius * pg.side * (a.phi_ref - cur_in)
+    };
+    let raw_arc_out = |j: usize| -> f64 {
+        let pg = &geom.pulley_grads[driven[j]];
+        let a = arcs[j];
+        let cur_out = a.theta_out + wrap_pi(pg.theta_out - a.theta_out);
+        pg.radius * pg.side * (cur_out - a.phi_ref)
+    };
 
-    // Interior spans: midpoint of driven[j-1] -> midpoint of driven[j].
+    // Span 0: anchor_a -> phi_ref of driven[0].
+    let d0 = driven[0];
+    let pg0 = &geom.pulley_grads[d0];
+    let a_in0 = raw_arc_in(0);
+    if d0 == 0 && a_in0 < 0.0 {
+        let p_m = bodies[pg0.body_idx].pos + Vec2::from_angle(arcs[0].phi_ref) * pg0.radius;
+        let diff = pa - p_m;
+        let dist = diff.length();
+        let dir = if dist > 1e-6 { diff / dist } else { geom.grad_a };
+        out.push(DrivenSpanGeom {
+            len: dist,
+            dir_start: dir,
+            dir_end: dir,
+            non_seg: 0.0,
+        });
+    } else {
+        let mut extra = a_in0.max(0.0);
+        for i in 0..d0 {
+            extra += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
+        }
+        out.push(DrivenSpanGeom {
+            len: geom.seg_lengths[0] + extra,
+            dir_start: geom.grad_a,
+            dir_end: pg0.in_dir,
+            non_seg: extra,
+        });
+    }
+
+    // Interior spans: phi_ref of driven[j-1] -> phi_ref of driven[j].
     for j in 1..driven.len() {
         let prev_d = driven[j - 1];
         let next_d = driven[j];
-        let mut lj = 0.5 * geom.pulley_grads[prev_d].arc_length + geom.seg_lengths[prev_d + 1];
+        let mut extra = raw_arc_out(j - 1).max(0.0) + raw_arc_in(j).max(0.0);
         for i in (prev_d + 1)..next_d {
-            lj += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
+            extra += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
         }
-        lj += 0.5 * geom.pulley_grads[next_d].arc_length;
-        out.push(lj);
+        out.push(DrivenSpanGeom {
+            len: geom.seg_lengths[prev_d + 1] + extra,
+            dir_start: geom.pulley_grads[prev_d].out_dir,
+            dir_end: geom.pulley_grads[next_d].in_dir,
+            non_seg: extra,
+        });
     }
 
-    // Final span: midpoint of driven[last] -> anchor_b.
-    let d_last = *driven.last().unwrap();
-    let mut lr = 0.5 * geom.pulley_grads[d_last].arc_length + geom.seg_lengths[d_last + 1];
-    for i in (d_last + 1)..m {
-        lr += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
+    // Final span: phi_ref of driven[last] -> anchor_b.
+    let last_j = driven.len() - 1;
+    let d_last = driven[last_j];
+    let pg_last = &geom.pulley_grads[d_last];
+    let a_out_last = raw_arc_out(last_j);
+    if d_last + 1 == m && a_out_last < 0.0 {
+        let p_m =
+            bodies[pg_last.body_idx].pos + Vec2::from_angle(arcs[last_j].phi_ref) * pg_last.radius;
+        let diff = pb - p_m;
+        let dist = diff.length();
+        let dir = if dist > 1e-6 { diff / dist } else { geom.grad_b };
+        out.push(DrivenSpanGeom {
+            len: dist,
+            dir_start: dir,
+            dir_end: dir,
+            non_seg: 0.0,
+        });
+    } else {
+        let mut extra = a_out_last.max(0.0);
+        for i in (d_last + 1)..m {
+            extra += geom.pulley_grads[i].arc_length + geom.seg_lengths[i + 1];
+        }
+        out.push(DrivenSpanGeom {
+            len: geom.seg_lengths[m] + extra,
+            dir_start: pg_last.out_dir,
+            dir_end: geom.grad_b,
+            non_seg: extra,
+        });
     }
-    out.push(lr);
     out
 }
 
-fn sync_cable_span_lengths(spans: &mut Vec<f64>, geom_spans: &[f64], total_length: f64) {
+fn sync_cable_span_lengths(spans: &mut Vec<f64>, geom_spans: &[DrivenSpanGeom], total_length: f64) {
     let sum_stored: f64 = spans.iter().sum();
     if spans.len() != geom_spans.len() || (sum_stored - total_length).abs() > 1e-3 {
-        let geom_sum: f64 = geom_spans.iter().sum();
+        let geom_sum: f64 = geom_spans.iter().map(|s| s.len).sum();
         if geom_sum > 1e-6 {
             if total_length >= geom_sum {
                 let extra = (total_length - geom_sum) / geom_spans.len() as f64;
-                *spans = geom_spans.iter().map(|&g| g + extra).collect();
+                *spans = geom_spans.iter().map(|s| s.len + extra).collect();
             } else {
                 let scale = total_length / geom_sum;
-                *spans = geom_spans.iter().map(|&g| g * scale).collect();
+                *spans = geom_spans.iter().map(|s| s.len * scale).collect();
             }
         } else {
             let each = total_length / geom_spans.len().max(1) as f64;
             *spans = vec![each; geom_spans.len()];
         }
     }
+}
+
+fn sync_driven_cable_state(
+    state: &mut DrivenCableState,
+    bodies: &[Body],
+    pa: Vec2,
+    pb: Vec2,
+    geom: &CableGeometry,
+    driven: &[usize],
+    total_length: f64,
+) -> Vec<DrivenSpanGeom> {
+    let arcs_match = state.pulleys.len() == driven.len()
+        && state
+            .pulleys
+            .iter()
+            .zip(driven.iter())
+            .all(|(a, &dk)| a.body_id == bodies[geom.pulley_grads[dk].body_idx].id);
+    if !arcs_match {
+        let tau = std::f64::consts::TAU;
+        state.pulleys = driven
+            .iter()
+            .map(|&dk| {
+                let pg = &geom.pulley_grads[dk];
+                let theta_in = pg.theta_in;
+                let raw_arc = if pg.side > 0.0 {
+                    (pg.theta_out - theta_in).rem_euclid(tau)
+                } else {
+                    (theta_in - pg.theta_out).rem_euclid(tau)
+                };
+                let init_arc = if raw_arc > 1.7 * std::f64::consts::PI {
+                    0.0
+                } else {
+                    raw_arc
+                };
+                DrivenPulleyArc {
+                    body_id: bodies[pg.body_idx].id,
+                    theta_in,
+                    theta_out: theta_in + pg.side * init_arc,
+                    phi_ref: theta_in + 0.5 * pg.side * init_arc,
+                }
+            })
+            .collect();
+        state.spans.clear();
+    } else {
+        advance_driven_pulley_arcs(&mut state.pulleys, geom, driven);
+    }
+    let geom_spans = eval_driven_spans(bodies, pa, pb, geom, driven, &state.pulleys);
+    sync_cable_span_lengths(&mut state.spans, &geom_spans, total_length);
+    geom_spans
 }
 
 fn anchor_body_clearance(bodies: &[Body], id_map: &HashMap<u64, usize>, anchor: Anchor) -> f64 {
@@ -1264,12 +1416,14 @@ fn anchor_body_clearance(bodies: &[Body], id_map: &HashMap<u64, usize>, anchor: 
     (b.shape.bounding_radius() - local.length()).max(0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cable_min_spans(
     bodies: &[Body],
     id_map: &HashMap<u64, usize>,
     cable: &Cable,
     geom: &CableGeometry,
     driven: &[usize],
+    geom_spans: &[DrivenSpanGeom],
     winch_a: Option<(usize, f64)>,
     winch_b: Option<(usize, f64)>,
 ) -> Vec<f64> {
@@ -1285,16 +1439,144 @@ fn cable_min_spans(
     let mut mins = Vec::with_capacity(driven.len() + 1);
     let pg0 = &geom.pulley_grads[driven[0]];
     let clr_a = anchor_body_clearance(bodies, id_map, cable.a);
-    mins.push((0.5 * pg0.arc_length + pg0.radius + clr_a + 0.16).max(0.4));
-    for j in 1..driven.len() {
-        let prev_pg = &geom.pulley_grads[driven[j - 1]];
-        let next_pg = &geom.pulley_grads[driven[j]];
-        mins.push((0.5 * (prev_pg.arc_length + next_pg.arc_length) + 0.15).max(0.25));
+    let min_seg_a = (pg0.radius * 0.5 + clr_a + 0.25).max(0.45);
+    mins.push(geom_spans[0].non_seg + min_seg_a);
+    for gs in &geom_spans[1..driven.len()] {
+        mins.push(gs.non_seg + 0.15);
     }
     let pg_last = &geom.pulley_grads[*driven.last().unwrap()];
     let clr_b = anchor_body_clearance(bodies, id_map, cable.b);
-    mins.push((0.5 * pg_last.arc_length + pg_last.radius + clr_b + 0.16).max(0.4));
+    let min_seg_b = (pg_last.radius * 0.5 + clr_b + 0.25).max(0.45);
+    mins.push(geom_spans[driven.len()].non_seg + min_seg_b);
     mins
+}
+
+/// Split-impulse pre-stretch relief for a driven cable before `prev_pos` is captured so stretched
+/// cables settle smoothly without injecting slingshot velocity or spinning the driven pulley.
+#[allow(clippy::too_many_arguments)]
+fn apply_driven_cable_prestretch_relief(
+    bodies: &mut [Body],
+    id_map: &HashMap<u64, usize>,
+    world_pinned: &[bool],
+    cable: &Cable,
+    geom: &CableGeometry,
+    winch_a: Option<(usize, f64)>,
+    winch_b: Option<(usize, f64)>,
+    driven: &[usize],
+    geom_spans: &[DrivenSpanGeom],
+    span_rest_lengths: &[f64],
+) -> bool {
+    let Some((idx_a, pa)) = anchor_world_and_idx(bodies, id_map, cable.a) else {
+        return false;
+    };
+    let Some((idx_b, pb)) = anchor_world_and_idx(bodies, id_map, cable.b) else {
+        return false;
+    };
+    let can_move = |idx: usize, bodies: &[Body]| !bodies[idx].is_static && !world_pinned[idx];
+    let mut relieved = false;
+    for j in 0..span_rest_lengths.len() {
+        let sp = &geom_spans[j];
+        let excess = sp.len - span_rest_lengths[j] - 0.004;
+        if excess <= 0.0 {
+            continue;
+        }
+        let mut w_sum = 0.0;
+        if j == 0 {
+            if let Some(ia) = idx_a {
+                if can_move(ia, bodies) {
+                    w_sum += if winch_a.is_some() {
+                        bodies[ia].inv_mass() * sp.dir_start.length_sq()
+                    } else {
+                        generalized_inv_mass(&bodies[ia], pa, sp.dir_start)
+                    };
+                }
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j - 1]];
+            if can_move(pg.body_idx, bodies) {
+                w_sum += bodies[pg.body_idx].inv_mass() * sp.dir_start.length_sq();
+            }
+        }
+        if j == driven.len() {
+            if let Some(ib) = idx_b {
+                if can_move(ib, bodies) {
+                    w_sum += if winch_b.is_some() {
+                        bodies[ib].inv_mass() * sp.dir_end.length_sq()
+                    } else {
+                        generalized_inv_mass(&bodies[ib], pb, sp.dir_end)
+                    };
+                }
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j]];
+            if can_move(pg.body_idx, bodies) {
+                w_sum += bodies[pg.body_idx].inv_mass() * sp.dir_end.length_sq();
+            }
+        }
+        let free_start = if j == 0 { 0 } else { driven[j - 1] + 1 };
+        let free_end = if j < driven.len() {
+            driven[j]
+        } else {
+            geom.pulley_grads.len()
+        };
+        for k in free_start..free_end {
+            let pg = &geom.pulley_grads[k];
+            if can_move(pg.body_idx, bodies) {
+                w_sum += bodies[pg.body_idx].inv_mass() * pg.grad_center.length_sq();
+            }
+        }
+        if w_sum < 1e-12 {
+            continue;
+        }
+        let dlambda = (excess * 0.35) / w_sum;
+        if j == 0 {
+            if let Some(ia) = idx_a {
+                if can_move(ia, bodies) {
+                    let imp = -sp.dir_start * dlambda;
+                    let pt = if winch_a.is_some() {
+                        bodies[ia].pos
+                    } else {
+                        pa
+                    };
+                    apply_pos_impulse(&mut bodies[ia], pt, imp);
+                }
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j - 1]];
+            if can_move(pg.body_idx, bodies) {
+                let cpos = bodies[pg.body_idx].pos;
+                apply_pos_impulse(&mut bodies[pg.body_idx], cpos, sp.dir_start * dlambda);
+            }
+        }
+        if j == driven.len() {
+            if let Some(ib) = idx_b {
+                if can_move(ib, bodies) {
+                    let imp = -sp.dir_end * dlambda;
+                    let pt = if winch_b.is_some() {
+                        bodies[ib].pos
+                    } else {
+                        pb
+                    };
+                    apply_pos_impulse(&mut bodies[ib], pt, imp);
+                }
+            }
+        } else {
+            let pg = &geom.pulley_grads[driven[j]];
+            if can_move(pg.body_idx, bodies) {
+                let cpos = bodies[pg.body_idx].pos;
+                apply_pos_impulse(&mut bodies[pg.body_idx], cpos, sp.dir_end * dlambda);
+            }
+        }
+        for k in free_start..free_end {
+            let pg = &geom.pulley_grads[k];
+            if can_move(pg.body_idx, bodies) {
+                let cpos = bodies[pg.body_idx].pos;
+                apply_pos_impulse(&mut bodies[pg.body_idx], cpos, -pg.grad_center * dlambda);
+            }
+        }
+        relieved = true;
+    }
+    relieved
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1307,7 +1589,9 @@ fn solve_driven_cable_spans(
     winch_a: Option<(usize, f64)>,
     winch_b: Option<(usize, f64)>,
     driven: &[usize],
+    arcs: &[DrivenPulleyArc],
     span_rest_lengths: &[f64],
+    span_slop: &[f64],
     min_spans: &[f64],
     sub_span_lambda: &mut [f64],
     sum_tension: &mut [Vec2],
@@ -1319,38 +1603,44 @@ fn solve_driven_cable_spans(
     let Some((idx_b, pb)) = anchor_world_and_idx(bodies, id_map, cable.b) else {
         return;
     };
-    let geom_spans = cable_span_geom_lengths(geom, driven);
+    let geom_spans = eval_driven_spans(bodies, pa, pb, geom, driven, arcs);
     let n_spans = driven.len() + 1;
     if span_rest_lengths.len() != n_spans
+        || span_slop.len() != n_spans
         || min_spans.len() != n_spans
         || sub_span_lambda.len() != n_spans
     {
         return;
     }
 
-    // Clutch end-stop gating: if a driven pulley tries to feed past an adjacent span's stop clearance,
-    // slip that pulley cleanly while still holding both spans taut at their stop lengths.
+    // Clutch end-stop gating: if a driven pulley tries to feed past an adjacent span's stop clearance
+    // (or while pre-stretch slop is active), slip that pulley cleanly while holding spans taut.
     let mut traction_active = vec![true; driven.len()];
     for (j, &dk) in driven.iter().enumerate() {
         let pg = &geom.pulley_grads[dk];
         let feed = pg.side * pg.radius * (bodies[pg.body_idx].angle - prev_angle[pg.body_idx]);
-        let blocked_pos = feed > 0.0 && span_rest_lengths[j] <= min_spans[j] + 1e-4;
-        let blocked_neg = feed < 0.0 && span_rest_lengths[j + 1] <= min_spans[j + 1] + 1e-4;
+        let blocked_pos =
+            feed > 0.0 && (span_rest_lengths[j] <= min_spans[j] + 1e-4 || span_slop[j] > 1e-3);
+        let blocked_neg = feed < 0.0
+            && (span_rest_lengths[j + 1] <= min_spans[j + 1] + 1e-4 || span_slop[j + 1] > 1e-3);
         if blocked_pos || blocked_neg {
             traction_active[j] = false;
         }
     }
     let winch_a_active = winch_a.is_some_and(|(wi, wr)| {
         let reel = wr * (bodies[wi].angle - prev_angle[wi]);
-        !(reel > 0.0 && span_rest_lengths[0] <= min_spans[0] + 1e-4)
+        !(reel > 0.0 && (span_rest_lengths[0] <= min_spans[0] + 1e-4 || span_slop[0] > 1e-3))
     });
     let winch_b_active = winch_b.is_some_and(|(wi, wr)| {
         let reel = wr * (bodies[wi].angle - prev_angle[wi]);
-        !(reel > 0.0 && span_rest_lengths[n_spans - 1] <= min_spans[n_spans - 1] + 1e-4)
+        !(reel > 0.0
+            && (span_rest_lengths[n_spans - 1] <= min_spans[n_spans - 1] + 1e-4
+                || span_slop[n_spans - 1] > 1e-3))
     });
     let max_dlambda = 1500.0 / inv_h2;
 
     for j in 0..n_spans {
+        let sp = &geom_spans[j];
         let mut rot = [(0usize, 0.0f64); 2];
         let mut rot_len = 0usize;
         if j == 0 {
@@ -1378,7 +1668,7 @@ fn solve_driven_cable_spans(
             }
         }
 
-        let mut c_val = geom_spans[j] - span_rest_lengths[j];
+        let mut c_val = sp.len - (span_rest_lengths[j] + span_slop[j]);
         for &(b_idx, coeff) in &rot[..rot_len] {
             c_val += coeff * (bodies[b_idx].angle - prev_angle[b_idx]);
         }
@@ -1390,30 +1680,30 @@ fn solve_driven_cable_spans(
         if j == 0 {
             if let Some(ia) = idx_a {
                 w_sum += if winch_a.is_some() {
-                    bodies[ia].inv_mass() * geom.grad_a.length_sq()
+                    bodies[ia].inv_mass() * sp.dir_start.length_sq()
                 } else {
-                    generalized_inv_mass(&bodies[ia], pa, geom.grad_a)
+                    generalized_inv_mass(&bodies[ia], pa, sp.dir_start)
                 };
             }
         } else {
             let pg = &geom.pulley_grads[driven[j - 1]];
             if !bodies[pg.body_idx].is_static {
-                w_sum += bodies[pg.body_idx].inv_mass() * pg.out_dir.length_sq();
+                w_sum += bodies[pg.body_idx].inv_mass() * sp.dir_start.length_sq();
             }
         }
 
         if j == driven.len() {
             if let Some(ib) = idx_b {
                 w_sum += if winch_b.is_some() {
-                    bodies[ib].inv_mass() * geom.grad_b.length_sq()
+                    bodies[ib].inv_mass() * sp.dir_end.length_sq()
                 } else {
-                    generalized_inv_mass(&bodies[ib], pb, geom.grad_b)
+                    generalized_inv_mass(&bodies[ib], pb, sp.dir_end)
                 };
             }
         } else {
             let pg = &geom.pulley_grads[driven[j]];
             if !bodies[pg.body_idx].is_static {
-                w_sum += bodies[pg.body_idx].inv_mass() * pg.in_dir.length_sq();
+                w_sum += bodies[pg.body_idx].inv_mass() * sp.dir_end.length_sq();
             }
         }
 
@@ -1440,7 +1730,7 @@ fn solve_driven_cable_spans(
         let dlambda = (c_val / w_sum).min(max_dlambda);
         if j == 0 {
             if let Some(ia) = idx_a {
-                let imp = -geom.grad_a * dlambda;
+                let imp = -sp.dir_start * dlambda;
                 if winch_a.is_some() {
                     let cpos = bodies[ia].pos;
                     apply_pos_impulse(&mut bodies[ia], cpos, imp);
@@ -1452,7 +1742,7 @@ fn solve_driven_cable_spans(
         } else {
             let pg = &geom.pulley_grads[driven[j - 1]];
             if !bodies[pg.body_idx].is_static {
-                let imp = pg.out_dir * dlambda;
+                let imp = sp.dir_start * dlambda;
                 let cpos = bodies[pg.body_idx].pos;
                 apply_pos_impulse(&mut bodies[pg.body_idx], cpos, imp);
                 sum_tension[pg.body_idx] += imp * inv_h2;
@@ -1461,7 +1751,7 @@ fn solve_driven_cable_spans(
 
         if j == driven.len() {
             if let Some(ib) = idx_b {
-                let imp = -geom.grad_b * dlambda;
+                let imp = -sp.dir_end * dlambda;
                 if winch_b.is_some() {
                     let cpos = bodies[ib].pos;
                     apply_pos_impulse(&mut bodies[ib], cpos, imp);
@@ -1473,7 +1763,7 @@ fn solve_driven_cable_spans(
         } else {
             let pg = &geom.pulley_grads[driven[j]];
             if !bodies[pg.body_idx].is_static {
-                let imp = pg.in_dir * dlambda;
+                let imp = sp.dir_end * dlambda;
                 let cpos = bodies[pg.body_idx].pos;
                 apply_pos_impulse(&mut bodies[pg.body_idx], cpos, imp);
                 sum_tension[pg.body_idx] += imp * inv_h2;
@@ -1563,14 +1853,115 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             _ => None,
         })
         .collect();
+    let mut world_pinned = vec![false; n_bodies];
+    for p in &scene.pins {
+        match (p.a, p.b) {
+            (Anchor::Body { body_id, .. }, Anchor::World(_))
+            | (Anchor::World(_), Anchor::Body { body_id, .. }) => {
+                if let Some(&idx) = id_map.get(&body_id) {
+                    world_pinned[idx] = true;
+                }
+            }
+            _ => {}
+        }
+    }
 
     for sub in 0..substeps {
         let sub_time = base_time + (sub as f64) * h;
 
-        // Split-impulse pre-stretch relief for undriven cables.
+        // Split-impulse pre-stretch relief for undriven and driven cables before `prev_pos` capture.
         let mut cable_slop = vec![0.0f64; scene.cables.len()];
+        let mut sub_driven_spans: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
+        let mut sub_driven_arcs: Vec<Vec<DrivenPulleyArc>> = vec![Vec::new(); scene.cables.len()];
+        let mut sub_span_slop: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
+        let mut sub_min_spans: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
+        let mut sub_span_lambdas: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
         for (ci, slop_out) in cable_slop.iter_mut().enumerate() {
             if cable_is_driven(&scene.bodies, &id_map, &scene.cables[ci]) {
+                let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) else {
+                    continue;
+                };
+                let (Some((_, pa)), Some((_, pb))) = (
+                    anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].a),
+                    anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].b),
+                ) else {
+                    continue;
+                };
+                let winch_a = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].a);
+                let winch_b = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].b);
+                let driven: Vec<usize> = geom
+                    .pulley_grads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pg)| scene.bodies[pg.body_idx].inv_inertia() > 1e-12)
+                    .map(|(k, _)| k)
+                    .collect();
+                let state = telemetry
+                    .cable_driven_states
+                    .entry(scene.cables[ci].id)
+                    .or_default();
+                let mut geom_spans = sync_driven_cable_state(
+                    state,
+                    &scene.bodies,
+                    pa,
+                    pb,
+                    &geom,
+                    &driven,
+                    scene.cables[ci].length,
+                );
+                let cable_snap = scene.cables[ci].clone();
+                let relieved = apply_driven_cable_prestretch_relief(
+                    &mut scene.bodies,
+                    &id_map,
+                    &world_pinned,
+                    &cable_snap,
+                    &geom,
+                    winch_a,
+                    winch_b,
+                    &driven,
+                    &geom_spans,
+                    &state.spans,
+                );
+                let final_geom = if relieved {
+                    if let (Some(after), Some((_, pa2)), Some((_, pb2))) = (
+                        compute_cable_geometry(scene, &scene.cables[ci]),
+                        anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].a),
+                        anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].b),
+                    ) {
+                        advance_driven_pulley_arcs(&mut state.pulleys, &after, &driven);
+                        geom_spans = eval_driven_spans(
+                            &scene.bodies,
+                            pa2,
+                            pb2,
+                            &after,
+                            &driven,
+                            &state.pulleys,
+                        );
+                        after
+                    } else {
+                        geom
+                    }
+                } else {
+                    geom
+                };
+                sub_span_slop[ci] = geom_spans
+                    .iter()
+                    .zip(state.spans.iter())
+                    .map(|(g, &r)| (g.len - r - 0.004).max(0.0))
+                    .collect();
+                sub_min_spans[ci] = cable_min_spans(
+                    &scene.bodies,
+                    &id_map,
+                    &scene.cables[ci],
+                    &final_geom,
+                    &driven,
+                    &geom_spans,
+                    winch_a,
+                    winch_b,
+                );
+                sub_driven_spans[ci] = state.spans.clone();
+                sub_driven_arcs[ci] = state.pulleys.clone();
+                sub_span_lambdas[ci] = vec![0.0; state.spans.len()];
                 continue;
             }
             if let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) {
@@ -1858,44 +2249,6 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
         let mut sub_rod_lambda = vec![0.0f64; scene.rods.len()];
         let mut sub_pin_imp = vec![Vec2::ZERO; scene.pins.len()];
 
-        // Snapshot per-span rest lengths and stop clearances for driven traction/winch cables for this substep.
-        let mut sub_driven_spans: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
-        let mut sub_min_spans: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
-        let mut sub_span_lambdas: Vec<Vec<f64>> = vec![Vec::new(); scene.cables.len()];
-        for ci in 0..scene.cables.len() {
-            if !cable_is_driven(&scene.bodies, &id_map, &scene.cables[ci]) {
-                continue;
-            }
-            if let Some(geom) = compute_cable_geometry(scene, &scene.cables[ci]) {
-                let winch_a = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].a);
-                let winch_b = cable_winch_end(&scene.bodies, &id_map, scene.cables[ci].b);
-                let driven: Vec<usize> = geom
-                    .pulley_grads
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, pg)| scene.bodies[pg.body_idx].inv_inertia() > 1e-12)
-                    .map(|(k, _)| k)
-                    .collect();
-                let geom_spans = cable_span_geom_lengths(&geom, &driven);
-                let spans = telemetry
-                    .cable_span_lengths
-                    .entry(scene.cables[ci].id)
-                    .or_default();
-                sync_cable_span_lengths(spans, &geom_spans, scene.cables[ci].length);
-                sub_min_spans[ci] = cable_min_spans(
-                    &scene.bodies,
-                    &id_map,
-                    &scene.cables[ci],
-                    &geom,
-                    &driven,
-                    winch_a,
-                    winch_b,
-                );
-                sub_driven_spans[ci] = spans.clone();
-                sub_span_lambdas[ci] = vec![0.0; spans.len()];
-            }
-        }
-
         // 4. XPBD Positional Constraint Solve.
         for _iter in 0..solver_iters {
             // 4a. Pin joints (point coincidence).
@@ -1991,7 +2344,9 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                         .filter(|(_, pg)| scene.bodies[pg.body_idx].inv_inertia() > 1e-12)
                         .map(|(k, _)| k)
                         .collect();
-                    if driven.len() + 1 == sub_driven_spans[ci].len() {
+                    if driven.len() + 1 == sub_driven_spans[ci].len()
+                        && driven.len() == sub_driven_arcs[ci].len()
+                    {
                         let cable_snap = scene.cables[ci].clone();
                         solve_driven_cable_spans(
                             &mut scene.bodies,
@@ -2002,7 +2357,9 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                             winch_a,
                             winch_b,
                             &driven,
+                            &sub_driven_arcs[ci],
                             &sub_driven_spans[ci],
+                            &sub_span_slop[ci],
                             &sub_min_spans[ci],
                             &mut sub_span_lambdas[ci],
                             &mut sum_tension,
@@ -2204,21 +2561,33 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 .filter(|(_, pg)| scene.bodies[pg.body_idx].inv_inertia() > 1e-12)
                 .map(|(k, _)| k)
                 .collect();
-            let spans = telemetry
-                .cable_span_lengths
+            let state = telemetry
+                .cable_driven_states
                 .entry(scene.cables[ci].id)
                 .or_default();
-            if spans.len() != driven.len() + 1 || sub_min_spans[ci].len() != spans.len() {
+            if state.spans.len() != driven.len() + 1
+                || state.pulleys.len() != driven.len()
+                || sub_min_spans[ci].len() != state.spans.len()
+            {
                 continue;
             }
-            let geom_spans_after = cable_span_geom_lengths(&geom, &driven);
+            let (Some((_, pa)), Some((_, pb))) = (
+                anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].a),
+                anchor_world_and_idx(&scene.bodies, &id_map, scene.cables[ci].b),
+            ) else {
+                continue;
+            };
+            advance_driven_pulley_arcs(&mut state.pulleys, &geom, &driven);
+            let geom_spans_after =
+                eval_driven_spans(&scene.bodies, pa, pb, &geom, &driven, &state.pulleys);
+            let spans = &mut state.spans;
             for (j, &dk) in driven.iter().enumerate() {
                 let pg = &geom.pulley_grads[dk];
                 let dtheta = scene.bodies[pg.body_idx].angle - prev_angle[pg.body_idx];
                 let mut feed = pg.side * pg.radius * dtheta;
                 // Do not reel a span shorter if rigid contact (ceiling/pulley stop) blocked the body.
-                if (feed > 0.0 && geom_spans_after[j] > spans[j] + 0.002)
-                    || (feed < 0.0 && geom_spans_after[j + 1] > spans[j + 1] + 0.002)
+                if (feed > 0.0 && geom_spans_after[j].len > spans[j] + 0.002)
+                    || (feed < 0.0 && geom_spans_after[j + 1].len > spans[j + 1] + 0.002)
                 {
                     feed = 0.0;
                 }
@@ -2231,7 +2600,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
             if let Some((wi, wr)) = winch_a {
                 let dtheta = scene.bodies[wi].angle - prev_angle[wi];
                 let mut reel = wr * dtheta;
-                if reel > 0.0 && geom_spans_after[0] > spans[0] + 0.002 {
+                if reel > 0.0 && geom_spans_after[0].len > spans[0] + 0.002 {
                     reel = 0.0;
                 }
                 let min_len = sub_min_spans[ci][0];
@@ -2249,7 +2618,7 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                 let dtheta = scene.bodies[wi].angle - prev_angle[wi];
                 let last_idx = spans.len() - 1;
                 let mut reel = wr * dtheta;
-                if reel > 0.0 && geom_spans_after[last_idx] > spans[last_idx] + 0.002 {
+                if reel > 0.0 && geom_spans_after[last_idx].len > spans[last_idx] + 0.002 {
                     reel = 0.0;
                 }
                 let min_len = sub_min_spans[ci][last_idx];
@@ -4268,6 +4637,278 @@ mod tests {
         assert!(
             y_desc < y_blocked - 1.0,
             "reversing winch after ceiling stop should immediately lower car: blocked={y_blocked}, desc={y_desc}"
+        );
+    }
+
+    #[test]
+    fn driven_pulley_pendulum_conserves_energy_and_massive_atwood_is_exact() {
+        // 1. Pendulum energy conservation on a braked (omega=0) rotatable traction pulley.
+        let mut scene = Scene::default();
+        scene.settings.air_drag = 0.0;
+        let pul_pos = Vec2::new(0.0, 6.0);
+        let pul_id = scene.alloc_id();
+        scene
+            .bodies
+            .push(Body::new(pul_id, "Pulley", Shape::Pulley { radius: 0.4 }, pul_pos));
+        let axle_id = scene.ensure_pulley_rotatable(pul_id).unwrap();
+        let axle = scene.pins.iter_mut().find(|p| p.id == axle_id).unwrap();
+        axle.motor_enabled = true;
+        axle.motor_speed = 0.0;
+        axle.max_motor_torque = 1000.0;
+
+        let m1_id = scene.alloc_id();
+        let mut m1 = Body::new(m1_id, "m1", Shape::Circle { radius: 0.25 }, Vec2::new(-2.2, 4.4));
+        m1.mass = 2.0;
+        m1.collidable = false;
+        scene.bodies.push(m1);
+
+        let m2_id = scene.alloc_id();
+        let mut m2 = Body::new(m2_id, "m2", Shape::Circle { radius: 0.25 }, Vec2::new(1.8, 3.8));
+        m2.mass = 2.5;
+        m2.collidable = false;
+        scene.bodies.push(m2);
+
+        let cid = scene.alloc_id();
+        let mut cable = Cable {
+            id: cid,
+            label: "T".into(),
+            a: Anchor::Body {
+                body_id: m1_id,
+                local: Vec2::ZERO,
+            },
+            b: Anchor::Body {
+                body_id: m2_id,
+                local: Vec2::ZERO,
+            },
+            pulleys: vec![crate::model::PulleyWaypoint {
+                body_id: pul_id,
+                side: -1.0,
+                wrapped: true,
+            }],
+            length: 0.0,
+            color: [100, 110, 125],
+        };
+        cable.length = compute_cable_geometry(&scene, &cable).unwrap().length;
+        scene.cables.push(cable);
+
+        let mut tel = SimTelemetry::default();
+        compute_static_telemetry(&scene, &mut tel);
+        let e0 = tel.total_energy();
+        for _ in 0..600 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+            assert!(
+                tel.total_energy() <= e0 + 0.25,
+                "driven pulley pumped energy into pendulums: e={} > e0={e0}",
+                tel.total_energy()
+            );
+            assert!(scene.body(m1_id).unwrap().pos.y < 4.5);
+            assert!(scene.body(m2_id).unwrap().pos.y < 3.9);
+        }
+
+        // 2. Free-spinning rotatable pulley Atwood matches analytical massive-pulley acceleration.
+        let mut atwood = crate::presets::build_preset(crate::presets::PresetId::AtwoodMachine);
+        atwood.settings.air_drag = 0.0;
+        let apid = atwood.bodies.iter().find(|b| b.label == "Pulley").unwrap().id;
+        atwood.ensure_pulley_rotatable(apid).unwrap();
+        let pul = atwood.body(apid).unwrap();
+        let i_pul = pul.inertia();
+        let r_pul = match pul.shape {
+            Shape::Pulley { radius } => radius,
+            _ => unreachable!(),
+        };
+        let am1_id = atwood.bodies.iter().find(|b| b.label == "m1").unwrap().id;
+        let am2_id = atwood.bodies.iter().find(|b| b.label == "m2").unwrap().id;
+        let am1 = atwood.body(am1_id).unwrap().mass;
+        let am2 = atwood.body(am2_id).unwrap().mass;
+        let a_exact = (am2 - am1) * atwood.settings.gravity / (am1 + am2 + i_pul / (r_pul * r_pul));
+
+        let mut atel = SimTelemetry::default();
+        for _ in 0..30 {
+            step_scene(&mut atwood, &mut atel, 1.0 / 60.0);
+        }
+        let a_sim = atwood.body(am1_id).unwrap().vel.y / 0.5;
+        assert!(
+            (a_sim - a_exact).abs() < 0.05,
+            "massive pulley Atwood mismatch: exact={a_exact:.4} sim={a_sim:.4}"
+        );
+    }
+
+    #[test]
+    fn raised_and_swinging_motorized_pulley_does_not_orbit_or_explode() {
+        // 1. InclinedPlanePulley with pulley raised 2.5m (both recomputed and pre-stretched cable)
+        // under a 4.2V electric motor must never launch into circular orbits.
+        for recompute_len in [true, false] {
+            let mut scene =
+                crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
+            let pul_id = scene.bodies.iter().find(|b| b.label == "Pulley").unwrap().id;
+            scene.body_mut(pul_id).unwrap().pos.y += 2.5;
+            let pul_pos = scene.body(pul_id).unwrap().pos;
+            if recompute_len {
+                let len = compute_cable_geometry(&scene, &scene.cables[0])
+                    .unwrap()
+                    .length;
+                scene.cables[0].length = len;
+            }
+            let axle_id = scene.ensure_pulley_rotatable(pul_id).unwrap();
+
+            let mut schematic = crate::circuit::CircuitSchematic::from_template(
+                crate::circuit::CircuitTemplate::MotorDrive,
+            );
+            for c in &mut schematic.components {
+                if let crate::circuit::CircuitCompKind::Battery { voltage, .. } = &mut c.kind {
+                    *voltage = 4.2;
+                }
+            }
+            let out_port = schematic.workspace_output_ports()[0].0;
+            let cm_id = scene.alloc_id();
+            scene.circuits.push(crate::model::CircuitModule {
+                id: cm_id,
+                label: "Motor Control Box".into(),
+                pos: Vec2::new(-2.5, 3.0),
+                schematic,
+                in_links: Vec::new(),
+                mounted_body: None,
+            });
+            let mot_id = scene.alloc_id();
+            let mut mot = crate::model::ElectricDevice::new(
+                mot_id,
+                "Motor 1",
+                ElectricDeviceKind::Motor,
+                pul_pos,
+            );
+            mot.kv = -mot.kv;
+            mot.target_pin_id = Some(axle_id);
+            mot.source_circuit_id = Some(cm_id);
+            mot.source_port_id = Some(out_port);
+            scene.electric_devices.push(mot);
+
+            let m1_id = scene.bodies.iter().find(|b| b.label == "m1").unwrap().id;
+            let m2_id = scene.bodies.iter().find(|b| b.label == "m2").unwrap().id;
+            let cid = scene.cables[0].id;
+            let total_len = scene.cables[0].length;
+            let mut tel = SimTelemetry::default();
+            for frame in 0..600 {
+                step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+                for id in [m1_id, m2_id] {
+                    let b = scene.body(id).unwrap();
+                    assert!(
+                        b.pos.is_finite() && b.vel.length() < 10.5,
+                        "recompute_len={recompute_len} frame {frame}: {} exploded pos={:?} vel={:?}",
+                        b.label,
+                        b.pos,
+                        b.vel
+                    );
+                }
+                if let Some(st) = tel.cable_driven_states.get(&cid) {
+                    assert!(
+                        st.spans.iter().all(|&s| s > 0.2),
+                        "recompute_len={recompute_len} frame {frame}: negative/collapsed span {:?}",
+                        st.spans
+                    );
+                    let sum: f64 = st.spans.iter().sum();
+                    assert!(
+                        (sum - total_len).abs() < 1e-3,
+                        "span sum drifted: {sum} vs {total_len}"
+                    );
+                }
+            }
+            let m1_v = scene.body(m1_id).unwrap().vel.length();
+            let m2_v = scene.body(m2_id).unwrap().vel.length();
+            assert!(
+                m1_v < 1.0 && m2_v < 1.0,
+                "recompute_len={recompute_len}: masses should settle calmly, got v1={m1_v} v2={m2_v}"
+            );
+        }
+
+        // 2. Violently swinging hanging loads under a running 4.2V motor must never expand
+        // into runaway negative-span spirals.
+        let mut scene = Scene::default();
+        let pul_pos = Vec2::new(0.0, 7.0);
+        let pul_id = scene.alloc_id();
+        scene
+            .bodies
+            .push(Body::new(pul_id, "Pulley", Shape::Pulley { radius: 0.38 }, pul_pos));
+        let axle_id = scene.ensure_pulley_rotatable(pul_id).unwrap();
+        let axle = scene.pins.iter_mut().find(|p| p.id == axle_id).unwrap();
+        axle.motor_enabled = true;
+        axle.motor_speed = -3.5;
+        axle.max_motor_torque = 60.0;
+
+        let m1_id = scene.alloc_id();
+        let mut m1 = Body::new(
+            m1_id,
+            "m1",
+            Shape::Box {
+                width: 1.0,
+                height: 0.8,
+            },
+            Vec2::new(-2.4, 5.0),
+        );
+        m1.mass = 2.0;
+        scene.bodies.push(m1);
+
+        let m2_id = scene.alloc_id();
+        let mut m2 = Body::new(
+            m2_id,
+            "m2",
+            Shape::Box {
+                width: 0.9,
+                height: 0.9,
+            },
+            Vec2::new(2.0, 4.5),
+        );
+        m2.mass = 2.5;
+        scene.bodies.push(m2);
+
+        let cid = scene.alloc_id();
+        let mut cable = Cable {
+            id: cid,
+            label: "T".into(),
+            a: Anchor::Body {
+                body_id: m1_id,
+                local: Vec2::new(0.0, 0.4),
+            },
+            b: Anchor::Body {
+                body_id: m2_id,
+                local: Vec2::new(0.0, 0.45),
+            },
+            pulleys: vec![crate::model::PulleyWaypoint {
+                body_id: pul_id,
+                side: -1.0,
+                wrapped: true,
+            }],
+            length: 0.0,
+            color: [100, 110, 125],
+        };
+        cable.length = compute_cable_geometry(&scene, &cable).unwrap().length;
+        let total_len = cable.length;
+        scene.cables.push(cable);
+
+        let mut tel = SimTelemetry::default();
+        for frame in 0..600 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+            for id in [m1_id, m2_id] {
+                let b = scene.body(id).unwrap();
+                assert!(
+                    b.vel.length() < 9.0 && b.pos.distance(pul_pos) < total_len + 0.5,
+                    "frame {frame}: {} spiraled out pos={:?} vel={:?}",
+                    b.label,
+                    b.pos,
+                    b.vel
+                );
+            }
+            if let Some(st) = tel.cable_driven_states.get(&cid) {
+                assert!(
+                    st.spans.iter().all(|&s| s > 0.2),
+                    "frame {frame}: negative/collapsed span {:?}",
+                    st.spans
+                );
+            }
+        }
+        assert!(
+            scene.body(m1_id).unwrap().vel.length() < 0.8,
+            "hoisted m1 should settle calmly at end-stop, got {:?}",
+            scene.body(m1_id).unwrap().vel
         );
     }
 }
