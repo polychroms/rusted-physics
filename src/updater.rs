@@ -374,9 +374,29 @@ fn replace_executable(tmp_path: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
+fn spawn_reaped(mut cmd: Command) -> std::io::Result<u32> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
 pub fn relaunch(path: &Path) -> Result<(), String> {
-    Command::new(path)
-        .spawn()
+    let mut cmd = Command::new(path);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    cmd.env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
+        .env_remove("LD_LIBRARY_PATH");
+
+    spawn_reaped(cmd)
         .map(|_| ())
         .map_err(|e| format!("Failed to relaunch {}: {e}", path.display()))
 }
@@ -401,5 +421,25 @@ mod tests {
         assert_eq!(bin[0], "rusted-physics-linux-x86_64.tar.gz");
         let win = candidate_assets("0.2.0", "windows", "x86_64", false);
         assert_eq!(win[0], "rusted-physics.exe");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relaunch_reaps_exited_child_without_zombie() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 0"]);
+        let pid = spawn_reaped(cmd).expect("spawn /bin/sh");
+        let proc_stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if fs::read_to_string(&proc_stat).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "relaunched child {pid} remained as zombie: {:?}",
+            fs::read_to_string(&proc_stat)
+        );
     }
 }
