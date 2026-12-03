@@ -83,19 +83,27 @@
   <canvas id="rusted_physics_canvas"></canvas>
   <script type="module">
     import init, { start_studio } from "./pkg/rusted_physics.js";
-    // Prevent secondary fingers from triggering eframe's single-pointer press/release before touchstart updates multi_touch().
+    // Prevent touch pointerdown from duplicate-firing alongside eframe's touchstart (which already emits primary press),
+    // and prevent secondary fingers from triggering single-pointer pointerup before touchend updates multi_touch().
     const canvas = document.getElementById("rusted_physics_canvas");
-    for (const evName of ["pointerdown", "pointerup"]) {
-      window.addEventListener(
-        evName,
-        (e) => {
-          if (e.target === canvas && e.pointerType === "touch" && !e.isPrimary) {
-            e.stopImmediatePropagation();
-          }
-        },
-        { capture: true }
-      );
-    }
+    window.addEventListener(
+      "pointerdown",
+      (e) => {
+        if (e.target === canvas && e.pointerType === "touch") {
+          e.stopImmediatePropagation();
+        }
+      },
+      { capture: true }
+    );
+    window.addEventListener(
+      "pointerup",
+      (e) => {
+        if (e.target === canvas && e.pointerType === "touch" && !e.isPrimary) {
+          e.stopImmediatePropagation();
+        }
+      },
+      { capture: true }
+    );
 
     const statusEl = document.getElementById("loading_status");
     try {

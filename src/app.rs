@@ -358,6 +358,7 @@ pub struct RustedPhysicsApp {
     electric_mode: ElectricPlaceMode,
     belt_mode: BeltPlaceMode,
     drag: DragState,
+    last_drag_screen: Option<Pos2>,
     multi_touch_lock: bool,
     selection: Option<Selection>,
     measurement: Option<(Vec2, Vec2)>,
@@ -495,6 +496,7 @@ impl RustedPhysicsApp {
             electric_mode: ElectricPlaceMode::Wire,
             belt_mode: BeltPlaceMode::BeltLoop,
             drag: DragState::None,
+            last_drag_screen: None,
             multi_touch_lock: false,
             selection: None,
             measurement: None,
@@ -5036,6 +5038,7 @@ impl RustedPhysicsApp {
                 let multi_touch = ui.input(|i| i.multi_touch()).filter(|mt| mt.num_touches >= 2);
                 if let Some(mt) = multi_touch {
                     self.drag = DragState::None;
+                    self.last_drag_screen = None;
                     self.multi_touch_lock = true;
                     let overlay_open = self.phone_view_open
                         || self.phone_menu_open
@@ -5047,6 +5050,7 @@ impl RustedPhysicsApp {
                     }
                 } else if self.multi_touch_lock {
                     self.drag = DragState::None;
+                    self.last_drag_screen = None;
                     if !ui.input(|i| i.any_touches() || i.pointer.any_down()) {
                         self.multi_touch_lock = false;
                     }
@@ -5088,7 +5092,14 @@ impl RustedPhysicsApp {
                     draw_measurement_overlay(&painter, rect, ma, mb, &self.camera, self.view.theme);
                 }
 
-                let hover_screen = ui.input(|i| i.pointer.hover_pos()).filter(|&p| rect.contains(p));
+                let hover_screen = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .or_else(|| {
+                        (!matches!(self.drag, DragState::None))
+                            .then_some(self.last_drag_screen)
+                            .flatten()
+                    })
+                    .filter(|&p| rect.contains(p));
                 if let Some(hs) = hover_screen {
                     self.draw_tool_preview(&painter, rect, hs);
                 }
@@ -5797,9 +5808,30 @@ impl RustedPhysicsApp {
     }
 
     fn handle_canvas_input(&mut self, ui: &egui::Ui, rect: Rect, response: &egui::Response) {
-        let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
-        let primary_down = ui.input(|i| i.pointer.primary_pressed());
+        if matches!(self.drag, DragState::None) {
+            self.last_drag_screen = None;
+        }
         let primary_released = ui.input(|i| i.pointer.primary_released());
+        let pointer_pos = ui
+            .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+            .or_else(|| primary_released.then_some(self.last_drag_screen).flatten());
+        self.handle_canvas_input_inner(ui, rect, response, pointer_pos, primary_released);
+        self.last_drag_screen = if matches!(self.drag, DragState::None) {
+            None
+        } else {
+            pointer_pos.or(self.last_drag_screen)
+        };
+    }
+
+    fn handle_canvas_input_inner(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        response: &egui::Response,
+        pointer_pos: Option<Pos2>,
+        primary_released: bool,
+    ) {
+        let primary_down = ui.input(|i| i.pointer.primary_pressed());
         let mid_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
         let sec_pressed = ui.input(|i| i.pointer.secondary_pressed());
         let pan_down = ui.input(|i| {
@@ -5825,8 +5857,12 @@ impl RustedPhysicsApp {
             primary_btn,
         } = self.drag
         {
-            if primary_btn && primary_down {
-                // A second primary press while already panning means a second finger touched down; cancel before snapping.
+            // Only treat as an emerging second-finger pinch if the pointer actually jumped;
+            // duplicate pointerdown + touchstart presses for one finger land at the same spot.
+            if primary_btn
+                && primary_down
+                && pointer_pos.is_none_or(|p| p.distance(last_screen) > 18.0)
+            {
                 self.drag = DragState::None;
                 return;
             }
@@ -5887,8 +5923,13 @@ impl RustedPhysicsApp {
                 | DragState::DrawPolygon { .. }
         ) && primary_down
         {
-            self.drag = DragState::None;
-            return;
+            let same_finger_dup = pointer_pos
+                .zip(self.last_drag_screen)
+                .is_some_and(|(cur, prev)| cur.distance(prev) <= 18.0);
+            if !same_finger_dup {
+                self.drag = DragState::None;
+                return;
+            }
         }
 
         let Some(screen_pos) = pointer_pos else {
@@ -6082,7 +6123,11 @@ impl RustedPhysicsApp {
             return;
         }
 
-        if primary_down && canvas_hit && self.context_menu.is_none() {
+        if primary_down
+            && matches!(self.drag, DragState::None)
+            && canvas_hit
+            && self.context_menu.is_none()
+        {
             match self.tool {
                 Tool::Select => {
                     if let Some((cid, is_out, port_id, pin_w)) =
@@ -8024,6 +8069,7 @@ mod tests {
             electric_mode: ElectricPlaceMode::Wire,
             belt_mode: BeltPlaceMode::BeltLoop,
             drag: DragState::None,
+            last_drag_screen: None,
             multi_touch_lock: false,
             selection: None,
             measurement: None,
@@ -8425,5 +8471,152 @@ mod tests {
         let p2 = app.scene.body(p2_id).unwrap();
         assert!(!p2.is_static && !p2.lock_rotation && p2.inv_inertia() > 0.0);
         assert!(app.scene.belt_connector(bc_id).is_some());
+    }
+
+    #[test]
+    fn touch_drag_and_tap_create_objects_even_with_duplicate_pointerdown_touchstart() {
+        let ctx = egui::Context::default();
+        let mut app = new_test_app();
+        app.scene = build_preset(PresetId::BlankCanvas);
+        app.need_fit = false;
+        app.camera.center = Vec2::new(0.0, 4.0);
+        app.camera.ppm = 40.0;
+
+        // Initial layout frame so CentralPanel rect is registered.
+        let _ = ctx.run(touch_raw(vec![]), |c| app.ui_canvas(c, true));
+
+        let dev = egui::TouchDeviceId(0);
+        let t1 = egui::TouchId(1);
+        let start = Pos2::new(140.0, 420.0);
+        let dup_start = Pos2::new(146.0, 424.0);
+        let end = Pos2::new(260.0, 300.0);
+
+        // 1. Touch-drag Box with duplicate pointerdown -> touchstart press (reproducing eframe web behavior).
+        app.tool = Tool::Box;
+        let expected_start = app.snap_point(app.camera.screen_to_world(start, ctx.screen_rect()));
+        let expected_end = app.snap_point(app.camera.screen_to_world(end, ctx.screen_rect()));
+        let initial_bodies = app.scene.bodies.len();
+        let _ = ctx.run(
+            touch_raw(vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert!(matches!(app.drag, DragState::CreateBox { .. }));
+
+        // Duplicate press from touchstart at virtually the same spot must NOT cancel or reset start!
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::PointerMoved(dup_start),
+                egui::Event::PointerButton {
+                    pos: dup_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::Start,
+                    pos: dup_start,
+                    force: Some(1.0),
+                },
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert!(
+            matches!(app.drag, DragState::CreateBox { start: s, .. } if s.distance(expected_start) < 1e-6),
+            "duplicate touchstart press at same point must not cancel or reset CreateBox start"
+        );
+
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::PointerMoved(end),
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::Move,
+                    pos: end,
+                    force: Some(1.0),
+                },
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::End,
+                    pos: end,
+                    force: Some(0.0),
+                },
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert_eq!(
+            app.scene.bodies.len(),
+            initial_bodies + 1,
+            "touch drag should create dragged box"
+        );
+        let created = app.scene.bodies.last().unwrap();
+        assert!(created.pos.distance((expected_start + expected_end) * 0.5) < 1e-6);
+        match created.shape {
+            Shape::Box { width, height } => {
+                assert!(width > 2.0 && height > 2.0, "expected dragged size, got {width}x{height}");
+            }
+            ref other => panic!("expected Box, got {other:?}"),
+        }
+
+        // 2. Single-frame quick touch tap (no prior PointerMoved) creates a default-size Circle.
+        app.tool = Tool::Circle;
+        let tap = Pos2::new(200.0, 360.0);
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::Start,
+                    pos: tap,
+                    force: Some(1.0),
+                },
+                egui::Event::PointerButton {
+                    pos: tap,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: tap,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: t1,
+                    phase: egui::TouchPhase::End,
+                    pos: tap,
+                    force: Some(0.0),
+                },
+            ]),
+            |c| app.ui_canvas(c, true),
+        );
+        assert_eq!(app.scene.bodies.len(), initial_bodies + 2);
+        assert!(matches!(
+            app.scene.bodies.last().unwrap().shape,
+            Shape::Circle { .. }
+        ));
     }
 }
