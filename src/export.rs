@@ -1,6 +1,6 @@
 use crate::math::Vec2;
 use crate::model::{cogwheel_params, ElectricDeviceKind, Scene, Shape, SimTelemetry};
-use crate::physics::{compute_belt_geometry, compute_cable_geometry};
+use crate::physics::{body_weight_decomposition, compute_belt_geometry, compute_cable_geometry};
 use std::fmt::Write;
 
 /// Exports telemetry history recorded in GUI/CLI into a clean CSV table.
@@ -119,6 +119,16 @@ fn xml_escape(s: &str) -> String {
 
 /// Exports a publication-grade standalone textbook SVG diagram of the scene & Free-Body Diagram.
 pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool) -> String {
+    export_scene_svg_with_options(scene, telemetry, show_fbd, false)
+}
+
+/// Exports a publication-grade SVG diagram with optional weight decomposition (`Gn`, `Gt`).
+pub fn export_scene_svg_with_options(
+    scene: &Scene,
+    telemetry: &SimTelemetry,
+    show_fbd: bool,
+    decompose_gravity: bool,
+) -> String {
     let width_px = 1100.0_f64;
     let height_px = 700.0_f64;
 
@@ -555,7 +565,7 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
     }
 
     // SVG arrow helper.
-    let mut write_arrow = |x0: f64, y0: f64, x1: f64, y1: f64, color: &str, label: &str| {
+    let write_arrow = |svg: &mut String, x0: f64, y0: f64, x1: f64, y1: f64, color: &str, label: &str| {
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len = (dx * dx + dy * dy).sqrt();
@@ -602,7 +612,7 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
                 let start = b.local_to_world(f.local_point);
                 let px_len = (mag * 3.2).clamp(24.0, 150.0);
                 let end = start + (fv / mag) * (px_len / ppm);
-                write_arrow(
+                write_arrow(&mut svg,
                     to_sx(start.x),
                     to_sy(start.y),
                     to_sx(end.x),
@@ -614,37 +624,98 @@ pub fn export_scene_svg(scene: &Scene, telemetry: &SimTelemetry, show_fbd: bool)
         }
     }
 
-    // Free-Body Diagram vectors.
-    if show_fbd {
+    // Free-Body Diagram & weight decomposition vectors.
+    if show_fbd || decompose_gravity {
         for b in &scene.bodies {
             if b.is_static {
                 continue;
             }
             if let Some(bt) = telemetry.bodies.get(&b.id) {
-                let vectors = [
-                    ("G", bt.gravity, "#DC2626"),
-                    ("N", bt.normal, "#16A34A"),
-                    ("Ff", bt.friction, "#D97706"),
-                    ("T", bt.tension, "#7C3AED"),
-                    ("Fe", bt.elastic, "#C026D3"),
-                    ("FA", bt.buoyancy, "#0284C7"),
-                    ("R", bt.reaction, "#0D9488"),
-                ];
-                for (sym, v, col) in vectors {
-                    let mag = v.length();
-                    if mag < 0.08 {
-                        continue;
+                if show_fbd {
+                    let vectors = [
+                        ("G", bt.gravity, "#DC2626"),
+                        ("N", bt.normal, "#16A34A"),
+                        ("Ff", bt.friction, "#D97706"),
+                        ("T", bt.tension, "#7C3AED"),
+                        ("Fe", bt.elastic, "#C026D3"),
+                        ("FA", bt.buoyancy, "#0284C7"),
+                        ("R", bt.reaction, "#0D9488"),
+                    ];
+                    for (sym, v, col) in vectors {
+                        let mag = v.length();
+                        if mag < 0.08 {
+                            continue;
+                        }
+                        let px_len = (mag * 3.2).clamp(24.0, 160.0);
+                        let end = b.pos + (v / mag) * (px_len / ppm);
+                        write_arrow(&mut svg,
+                            to_sx(b.pos.x),
+                            to_sy(b.pos.y),
+                            to_sx(end.x),
+                            to_sy(end.y),
+                            col,
+                            &format!("{sym}={mag:.1}N"),
+                        );
                     }
-                    let px_len = (mag * 3.2).clamp(24.0, 160.0);
-                    let end = b.pos + (v / mag) * (px_len / ppm);
-                    write_arrow(
-                        to_sx(b.pos.x),
-                        to_sy(b.pos.y),
-                        to_sx(end.x),
-                        to_sy(end.y),
-                        col,
-                        &format!("{sym}={mag:.1}N"),
-                    );
+                }
+                if decompose_gravity {
+                    if let Some(wd) = body_weight_decomposition(scene, b, telemetry) {
+                        let g_mag = wd.total.length();
+                        let g_px = (g_mag * 3.2).clamp(24.0, 160.0);
+                        let scale = (g_px / ppm) / g_mag;
+                        let g_end = b.pos + wd.total * scale;
+                        let gn_end = b.pos + wd.normal * scale;
+                        let gt_end = b.pos + wd.tangential * scale;
+                        if !show_fbd {
+                            write_arrow(&mut svg,
+                                to_sx(b.pos.x),
+                                to_sy(b.pos.y),
+                                to_sx(g_end.x),
+                                to_sy(g_end.y),
+                                "#DC2626",
+                                &format!("G={g_mag:.1}N"),
+                            );
+                        }
+                        let _ = writeln!(
+                            svg,
+                            r##"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#64748B" stroke-width="1.2" stroke-dasharray="4,4"/>"##,
+                            to_sx(gn_end.x),
+                            to_sy(gn_end.y),
+                            to_sx(g_end.x),
+                            to_sy(g_end.y),
+                        );
+                        let _ = writeln!(
+                            svg,
+                            r##"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#64748B" stroke-width="1.2" stroke-dasharray="4,4"/>"##,
+                            to_sx(gt_end.x),
+                            to_sy(gt_end.y),
+                            to_sx(g_end.x),
+                            to_sy(g_end.y),
+                        );
+                        write_arrow(&mut svg,
+                            to_sx(b.pos.x),
+                            to_sy(b.pos.y),
+                            to_sx(gn_end.x),
+                            to_sy(gn_end.y),
+                            "#E11D48",
+                            &format!("Gn={:.1}N", wd.normal.length()),
+                        );
+                        write_arrow(&mut svg,
+                            to_sx(b.pos.x),
+                            to_sy(b.pos.y),
+                            to_sx(gt_end.x),
+                            to_sy(gt_end.y),
+                            "#EA580C",
+                            &format!("Gt={:.1}N", wd.tangential.length()),
+                        );
+                        let _ = writeln!(
+                            svg,
+                            r##"  <text x="{:.1}" y="{:.1}" fill="#E11D48" font-size="10" font-weight="700">α={:.1}°</text>"##,
+                            to_sx(0.5 * (b.pos.x + gn_end.x)) + 6.0,
+                            to_sy(0.5 * (b.pos.y + gn_end.y)),
+                            wd.alpha_rad.to_degrees(),
+                        );
+                    }
                 }
             }
         }
@@ -693,5 +764,14 @@ mod tests {
 
         let rep = format_cli_report(&scene, &tel);
         assert!(rep.contains("Rusted Physics Report"));
+
+        let mut incline = build_preset(PresetId::InclinedPlanePulley);
+        let mut itel = SimTelemetry::default();
+        for _ in 0..30 {
+            step_scene(&mut incline, &mut itel, 1.0 / 60.0);
+        }
+        let svg_wd = export_scene_svg_with_options(&incline, &itel, true, true);
+        assert!(svg_wd.contains("Gn="));
+        assert!(svg_wd.contains("Gt="));
     }
 }

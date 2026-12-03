@@ -6,7 +6,7 @@ use crate::canvas::{
 };
 use crate::circuit::CircuitCompKind;
 use crate::circuit_ui::{CircuitLabAction, CircuitLabState};
-use crate::export::{export_scene_svg, export_telemetry_csv};
+use crate::export::{export_scene_svg_with_options, export_telemetry_csv};
 use crate::math::Vec2;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::encode_scene_for_path;
@@ -25,8 +25,8 @@ use crate::model::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::PRESET_FILE_EXT;
 use crate::physics::{
-    compute_belt_geometry, compute_cable_geometry, compute_static_telemetry,
-    default_belt_wrap_side, step_scene,
+    body_weight_decomposition, compute_belt_geometry, compute_cable_geometry,
+    compute_static_telemetry, default_belt_wrap_side, step_scene,
 };
 use crate::presets::{build_preset, PresetId};
 use crate::theme::{apply_studio_theme, paint_tool_icon, StudioTheme, ToolIconKind};
@@ -1319,7 +1319,12 @@ impl RustedPhysicsApp {
             .set_file_name("diagram.svg")
             .save_file()
         {
-            let svg = export_scene_svg(&self.scene, &self.telemetry, self.view.show_fbd);
+            let svg = export_scene_svg_with_options(
+                &self.scene,
+                &self.telemetry,
+                self.view.show_fbd,
+                self.view.decompose_gravity,
+            );
             match std::fs::write(&path, svg) {
                 Ok(()) => self.set_status(format!("Exported SVG -> {}", path.display())),
                 Err(e) => self.set_status(format!("SVG export error: {e}")),
@@ -1327,7 +1332,12 @@ impl RustedPhysicsApp {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let svg = export_scene_svg(&self.scene, &self.telemetry, self.view.show_fbd);
+            let svg = export_scene_svg_with_options(
+                &self.scene,
+                &self.telemetry,
+                self.view.show_fbd,
+                self.view.decompose_gravity,
+            );
             match crate::web::save_text_file("diagram.svg", "image/svg+xml", &svg) {
                 Ok(msg) => self.set_status(msg),
                 Err(e) => self.set_status(format!("SVG export error: {e}")),
@@ -2368,7 +2378,7 @@ impl RustedPhysicsApp {
                                 .spacing([8.0, 6.0])
                                 .show(ui, |ui| {
                                     ui.checkbox(&mut self.view.show_fbd, "Forces (FBD)");
-                                    ui.checkbox(&mut self.view.decompose_gravity, "Gt / Gn");
+                                    ui.checkbox(&mut self.view.decompose_gravity, "Weight (Gt / Gn)");
                                     ui.end_row();
                                     ui.checkbox(&mut self.view.show_vel_acc, "v / a vectors");
                                     ui.checkbox(&mut self.view.show_projectiles, "Arcs");
@@ -2547,6 +2557,10 @@ impl RustedPhysicsApp {
             Selection::Body(id) => {
                 let mut pulley_add_motor = false;
                 let mut pulley_connect_belt = false;
+                let weight_decomp = self
+                    .scene
+                    .body(id)
+                    .and_then(|b| body_weight_decomposition(&self.scene, b, &self.telemetry));
                 if let Some(b) = self.scene.body_mut(id) {
                     let prev_rho = b.density();
                     let mut shape_resized = false;
@@ -3104,6 +3118,19 @@ impl RustedPhysicsApp {
                                 ui.label("G (Weight)");
                                 ui.monospace(format!("{:.2} N", bt.gravity.length()));
                                 ui.end_row();
+                                if let Some(wd) = weight_decomp {
+                                    let alpha_deg = wd.alpha_rad.to_degrees();
+                                    ui.label(format!("Gt (sin {alpha_deg:.1}°)"));
+                                    ui.monospace(format!("{:.2} N", wd.tangential.length()));
+                                    ui.end_row();
+                                    ui.label(format!("Gn (cos {alpha_deg:.1}°)"));
+                                    ui.monospace(format!("{:.2} N", wd.normal.length()));
+                                    ui.end_row();
+                                } else if !b.is_static && bt.gravity.length() > 1e-4 {
+                                    ui.label("Gt / Gn (α = 0°)");
+                                    ui.monospace(format!("0.00 / {:.2} N", bt.gravity.length()));
+                                    ui.end_row();
+                                }
                                 ui.label("N (Normal)");
                                 ui.monospace(format!("{:.2} N", bt.normal.length()));
                                 ui.end_row();
@@ -3134,6 +3161,12 @@ impl RustedPhysicsApp {
                                 ));
                                 ui.end_row();
                             });
+                        if !b.is_static {
+                            ui.checkbox(
+                                &mut self.view.decompose_gravity,
+                                "Show Weight Decomposition (Gt / Gn)",
+                            );
+                        }
                     }
 
                     if matches!(b.shape, Shape::Pulley { .. }) {
@@ -4246,7 +4279,7 @@ impl RustedPhysicsApp {
         ui.checkbox(&mut self.view.show_fbd_labels, "Numeric Force Labels (N)");
         ui.checkbox(
             &mut self.view.decompose_gravity,
-            "Decompose Slope Gravity (Gt, Gn)",
+            "Weight Decomposition (Gt, Gn)",
         );
         ui.checkbox(
             &mut self.view.show_projectiles,
@@ -4257,6 +4290,8 @@ impl RustedPhysicsApp {
         ui.strong("Force Vector Legend");
         let legend = [
             ("G   Weight (mg)", Color32::from_rgb(239, 68, 68)),
+            ("Gn  Weight normal (mg cos α)", Color32::from_rgb(244, 114, 182)),
+            ("Gt  Weight tangential (mg sin α)", Color32::from_rgb(251, 146, 60)),
             ("N   Normal contact", Color32::from_rgb(34, 197, 94)),
             ("Ff  Coulomb friction", Color32::from_rgb(245, 158, 11)),
             ("T   Cable tension", Color32::from_rgb(168, 85, 247)),
@@ -4620,16 +4655,24 @@ impl RustedPhysicsApp {
                             }
                         }
                     }
-                    if b.angle.abs() > 0.02 && !b.is_static {
-                        let a = b.angle.abs();
-                        ui.separator();
-                        ui.strong(format!("Slope Decomposition (α = {:.1}°)", a.to_degrees()));
-                        ui.monospace(format!("Gt = mg sin α = {:.2} N", b.mass * g * a.sin()));
-                        ui.monospace(format!("Gn = mg cos α = {:.2} N", b.mass * g * a.cos()));
-                        ui.monospace(format!(
-                            "Ff,max = μs Gn = {:.2} N",
-                            b.mu_s * b.mass * g * a.cos()
-                        ));
+                    if !b.is_static {
+                        if let Some(wd) = body_weight_decomposition(&self.scene, b, &self.telemetry)
+                        {
+                            let a = wd.alpha_rad;
+                            let gt = wd.tangential.length();
+                            let gn = wd.normal.length();
+                            ui.separator();
+                            ui.strong(format!("Weight Decomposition (α = {:.1}°)", a.to_degrees()));
+                            ui.monospace("G = Gn + Gt  (G² = Gn² + Gt²)");
+                            ui.monospace(format!("Gt = mg sin α = {gt:.2} N"));
+                            ui.monospace(format!("Gn = mg cos α = {gn:.2} N"));
+                            ui.monospace(format!("Ff,max = μs Gn = {:.2} N", b.mu_s * gn));
+                        } else if b.mass * g > 1e-4 {
+                            ui.separator();
+                            ui.strong("Weight Decomposition (α = 0.0°)");
+                            ui.monospace("Gt = mg sin 0° = 0.00 N");
+                            ui.monospace(format!("Gn = mg cos 0° = {:.2} N", b.mass * g));
+                        }
                     }
                 }
             }
@@ -5141,8 +5184,8 @@ impl RustedPhysicsApp {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.toggle_value(&mut self.view.show_fbd, "FBD")
                                 .on_hover_text("Show Free-Body Diagram force vectors");
-                            ui.toggle_value(&mut self.view.decompose_gravity, "Gt/Gn")
-                                .on_hover_text("Decompose weight into slope components Gt = mg sin α and Gn = mg cos α");
+                            ui.toggle_value(&mut self.view.decompose_gravity, "Weight Gt/Gn")
+                                .on_hover_text("Decompose weight G into Gn = mg cos α and Gt = mg sin α");
                             ui.toggle_value(&mut self.view.show_vel_acc, "v / a")
                                 .on_hover_text("Show velocity and acceleration vectors");
                             ui.toggle_value(&mut self.view.show_projectiles, "Arcs")

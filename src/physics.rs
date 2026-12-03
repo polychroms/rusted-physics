@@ -836,6 +836,125 @@ fn apply_electric_motor_impulse(
     ang_imp / h
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WeightDecomposition {
+    pub total: Vec2,
+    pub normal: Vec2,
+    pub tangential: Vec2,
+    pub alpha_rad: f64,
+}
+
+#[inline]
+fn update_slope_contact_normal(slot: &mut Option<Vec2>, n_up: Vec2) {
+    if n_up.y <= 0.05 {
+        return;
+    }
+    match *slot {
+        None => *slot = Some(n_up),
+        Some(cur) if n_up.y < 0.996 && (cur.y >= 0.996 || n_up.y < cur.y) => *slot = Some(n_up),
+        _ => {}
+    }
+}
+
+/// Resolves orthogonal weight decomposition `G = Gn + Gt` along a sloped support normal,
+/// pendulum tether (`Rod` / `Cable`), or tilted body axis.
+pub fn body_weight_decomposition(
+    scene: &Scene,
+    body: &Body,
+    telemetry: &SimTelemetry,
+) -> Option<WeightDecomposition> {
+    if body.is_static || scene.settings.gravity.abs() <= 1e-6 {
+        return None;
+    }
+    let g_vec = telemetry
+        .bodies
+        .get(&body.id)
+        .map(|bt| bt.gravity)
+        .filter(|v| v.length() > 0.1)
+        .unwrap_or_else(|| Vec2::new(0.0, -body.mass * scene.settings.gravity));
+    let g_mag = g_vec.length();
+    if g_mag <= 0.1 {
+        return None;
+    }
+
+    let c_dir = telemetry
+        .bodies
+        .get(&body.id)
+        .and_then(|bt| bt.contact_normal_dir)
+        .filter(|n| n.length_sq() > 0.25);
+
+    let mut n_hat = if let Some(cn) = c_dir {
+        if cn.y > 0.05 && cn.y.abs() < 0.996 {
+            cn.normalized_or_zero()
+        } else {
+            return None;
+        }
+    } else if let Some(rod_up) = scene
+        .rods
+        .iter()
+        .filter_map(|r| match (r.a, r.b) {
+            (Anchor::Body { body_id, .. }, _) if body_id == body.id => {
+                Some((scene.anchor_world(r.a)?, scene.anchor_world(r.b)?))
+            }
+            (_, Anchor::Body { body_id, .. }) if body_id == body.id => {
+                Some((scene.anchor_world(r.b)?, scene.anchor_world(r.a)?))
+            }
+            _ => None,
+        })
+        .map(|(a, b)| (b - a).normalized_or_zero())
+        .find(|d| d.y > 0.05 && d.y.abs() < 0.996)
+    {
+        rod_up
+    } else if !matches!(
+        body.shape,
+        Shape::Circle { .. }
+            | Shape::Wheel { .. }
+            | Shape::Cogwheel { .. }
+            | Shape::Pulley { .. }
+    ) && body.angle.sin().abs() > 0.03
+    {
+        // Check body tilt before cables so a block resting on a ramp with a winch cable uses its surface frame.
+        Vec2::new(-body.angle.sin(), body.angle.cos())
+    } else {
+        scene
+            .cables
+            .iter()
+            .filter_map(|c| {
+                let is_taut = telemetry.cables.get(&c.id).is_none_or(|ct| ct.is_taut);
+                if !is_taut {
+                    return None;
+                }
+                let a_is_body = matches!(c.a, Anchor::Body { body_id, .. } if body_id == body.id);
+                let b_is_body = matches!(c.b, Anchor::Body { body_id, .. } if body_id == body.id);
+                if !a_is_body && !b_is_body {
+                    return None;
+                }
+                let geom = compute_cable_geometry(scene, c)?;
+                Some(if a_is_body { -geom.grad_a } else { -geom.grad_b })
+            })
+            .find(|d| d.y > 0.05 && d.y.abs() < 0.996)?
+    };
+
+    if n_hat.length_sq() < 0.5 {
+        return None;
+    }
+    if n_hat.dot(g_vec) > 0.0 {
+        n_hat = -n_hat;
+    }
+    let gn = n_hat * g_vec.dot(n_hat);
+    let gt = g_vec - gn;
+    let alpha_rad = (gn.length() / g_mag).clamp(-1.0, 1.0).acos();
+    if alpha_rad < 0.02 || gt.length() <= 0.05 {
+        return None;
+    }
+    Some(WeightDecomposition {
+        total: g_vec,
+        normal: gn,
+        tangential: gt,
+        alpha_rad,
+    })
+}
+
 /// Computes static preview telemetry when paused or after editing.
 pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
     let g = scene.settings.gravity;
@@ -872,15 +991,15 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
                 .any(|&(x, y)| (x == ida && y == idb) || (x == idb && y == ida))
         });
     }
-    let mut contact_dirs: HashMap<u64, Vec2> = HashMap::new();
+    let mut contact_dirs: HashMap<u64, Option<Vec2>> = HashMap::new();
     for c in &contacts {
         let id_a = scene.bodies[c.body_a].id;
         let id_b = scene.bodies[c.body_b].id;
         if !scene.bodies[c.body_a].is_static {
-            contact_dirs.entry(id_a).or_insert(-c.normal);
+            update_slope_contact_normal(contact_dirs.entry(id_a).or_insert(None), -c.normal);
         }
         if !scene.bodies[c.body_b].is_static {
-            contact_dirs.entry(id_b).or_insert(c.normal);
+            update_slope_contact_normal(contact_dirs.entry(id_b).or_insert(None), c.normal);
         }
     }
 
@@ -912,7 +1031,7 @@ pub fn compute_static_telemetry(scene: &Scene, telemetry: &mut SimTelemetry) {
             BodyTelemetry {
                 gravity: grav,
                 buoyancy: buoy,
-                contact_normal_dir: contact_dirs.get(&b.id).copied(),
+                contact_normal_dir: contact_dirs.get(&b.id).copied().flatten(),
                 kinetic_energy: ek,
                 potential_energy: ep,
                 ..Default::default()
@@ -2490,9 +2609,11 @@ pub fn step_scene(scene: &mut Scene, telemetry: &mut SimTelemetry, frame_dt: f64
                         apply_pos_impulse(&mut scene.bodies[ib], pb, imp);
                         sum_normal[ia] -= imp * inv_h2;
                         sum_normal[ib] += imp * inv_h2;
-                        last_contact_normal[ia] = Some(-c.normal);
-                        last_contact_normal[ib] = Some(c.normal);
                     }
+                }
+                if c.lambda_n > 0.0 {
+                    update_slope_contact_normal(&mut last_contact_normal[ia], -c.normal);
+                    update_slope_contact_normal(&mut last_contact_normal[ib], c.normal);
                 }
 
                 // Static friction check.
@@ -4910,5 +5031,47 @@ mod tests {
             "hoisted m1 should settle calmly at end-stop, got {:?}",
             scene.body(m1_id).unwrap().vel
         );
+    }
+
+    #[test]
+    fn weight_decomposition_matches_slope_pendulum_and_flat_ground() {
+        let mut incline =
+            crate::presets::build_preset(crate::presets::PresetId::InclinedPlanePulley);
+        let mut tel = SimTelemetry::default();
+        compute_static_telemetry(&incline, &mut tel);
+        let m1_id = incline.bodies.iter().find(|b| b.label == "m1").unwrap().id;
+        let m2_id = incline.bodies.iter().find(|b| b.label == "m2").unwrap().id;
+        let m1 = incline.body(m1_id).unwrap();
+        let m2 = incline.body(m2_id).unwrap();
+        let wd = body_weight_decomposition(&incline, m1, &tel)
+            .expect("30 deg incline block should have weight decomposition");
+        let a = 30.0_f64.to_radians();
+        let g_mag = m1.mass * incline.settings.gravity;
+        assert!((wd.alpha_rad - a).abs() < 1e-2);
+        assert!((wd.tangential.length() - g_mag * a.sin()).abs() < 0.05);
+        assert!((wd.normal.length() - g_mag * a.cos()).abs() < 0.05);
+        assert!(((wd.normal + wd.tangential) - wd.total).length() < 1e-6);
+        assert!(
+            body_weight_decomposition(&incline, m2, &tel).is_none(),
+            "vertically hanging m2 should not decompose"
+        );
+        for _ in 0..10 {
+            step_scene(&mut incline, &mut tel, 1.0 / 60.0);
+        }
+        let wd_live = body_weight_decomposition(&incline, incline.body(m1_id).unwrap(), &tel)
+            .expect("live incline block should decompose along slope contact");
+        assert!((wd_live.alpha_rad - a).abs() < 0.05);
+
+        let pend = crate::presets::build_preset(crate::presets::PresetId::Pendulums);
+        let mut ptel = SimTelemetry::default();
+        compute_static_telemetry(&pend, &mut ptel);
+        let bob = pend
+            .bodies
+            .iter()
+            .find(|b| !b.is_static && b.label == "m1")
+            .unwrap();
+        let pwd = body_weight_decomposition(&pend, bob, &ptel)
+            .expect("angled pendulum bob should decompose along rod");
+        assert!(pwd.alpha_rad > 0.1 && ((pwd.normal + pwd.tangential) - pwd.total).length() < 1e-6);
     }
 }

@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "rusted-physics"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "clap",
  "eframe",

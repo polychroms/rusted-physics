@@ -7,8 +7,8 @@ use crate::model::{
     SimTelemetry, Spring,
 };
 use crate::physics::{
-    compute_belt_geometry, compute_belt_geometry_from_sheaves, compute_cable_geometry,
-    compute_projectile_preview, default_belt_wrap_side,
+    body_weight_decomposition, compute_belt_geometry, compute_belt_geometry_from_sheaves,
+    compute_cable_geometry, compute_projectile_preview, default_belt_wrap_side,
 };
 use crate::theme::StudioTheme;
 use eframe::egui::{
@@ -606,7 +606,7 @@ pub fn draw_scene(
         }
     }
 
-    if opts.show_fbd {
+    if opts.show_fbd || opts.decompose_gravity {
         draw_fbd_vectors(painter, rect, scene, telemetry, cam, opts, &pal);
     }
 
@@ -1707,79 +1707,127 @@ fn draw_fbd_vectors(
             continue;
         };
         let origin = b.pos;
-        let vectors: [(&str, Vec2, Color32); 7] = [
-            ("G", bt.gravity, Color32::from_rgb(239, 68, 68)),
-            ("N", bt.normal, Color32::from_rgb(34, 197, 94)),
-            ("Ff", bt.friction, Color32::from_rgb(245, 158, 11)),
-            ("T", bt.tension, Color32::from_rgb(168, 85, 247)),
-            ("Fe", bt.elastic, Color32::from_rgb(217, 70, 239)),
-            ("FA", bt.buoyancy, Color32::from_rgb(56, 189, 248)),
-            ("R", bt.reaction, Color32::from_rgb(20, 184, 166)),
-        ];
+        if opts.show_fbd {
+            let vectors: [(&str, Vec2, Color32); 7] = [
+                ("G", bt.gravity, Color32::from_rgb(239, 68, 68)),
+                ("N", bt.normal, Color32::from_rgb(34, 197, 94)),
+                ("Ff", bt.friction, Color32::from_rgb(245, 158, 11)),
+                ("T", bt.tension, Color32::from_rgb(168, 85, 247)),
+                ("Fe", bt.elastic, Color32::from_rgb(217, 70, 239)),
+                ("FA", bt.buoyancy, Color32::from_rgb(56, 189, 248)),
+                ("R", bt.reaction, Color32::from_rgb(20, 184, 166)),
+            ];
 
-        for (sym, vec, col) in vectors {
-            let mag = vec.length();
-            if mag < 0.08 {
-                continue;
+            for (sym, vec, col) in vectors {
+                let mag = vec.length();
+                if mag < 0.08 {
+                    continue;
+                }
+                let len_w = arrow_world_len(mag, cam, opts);
+                let end = origin + (vec / mag) * len_w;
+                let lbl = opts.show_fbd_labels.then(|| format!("{sym}={mag:.1}N"));
+                draw_arrow(
+                    painter,
+                    cam.world_to_screen(origin, rect),
+                    cam.world_to_screen(end, rect),
+                    col,
+                    2.2_f32,
+                    lbl.as_deref(),
+                    pal,
+                );
             }
-            let len_w = arrow_world_len(mag, cam, opts);
-            let end = origin + (vec / mag) * len_w;
-            let lbl = if opts.show_fbd_labels {
-                Some(format!("{sym}={mag:.1}N"))
-            } else {
-                None
-            };
-            draw_arrow(
-                painter,
-                cam.world_to_screen(origin, rect),
-                cam.world_to_screen(end, rect),
-                col,
-                2.2_f32,
-                lbl.as_deref(),
-                pal,
-            );
         }
 
-        // Optional inclined-plane gravity decomposition: Gt = G - (G·n)n, Gn = (G·n)n.
-        if opts.decompose_gravity && bt.gravity.length() > 0.1 {
-            let slope_n = bt.contact_normal_dir.or_else(|| {
-                if b.angle.abs() > 0.03 {
-                    Some(Vec2::new(-b.angle.sin(), b.angle.cos()))
-                } else {
-                    None
+        // Exact proportional weight decomposition G = Gn + Gt on slopes, pendulums, or tilted bodies.
+        if opts.decompose_gravity {
+            if let Some(wd) = body_weight_decomposition(scene, b, telemetry) {
+                let g_mag = wd.total.length();
+                let g_len = arrow_world_len(g_mag, cam, opts);
+                let s0 = cam.world_to_screen(origin, rect);
+                let s_g = cam.world_to_screen(origin + (wd.total / g_mag) * g_len, rect);
+                let s_gn = cam.world_to_screen(origin + (wd.normal / g_mag) * g_len, rect);
+                let s_gt = cam.world_to_screen(origin + (wd.tangential / g_mag) * g_len, rect);
+
+                if !opts.show_fbd {
+                    let lbl = opts.show_fbd_labels.then(|| format!("G={g_mag:.1}N"));
+                    draw_arrow(
+                        painter,
+                        s0,
+                        s_g,
+                        Color32::from_rgb(239, 68, 68),
+                        2.2_f32,
+                        lbl.as_deref(),
+                        pal,
+                    );
                 }
-            });
-            if let Some(n_hat) = slope_n {
-                if n_hat.y.abs() < 0.996 {
-                    let gn = n_hat * bt.gravity.dot(n_hat);
-                    let gt = bt.gravity - gn;
-                    let col_comp = Color32::from_rgba_unmultiplied(248, 113, 113, 215);
-                    for (sym, comp) in [("Gn", gn), ("Gt", gt)] {
-                        let cmag = comp.length();
-                        if cmag > 0.08 {
-                            let clen = arrow_world_len(cmag, cam, opts);
-                            let cend = origin + (comp / cmag) * clen;
-                            let s0 = cam.world_to_screen(origin, rect);
-                            let s1 = cam.world_to_screen(cend, rect);
-                            draw_dashed_line(
-                                painter,
-                                s0,
-                                s1,
-                                5.0_f32,
-                                3.5_f32,
-                                Stroke::new(1.8_f32, col_comp),
-                            );
-                            painter.circle_filled(s1, 3.0_f32, col_comp);
-                            if opts.show_fbd_labels {
-                                draw_badge(
-                                    painter,
-                                    s1 + EguiVec2::new(8.0, 8.0),
-                                    &format!("{sym}={cmag:.1}N"),
-                                    col_comp,
-                                    pal,
-                                );
-                            }
-                        }
+
+                let (col_gn, col_gt) = if opts.theme.is_dark() {
+                    (Color32::from_rgb(244, 114, 182), Color32::from_rgb(251, 146, 60))
+                } else {
+                    (Color32::from_rgb(219, 39, 119), Color32::from_rgb(234, 88, 12))
+                };
+
+                draw_dashed_line(
+                    painter,
+                    s_gn,
+                    s_g,
+                    4.0_f32,
+                    3.0_f32,
+                    Stroke::new(1.3_f32, col_gn.gamma_multiply(0.75)),
+                );
+                draw_dashed_line(
+                    painter,
+                    s_gt,
+                    s_g,
+                    4.0_f32,
+                    3.0_f32,
+                    Stroke::new(1.3_f32, col_gt.gamma_multiply(0.75)),
+                );
+
+                // Angle arc α between G and Gn.
+                let arc_r = (g_len * cam.ppm * 0.42).clamp(11.0, 22.0) as f32;
+                let a0 = wd.total.angle();
+                let da = (wd.normal.angle() - a0 + std::f64::consts::PI)
+                    .rem_euclid(std::f64::consts::TAU)
+                    - std::f64::consts::PI;
+                if da.abs() > 0.04 {
+                    let mut arc_pts = Vec::with_capacity(9);
+                    for i in 0..=8 {
+                        let a = a0 + da * (i as f64 / 8.0);
+                        arc_pts.push(Pos2::new(
+                            s0.x + arc_r * a.cos() as f32,
+                            s0.y - arc_r * a.sin() as f32,
+                        ));
+                    }
+                    painter.add(egui::Shape::line(
+                        arc_pts,
+                        Stroke::new(1.3_f32, col_gn.gamma_multiply(0.9)),
+                    ));
+                    if opts.show_fbd_labels {
+                        let amid = a0 + 0.5 * da;
+                        let lbl_r = arc_r + 11.0;
+                        let apos = Pos2::new(
+                            s0.x + lbl_r * amid.cos() as f32,
+                            s0.y - lbl_r * amid.sin() as f32,
+                        );
+                        painter.text(
+                            apos,
+                            Align2::CENTER_CENTER,
+                            format!("{:.0}°", wd.alpha_rad.to_degrees()),
+                            FontId::monospace(10.0),
+                            col_gn,
+                        );
+                    }
+                }
+
+                for (sym, comp, s_tip, col) in [
+                    ("Gn", wd.normal, s_gn, col_gn),
+                    ("Gt", wd.tangential, s_gt, col_gt),
+                ] {
+                    let cmag = comp.length();
+                    if cmag > 0.08 && s0.distance(s_tip) > 4.0 {
+                        let lbl = opts.show_fbd_labels.then(|| format!("{sym}={cmag:.1}N"));
+                        draw_arrow(painter, s0, s_tip, col, 2.0_f32, lbl.as_deref(), pal);
                     }
                 }
             }

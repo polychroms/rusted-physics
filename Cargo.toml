@@ -1,6 +1,6 @@
 [package]
 name = "rusted-physics"
-version = "0.13.3"
+version = "0.13.4"
 edition = "2021"
 authors = ["PolyChroms"]
 description = "Rusted Physics — Modern 2D school physics simulation studio and CLI (forces, bodies, springs, cables, pulleys, inclined planes, motors, buoyancy)"
