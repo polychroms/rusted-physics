@@ -9,29 +9,35 @@
   --stage-bg: radial-gradient(ellipse at 52% 40%, #1d1016 0%, #0b070a 72%);
   --glass-bg: linear-gradient(
     148deg,
-    rgba(255, 200, 165, 0.16) 0%,
-    rgba(255, 138, 76, 0.075) 36%,
-    rgba(18, 10, 14, 0.68) 100%
+    rgba(255, 200, 165, 0.14) 0%,
+    rgba(255, 138, 76, 0.06) 36%,
+    rgba(18, 10, 14, 0.78) 100%
   );
   --glass-bg-deep: linear-gradient(
     158deg,
-    rgba(255, 210, 180, 0.14) 0%,
-    rgba(255, 138, 76, 0.06) 28%,
-    rgba(14, 8, 12, 0.78) 100%
+    rgba(255, 210, 180, 0.12) 0%,
+    rgba(255, 138, 76, 0.05) 28%,
+    rgba(14, 8, 12, 0.84) 100%
+  );
+  --glass-lite-bg: linear-gradient(
+    155deg,
+    rgba(40, 22, 28, 0.90) 0%,
+    rgba(19, 11, 15, 0.94) 52%,
+    rgba(11, 7, 10, 0.96) 100%
   );
   --glass-menu-bg: linear-gradient(
     158deg,
-    rgba(40, 22, 28, 0.92) 0%,
-    rgba(18, 10, 14, 0.96) 100%
+    rgba(40, 22, 28, 0.94) 0%,
+    rgba(18, 10, 14, 0.97) 100%
   );
   --glass-stroke: rgba(255, 205, 175, 0.25);
   --glass-stroke-soft: rgba(255, 205, 175, 0.13);
   --glass-shadow:
-    0 18px 44px rgba(0, 0, 0, 0.56),
-    0 3px 10px rgba(0, 0, 0, 0.30),
-    inset 0 1px 0 rgba(255, 232, 216, 0.44),
-    inset 0 -1px 0 rgba(255, 138, 76, 0.20);
-  --glass-blur: blur(calc(14px * var(--glass-blur-scale))) saturate(170%) brightness(1.05);
+    0 12px 30px rgba(0, 0, 0, 0.48),
+    0 2px 8px rgba(0, 0, 0, 0.26),
+    inset 0 1px 0 rgba(255, 232, 216, 0.38),
+    inset 0 -1px 0 rgba(255, 138, 76, 0.18);
+  --glass-blur: blur(calc(8px * var(--glass-blur-scale))) saturate(145%) brightness(1.04);
   --text: #fff7f2;
   --text-sec: rgba(247, 224, 210, 0.84);
   --text-dim: rgba(214, 182, 168, 0.60);
@@ -70,11 +76,13 @@
     rgba(165, 200, 255, 0.06) 28%,
     rgba(10, 16, 29, 0.74) 100%
   );
-  --glass-menu-bg: linear-gradient(
-    158deg,
-    rgba(24, 36, 58, 0.94) 0%,
-    rgba(10, 16, 28, 0.96) 100%
+  --glass-lite-bg: linear-gradient(
+    155deg,
+    rgba(26, 38, 62, 0.90) 0%,
+    rgba(12, 18, 32, 0.94) 52%,
+    rgba(7, 11, 20, 0.96) 100%
   );
+  --glass-menu-bg: linear-gradient(
   --glass-stroke: rgba(190, 222, 255, 0.24);
   --glass-stroke-soft: rgba(190, 222, 255, 0.12);
   --glass-shadow:
@@ -114,6 +122,12 @@
     rgba(186, 230, 255, 0.14) 0%,
     rgba(14, 165, 233, 0.07) 30%,
     rgba(6, 16, 38, 0.76) 100%
+  );
+  --glass-lite-bg: linear-gradient(
+    155deg,
+    rgba(16, 36, 72, 0.90) 0%,
+    rgba(8, 19, 44, 0.94) 52%,
+    rgba(5, 13, 32, 0.96) 100%
   );
   --glass-menu-bg: linear-gradient(
     158deg,
@@ -158,6 +172,12 @@
     158deg,
     rgba(255, 255, 255, 0.86) 0%,
     rgba(244, 248, 255, 0.72) 100%
+  );
+  --glass-lite-bg: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(242, 247, 255, 0.94) 52%,
+    rgba(235, 241, 250, 0.96) 100%
   );
   --glass-menu-bg: linear-gradient(
     158deg,
@@ -253,6 +273,8 @@ body {
   box-shadow: var(--glass-shadow);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
+  contain: layout style paint;
+  transform: translateZ(0);
 }
 
 .glass-deep {
@@ -261,6 +283,17 @@ body {
   box-shadow: var(--glass-shadow);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
+  contain: layout style paint;
+  transform: translateZ(0);
+}
+
+/* Zero-readback frosted surface for fast HUD overlays over the 60fps canvas */
+.glass-lite {
+  background: var(--glass-lite-bg);
+  border: 1px solid var(--glass-stroke);
+  box-shadow: var(--glass-shadow);
+  contain: layout style paint;
+  transform: translateZ(0);
 }
 
 .glass-menu {

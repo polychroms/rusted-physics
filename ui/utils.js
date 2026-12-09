@@ -17,11 +17,13 @@ export function isLightTheme() {
   return document.documentElement.getAttribute('data-theme') === 'paper-light';
 }
 
-export function themePalette() {
+let cachedPal = null;
+
+export function refreshThemePalette() {
   const cs = getComputedStyle(document.documentElement);
   const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
   const light = isLightTheme();
-  return {
+  cachedPal = {
     light,
     gridMinor: v('--grid-minor', 'rgba(255,186,150,0.06)'),
     gridMajor: v('--grid-major', 'rgba(255,175,135,0.14)'),
@@ -36,22 +38,44 @@ export function themePalette() {
     violet: v('--violet', '#c084fc'),
     rose: v('--rose', '#fb7185'),
   };
+  return cachedPal;
 }
 
+export function themePalette() {
+  return cachedPal || refreshThemePalette();
+}
+
+const canvasCache = new WeakMap();
+
 export function setupCanvasDpr(canvas, minH = 60) {
-  const rect = canvas.getBoundingClientRect();
-  const dpr = Math.max(window.devicePixelRatio || 1, 1);
-  const w = Math.max(Math.floor(rect.width), 100);
-  const h = Math.max(Math.floor(rect.height), minH);
-  const tw = Math.floor(w * dpr);
-  const th = Math.floor(h * dpr);
+  let info = canvasCache.get(canvas);
+  if (!info) {
+    info = { w: 0, h: 0, dpr: 1, ctx: canvas.getContext('2d') };
+    const measure = () => {
+      const rect = canvas.getBoundingClientRect();
+      info.dpr = Math.max(window.devicePixelRatio || 1, 1);
+      info.w = Math.max(Math.floor(rect.width), 100);
+      info.h = Math.max(Math.floor(rect.height), minH);
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(measure).observe(canvas);
+    }
+    window.addEventListener('resize', measure);
+    canvasCache.set(canvas, info);
+  } else if (info.w <= 100 && canvas.clientWidth > 100) {
+    const rect = canvas.getBoundingClientRect();
+    info.w = Math.max(Math.floor(rect.width), 100);
+    info.h = Math.max(Math.floor(rect.height), minH);
+  }
+  const tw = Math.floor(info.w * info.dpr);
+  const th = Math.floor(info.h * info.dpr);
   if (canvas.width !== tw || canvas.height !== th) {
     canvas.width = tw;
     canvas.height = th;
   }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h, dpr };
+  info.ctx.setTransform(info.dpr, 0, 0, info.dpr, 0, 0);
+  return info;
 }
 
 let activeMenu = null;

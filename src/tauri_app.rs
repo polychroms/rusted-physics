@@ -127,11 +127,41 @@ pub struct BodyDto {
     pub restitution: f64,
     pub color: [u8; 3],
     pub pulley_spin: f64,
+    pub local_poly: Option<Vec<[f64; 2]>>,
     pub polygon_world: Option<Vec<[f64; 2]>>,
     pub telem: BodyTelemDto,
     pub weight_decomp: Option<WeightDecompDto>,
     pub projectile_arc: Vec<[f64; 2]>,
     pub trail: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyDeltaDto {
+    pub id: u64,
+    pub pos: [f64; 2],
+    pub angle: f64,
+    pub pulley_spin: f64,
+    pub vel: [f64; 2],
+    pub telem: BodyTelemDto,
+    pub weight_decomp: Option<WeightDecompDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameDeltaDto {
+    pub sim_time: f64,
+    pub energy: EnergyDto,
+    pub bodies: Vec<BodyDeltaDto>,
+    pub springs: Vec<(u64, [f64; 2], [f64; 2])>,
+    pub cables: Vec<(u64, Vec<[f64; 2]>, bool)>,
+    pub belts: Vec<(u64, Vec<[f64; 2]>)>,
+    pub rods: Vec<(u64, [f64; 2], [f64; 2])>,
+    pub belt_connectors: Vec<(u64, [f64; 2])>,
+    pub pins: Vec<(u64, [f64; 2])>,
+    pub forces: Vec<(u64, [f64; 2], [f64; 2])>,
+    pub circuits: Vec<CircuitModuleDto>,
+    pub electric_devices: Vec<(u64, [f64; 2], f64)>,
+    pub graph_body_id: Option<u64>,
+    pub graph_sample: Option<BodySampleDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -485,19 +515,14 @@ impl StudioSession {
                         serde_json::json!({ "radius": radius, "grip": grip }),
                     ),
                 };
+                let local_poly = b
+                    .shape
+                    .local_polygon()
+                    .map(|vs| vs.into_iter().map(|v| [v.x, v.y]).collect());
                 let polygon_world = b
                     .world_polygon()
                     .map(|vs| vs.into_iter().map(|v| [v.x, v.y]).collect());
-                let bt = self.telemetry.bodies.get(&b.id).cloned().unwrap_or_default();
-                let weight_decomp =
-                    body_weight_decomposition(&self.scene, b, &self.telemetry).map(|wd| {
-                        WeightDecompDto {
-                            total: [wd.total.x, wd.total.y],
-                            normal: [wd.normal.x, wd.normal.y],
-                            tangential: [wd.tangential.x, wd.tangential.y],
-                            alpha_deg: wd.alpha_rad.to_degrees(),
-                        }
-                    });
+                let (telem, weight_decomp) = body_telem_and_wd(&self.scene, b, &self.telemetry);
                 let projectile_arc = if !b.is_static && b.vel.length() > 0.25 {
                     let (pts, _, _) = compute_projectile_preview(b.pos, b.vel, g, drag, gy);
                     pts.into_iter().map(|p| [p.x, p.y]).collect()
@@ -531,21 +556,9 @@ impl StudioSession {
                     restitution: b.restitution,
                     color: b.color,
                     pulley_spin: b.pulley_spin,
+                    local_poly,
                     polygon_world,
-                    telem: BodyTelemDto {
-                        gravity: [bt.gravity.x, bt.gravity.y],
-                        normal: [bt.normal.x, bt.normal.y],
-                        friction: [bt.friction.x, bt.friction.y],
-                        tension: [bt.tension.x, bt.tension.y],
-                        elastic: [bt.elastic.x, bt.elastic.y],
-                        applied: [bt.applied.x, bt.applied.y],
-                        buoyancy: [bt.buoyancy.x, bt.buoyancy.y],
-                        reaction: [bt.reaction.x, bt.reaction.y],
-                        net: [bt.net.x, bt.net.y],
-                        accel: [bt.accel.x, bt.accel.y],
-                        ek: bt.kinetic_energy,
-                        ep: bt.potential_energy,
-                    },
+                    telem,
                     weight_decomp,
                     projectile_arc,
                     trail,
@@ -705,106 +718,7 @@ impl StudioSession {
             })
             .collect();
 
-        let circuits = self
-            .scene
-            .circuits
-            .iter()
-            .map(|cm| {
-                let center = cm.world_center(&self.scene);
-                let (w, h) = cm.box_size();
-                let c_tel = self.telemetry.circuits.get(&cm.id);
-                let ins = cm.input_ports();
-                let ic = ins.len();
-                let mut links = Vec::new();
-                let input_ports = ins
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (pid, name, _))| {
-                        let wp = cm.pin_world_pos(&self.scene, false, i, ic);
-                        let src = cm.link_for(*pid);
-                        if let Some(s) = src {
-                            let from = match s {
-                                CircuitInSource::Dynamo(did) => self
-                                    .scene
-                                    .electric_devices
-                                    .iter()
-                                    .find(|d| d.id == did)
-                                    .map(|d| d.world_pos(&self.scene)),
-                                CircuitInSource::BodySpin(bid) | CircuitInSource::BodyContact(bid) => {
-                                    self.scene.body(bid).map(|b| b.pos)
-                                }
-                                CircuitInSource::PinSpin(pin_id) => self
-                                    .scene
-                                    .pins
-                                    .iter()
-                                    .find(|p| p.id == pin_id)
-                                    .and_then(|p| self.scene.anchor_world(p.a)),
-                                CircuitInSource::LightLevel => None,
-                            };
-                            if let Some(fp) = from {
-                                links.push(CircuitLinkDto {
-                                    from: [fp.x, fp.y],
-                                    to: [wp.x, wp.y],
-                                    active: true,
-                                });
-                            }
-                        }
-                        CircuitPortDto {
-                            id: *pid,
-                            name: name.clone(),
-                            pos: [wp.x, wp.y],
-                            linked_src: src.is_some(),
-                            voltage: 0.0,
-                        }
-                    })
-                    .collect();
-
-                let outs = cm.output_ports();
-                let oc = outs.len();
-                let output_ports: Vec<CircuitPortDto> = outs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (pid, name))| {
-                        let wp = cm.pin_world_pos(&self.scene, true, i, oc);
-                        let v = c_tel
-                            .and_then(|t| t.outputs.iter().find(|o| o.comp_id == *pid))
-                            .map(|o| o.voltage)
-                            .unwrap_or(0.0);
-                        for d in self
-                            .scene
-                            .electric_devices
-                            .iter()
-                            .filter(|d| d.source_circuit_id == Some(cm.id) && d.source_port_id == Some(*pid))
-                        {
-                            let dp = d.world_pos(&self.scene);
-                            links.push(CircuitLinkDto {
-                                from: [wp.x, wp.y],
-                                to: [dp.x, dp.y],
-                                active: v.abs() > 0.3,
-                            });
-                        }
-                        CircuitPortDto {
-                            id: *pid,
-                            name: name.clone(),
-                            pos: [wp.x, wp.y],
-                            linked_src: true,
-                            voltage: v,
-                        }
-                    })
-                    .collect();
-
-                CircuitModuleDto {
-                    id: cm.id,
-                    label: cm.label.clone(),
-                    center: [center.x, center.y],
-                    size: [w, h],
-                    total_power_w: c_tel.map(|t| t.total_power_w).unwrap_or(0.0),
-                    input_ports,
-                    output_ports,
-                    links,
-                }
-            })
-            .collect();
+        let circuits = build_circuit_modules(&self.scene, &self.telemetry);
 
         let electric_devices = self
             .scene
@@ -871,6 +785,173 @@ impl StudioSession {
             forces,
             circuits,
             electric_devices,
+        }
+    }
+
+    fn frame_delta(&self) -> FrameDeltaDto {
+        let e_tot = self.telemetry.total_energy();
+        let e0 = self.telemetry.initial_total_energy.unwrap_or(e_tot);
+        let bodies = self
+            .scene
+            .bodies
+            .iter()
+            .filter(|b| !b.is_static || matches!(b.shape, Shape::Pulley { .. }))
+            .map(|b| {
+                let (telem, weight_decomp) = body_telem_and_wd(&self.scene, b, &self.telemetry);
+                BodyDeltaDto {
+                    id: b.id,
+                    pos: [b.pos.x, b.pos.y],
+                    angle: b.angle,
+                    pulley_spin: b.pulley_spin,
+                    vel: [b.vel.x, b.vel.y],
+                    telem,
+                    weight_decomp,
+                }
+            })
+            .collect();
+
+        let springs = self
+            .scene
+            .springs
+            .iter()
+            .filter_map(|s| {
+                let pa = self.scene.anchor_world(s.a)?;
+                let pb = self.scene.anchor_world(s.b)?;
+                Some((s.id, [pa.x, pa.y], [pb.x, pb.y]))
+            })
+            .collect();
+
+        let cables = self
+            .scene
+            .cables
+            .iter()
+            .filter_map(|c| {
+                let ct = self.telemetry.cables.get(&c.id);
+                let pts: Vec<[f64; 2]> = if let Some(t) = ct {
+                    t.path_points.iter().map(|p| [p.x, p.y]).collect()
+                } else {
+                    compute_cable_geometry(&self.scene, c)?
+                        .path_points
+                        .into_iter()
+                        .map(|p| [p.x, p.y])
+                        .collect()
+                };
+                Some((c.id, pts, ct.map(|t| t.is_taut).unwrap_or(true)))
+            })
+            .collect();
+
+        let belts = self
+            .scene
+            .belts
+            .iter()
+            .filter_map(|b| {
+                let geom = compute_belt_geometry(&self.scene, b)?;
+                Some((b.id, geom.path_points.into_iter().map(|p| [p.x, p.y]).collect()))
+            })
+            .collect();
+
+        let rods = self
+            .scene
+            .rods
+            .iter()
+            .filter_map(|r| {
+                let pa = self.scene.anchor_world(r.a)?;
+                let pb = self.scene.anchor_world(r.b)?;
+                Some((r.id, [pa.x, pa.y], [pb.x, pb.y]))
+            })
+            .collect();
+
+        let belt_connectors = self
+            .scene
+            .belt_connectors
+            .iter()
+            .map(|bc| {
+                let wp = bc.world_pos(&self.scene);
+                (bc.id, [wp.x, wp.y])
+            })
+            .collect();
+
+        let pins = self
+            .scene
+            .pins
+            .iter()
+            .filter_map(|p| {
+                let wp = self
+                    .scene
+                    .anchor_world(p.a)
+                    .or_else(|| self.scene.anchor_world(p.b))?;
+                Some((p.id, [wp.x, wp.y]))
+            })
+            .collect();
+
+        let forces = self
+            .scene
+            .forces
+            .iter()
+            .filter_map(|f| {
+                let b = self.scene.body(f.body_id)?;
+                let st = b.local_to_world(f.local_point);
+                let fv = f.world_vector_at(b, self.telemetry.sim_time);
+                Some((f.id, [st.x, st.y], [fv.x, fv.y]))
+            })
+            .collect();
+
+        let electric_devices = self
+            .scene
+            .electric_devices
+            .iter()
+            .map(|d| {
+                let wp = d.world_pos(&self.scene);
+                let pw = self
+                    .telemetry
+                    .electric_devices
+                    .get(&d.id)
+                    .map(|t| t.power)
+                    .unwrap_or(0.0);
+                (d.id, [wp.x, wp.y], pw)
+            })
+            .collect();
+
+        let graph_body_id = match self.selection {
+            Some(Selection::Body(id)) => Some(id),
+            _ => self.scene.bodies.iter().find(|b| !b.is_static).map(|b| b.id),
+        };
+        let graph_sample = graph_body_id.and_then(|bid| {
+            self.telemetry
+                .body_history
+                .get(&bid)
+                .and_then(|h| h.back())
+                .map(|hs| BodySampleDto {
+                    t: hs.t,
+                    x: hs.x,
+                    y: hs.y,
+                    vx: hs.vx,
+                    speed: hs.speed,
+                    accel: hs.accel,
+                })
+        });
+
+        FrameDeltaDto {
+            sim_time: self.telemetry.sim_time,
+            energy: EnergyDto {
+                ek: self.telemetry.total_ek,
+                ep_grav: self.telemetry.total_ep_grav,
+                ep_elastic: self.telemetry.total_ep_elastic,
+                total: e_tot,
+                w_nc: e_tot - e0,
+            },
+            bodies,
+            springs,
+            cables,
+            belts,
+            rods,
+            belt_connectors,
+            pins,
+            forces,
+            circuits: build_circuit_modules(&self.scene, &self.telemetry),
+            electric_devices,
+            graph_body_id,
+            graph_sample,
         }
     }
 
@@ -1020,6 +1101,18 @@ fn step_simulation_cmd(steps: u32, state: tauri::State<'_, ManagedState>) -> Res
         }
         s.record_energy();
         s.snapshot()
+    })
+}
+
+#[tauri::command]
+fn step_frame_cmd(steps: u32, state: tauri::State<'_, ManagedState>) -> Result<FrameDeltaDto, String> {
+    with_session(&state, |s| {
+        let dt = (1.0 / 60.0) * s.sim_speed.clamp(0.1, 3.0);
+        for _ in 0..steps.clamp(1, 10) {
+            step_scene(&mut s.scene, &mut s.telemetry, dt);
+        }
+        s.record_energy();
+        s.frame_delta()
     })
 }
 
@@ -1223,6 +1316,134 @@ fn move_fluid_cmd(
         s.commit_edit();
         s.snapshot()
     })
+}
+
+fn build_circuit_modules(scene: &Scene, telemetry: &SimTelemetry) -> Vec<CircuitModuleDto> {
+    scene
+        .circuits
+        .iter()
+        .map(|cm| {
+            let center = cm.world_center(scene);
+            let (w, h) = cm.box_size();
+            let c_tel = telemetry.circuits.get(&cm.id);
+            let ins = cm.input_ports();
+            let ic = ins.len();
+            let mut links = Vec::new();
+            let input_ports = ins
+                .iter()
+                .enumerate()
+                .map(|(i, (pid, name, _))| {
+                    let wp = cm.pin_world_pos(scene, false, i, ic);
+                    let src = cm.link_for(*pid);
+                    if let Some(s) = src {
+                        let from = match s {
+                            CircuitInSource::Dynamo(did) => scene
+                                .electric_devices
+                                .iter()
+                                .find(|d| d.id == did)
+                                .map(|d| d.world_pos(scene)),
+                            CircuitInSource::BodySpin(bid) | CircuitInSource::BodyContact(bid) => {
+                                scene.body(bid).map(|b| b.pos)
+                            }
+                            CircuitInSource::PinSpin(pin_id) => scene
+                                .pins
+                                .iter()
+                                .find(|p| p.id == pin_id)
+                                .and_then(|p| scene.anchor_world(p.a)),
+                            CircuitInSource::LightLevel => None,
+                        };
+                        if let Some(fp) = from {
+                            links.push(CircuitLinkDto {
+                                from: [fp.x, fp.y],
+                                to: [wp.x, wp.y],
+                                active: true,
+                            });
+                        }
+                    }
+                    CircuitPortDto {
+                        id: *pid,
+                        name: name.clone(),
+                        pos: [wp.x, wp.y],
+                        linked_src: src.is_some(),
+                        voltage: 0.0,
+                    }
+                })
+                .collect();
+
+            let outs = cm.output_ports();
+            let oc = outs.len();
+            let output_ports: Vec<CircuitPortDto> = outs
+                .iter()
+                .enumerate()
+                .map(|(i, (pid, name))| {
+                    let wp = cm.pin_world_pos(scene, true, i, oc);
+                    let v = c_tel
+                        .and_then(|t| t.outputs.iter().find(|o| o.comp_id == *pid))
+                        .map(|o| o.voltage)
+                        .unwrap_or(0.0);
+                    for d in scene
+                        .electric_devices
+                        .iter()
+                        .filter(|d| d.source_circuit_id == Some(cm.id) && d.source_port_id == Some(*pid))
+                    {
+                        let dp = d.world_pos(scene);
+                        links.push(CircuitLinkDto {
+                            from: [wp.x, wp.y],
+                            to: [dp.x, dp.y],
+                            active: v.abs() > 0.3,
+                        });
+                    }
+                    CircuitPortDto {
+                        id: *pid,
+                        name: name.clone(),
+                        pos: [wp.x, wp.y],
+                        linked_src: true,
+                        voltage: v,
+                    }
+                })
+                .collect();
+
+            CircuitModuleDto {
+                id: cm.id,
+                label: cm.label.clone(),
+                center: [center.x, center.y],
+                size: [w, h],
+                total_power_w: c_tel.map(|t| t.total_power_w).unwrap_or(0.0),
+                input_ports,
+                output_ports,
+                links,
+            }
+        })
+        .collect()
+}
+
+fn body_telem_and_wd(
+    scene: &Scene,
+    body: &Body,
+    telemetry: &SimTelemetry,
+) -> (BodyTelemDto, Option<WeightDecompDto>) {
+    let bt = telemetry.bodies.get(&body.id).cloned().unwrap_or_default();
+    let wd = body_weight_decomposition(scene, body, telemetry).map(|w| WeightDecompDto {
+        total: [w.total.x, w.total.y],
+        normal: [w.normal.x, w.normal.y],
+        tangential: [w.tangential.x, w.tangential.y],
+        alpha_deg: w.alpha_rad.to_degrees(),
+    });
+    let dto = BodyTelemDto {
+        gravity: [bt.gravity.x, bt.gravity.y],
+        normal: [bt.normal.x, bt.normal.y],
+        friction: [bt.friction.x, bt.friction.y],
+        tension: [bt.tension.x, bt.tension.y],
+        elastic: [bt.elastic.x, bt.elastic.y],
+        applied: [bt.applied.x, bt.applied.y],
+        buoyancy: [bt.buoyancy.x, bt.buoyancy.y],
+        reaction: [bt.reaction.x, bt.reaction.y],
+        net: [bt.net.x, bt.net.y],
+        accel: [bt.accel.x, bt.accel.y],
+        ek: bt.kinetic_energy,
+        ep: bt.potential_energy,
+    };
+    (dto, wd)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2161,6 +2382,7 @@ pub fn run_tauri_gui(opts: AppLaunchOptions) -> Result<(), String> {
         .invoke_handler(tauri::generate_handler![
             init_studio_cmd,
             step_simulation_cmd,
+            step_frame_cmd,
             load_preset_cmd,
             set_playing_cmd,
             reset_scene_cmd,
@@ -2213,7 +2435,7 @@ mod tests {
     fn studio_session_defaults_to_liquid_rust_and_serializes_weight_decomposition() {
         let opts = AppLaunchOptions::default();
         assert_eq!(opts.theme, StudioTheme::LiquidRust);
-        let session = StudioSession::new(opts);
+        let mut session = StudioSession::new(opts);
         let snap = session.snapshot();
         assert_eq!(snap.theme, "liquid-rust");
         let m1 = snap
@@ -2222,6 +2444,14 @@ mod tests {
             .find(|b| b.label == "m1")
             .expect("InclinedPlanePulley preset should contain m1");
         assert!(m1.weight_decomp.is_some());
+        assert!(m1.local_poly.is_some());
+
+        step_scene(&mut session.scene, &mut session.telemetry, 1.0 / 60.0);
+        session.record_energy();
+        let delta = session.frame_delta();
+        assert!(delta.sim_time > 0.0);
+        assert!(delta.bodies.iter().any(|b| b.id == m1.id && b.weight_decomp.is_some()));
+
         let clab = session.circuit_snapshot();
         assert!(!clab.components.is_empty());
     }

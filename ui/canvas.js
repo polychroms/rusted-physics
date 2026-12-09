@@ -18,9 +18,16 @@ function rgbCss([r, g, b], a = 1) {
   return a >= 1 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a})`;
 }
 
+const badgeWidthCache = new Map();
+
 function drawBadge(ctx, x, y, text, color, pal) {
   ctx.font = '600 11px "JetBrains Mono", ui-monospace, monospace';
-  const tw = ctx.measureText(text).width;
+  let tw = badgeWidthCache.get(text);
+  if (tw === undefined) {
+    tw = ctx.measureText(text).width;
+    if (badgeWidthCache.size > 400) badgeWidthCache.clear();
+    badgeWidthCache.set(text, tw);
+  }
   const pw = tw + 10;
   const ph = 18;
   ctx.fillStyle = pal.labelBg;
@@ -66,11 +73,11 @@ function arrowLenWorld(magN, cam, view) {
   return px / cam.ppm;
 }
 
-export function drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure) {
+export function drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure, trailMap = null) {
   ctx.clearRect(0, 0, w, h);
   const pal = themePalette();
 
-  // 1. Metric grid & axes.
+  // 1. Batched metric grid & axes (3 draw calls total).
   if (view.show_grid) {
     let step = 0.5;
     if (cam.ppm < 26) step = 2.0;
@@ -84,28 +91,55 @@ export function drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure) {
     const gy0 = Math.floor(wyMin / step);
     const gy1 = Math.ceil(wyMax / step);
 
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = pal.gridMinor;
+    ctx.beginPath();
     for (let gx = gx0; gx <= gx1; gx++) {
       const wx = gx * step;
-      const major = Math.abs(wx - Math.round(wx)) < 1e-4;
-      const [sx] = worldToScreen(wx, 0, cam, w, h);
-      ctx.strokeStyle = Math.abs(wx) < 1e-6 ? pal.axis : (major ? pal.gridMajor : pal.gridMinor);
-      ctx.lineWidth = Math.abs(wx) < 1e-6 ? 1.4 : 1;
-      ctx.beginPath();
-      ctx.moveTo(sx, 0);
-      ctx.lineTo(sx, h);
-      ctx.stroke();
+      if (Math.abs(wx - Math.round(wx)) >= 1e-4) {
+        const [sx] = worldToScreen(wx, 0, cam, w, h);
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, h);
+      }
     }
     for (let gy = gy0; gy <= gy1; gy++) {
       const wy = gy * step;
-      const major = Math.abs(wy - Math.round(wy)) < 1e-4;
-      const [, sy] = worldToScreen(0, wy, cam, w, h);
-      ctx.strokeStyle = Math.abs(wy) < 1e-6 ? pal.axis : (major ? pal.gridMajor : pal.gridMinor);
-      ctx.lineWidth = Math.abs(wy) < 1e-6 ? 1.4 : 1;
-      ctx.beginPath();
-      ctx.moveTo(0, sy);
-      ctx.lineTo(w, sy);
-      ctx.stroke();
+      if (Math.abs(wy - Math.round(wy)) >= 1e-4) {
+        const [, sy] = worldToScreen(0, wy, cam, w, h);
+        ctx.moveTo(0, sy);
+        ctx.lineTo(w, sy);
+      }
     }
+    ctx.stroke();
+
+    ctx.strokeStyle = pal.gridMajor;
+    ctx.beginPath();
+    for (let gx = gx0; gx <= gx1; gx++) {
+      const wx = gx * step;
+      if (Math.abs(wx) >= 1e-6 && Math.abs(wx - Math.round(wx)) < 1e-4) {
+        const [sx] = worldToScreen(wx, 0, cam, w, h);
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, h);
+      }
+    }
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const wy = gy * step;
+      if (Math.abs(wy) >= 1e-6 && Math.abs(wy - Math.round(wy)) < 1e-4) {
+        const [, sy] = worldToScreen(0, wy, cam, w, h);
+        ctx.moveTo(0, sy);
+        ctx.lineTo(w, sy);
+      }
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = pal.axis;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    const [axX] = worldToScreen(0, 0, cam, w, h);
+    const [, axY] = worldToScreen(0, 0, cam, w, h);
+    if (axX >= 0 && axX <= w) { ctx.moveTo(axX, 0); ctx.lineTo(axX, h); }
+    if (axY >= 0 && axY <= h) { ctx.moveTo(0, axY); ctx.lineTo(w, axY); }
+    ctx.stroke();
   }
 
   if (!snap) return;
@@ -135,7 +169,7 @@ export function drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure) {
   // 3. Trails & Projectile Arcs.
   if (view.show_trails) {
     for (const b of snap.bodies || []) {
-      const tr = b.trail;
+      const tr = (trailMap && trailMap.get(b.id)) || b.trail;
       if (!tr || tr.length < 2) continue;
       ctx.strokeStyle = rgbCss(b.color, 0.42);
       ctx.lineWidth = 1.6;
@@ -246,7 +280,33 @@ export function drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure) {
       ? (pal.light ? 'rgba(148,163,184,0.34)' : rgbCss(b.color, 0.34))
       : rgbCss(b.color, 0.78);
 
-    if (b.polygon_world && b.polygon_world.length >= 3) {
+    if (b.local_poly && b.local_poly.length >= 3) {
+      const [cx, cy] = worldToScreen(b.pos[0], b.pos[1], cam, w, h);
+      ctx.save();
+      ctx.translate(cx, cy);
+      if (Math.abs(b.angle) > 1e-5) ctx.rotate(-b.angle);
+      ctx.beginPath();
+      const lp = b.local_poly;
+      for (let i = 0; i < lp.length; i++) {
+        const sx = lp[i][0] * cam.ppm;
+        const sy = -lp[i][1] * cam.ppm;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = strokeW;
+      ctx.stroke();
+      if (b.shape_kind === 'Cogwheel') {
+        const rPx = (b.shape_params?.radius || 0.5) * cam.ppm;
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.max(3, rPx * 0.25), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (b.polygon_world && b.polygon_world.length >= 3) {
       ctx.beginPath();
       b.polygon_world.forEach(([vx, vy], i) => {
         const [sx, sy] = worldToScreen(vx, vy, cam, w, h);

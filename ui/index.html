@@ -40,7 +40,7 @@
       <button id="btn-dock" class="gbtn active" title="Toggle Tool Dock">Tools</button>
       <div class="brand">
         <span class="brand-name">Rusted Physics</span>
-        <span id="brand-ver" class="pill">v0.14.0</span>
+        <span id="brand-ver" class="pill">v0.14.1</span>
       </div>
       <div class="seg" id="seg-workspace">
         <button data-ws="physics" class="active">Physics</button>
@@ -88,13 +88,13 @@
   <aside id="left-dock" class="glass"></aside>
 
   <!-- Contextual Tool Sub-Options Bar -->
-  <div id="draft-pill" class="glass-deep hidden"></div>
+  <div id="draft-pill" class="glass-lite hidden"></div>
 
   <!-- Live Telemetry Badge -->
-  <div id="hud-stats" class="glass telemetry-hud">t = 0.00 s · E = 0.00 J</div>
+  <div id="hud-stats" class="glass-lite telemetry-hud">t = 0.00 s · E = 0.00 J</div>
 
   <!-- Bottom Floating View Toggles -->
-  <div id="view-pill" class="glass">
+  <div id="view-pill" class="glass-lite">
     <button data-view="show_fbd" class="gbtn active" title="Free-Body Diagram vectors">FBD</button>
     <button data-view="decompose_gravity" class="gbtn" title="Decompose weight G = Gn + Gt">Weight Gt/Gn</button>
     <button data-view="show_vel_acc" class="gbtn" title="Velocity & Acceleration vectors">v / a</button>
@@ -136,7 +136,7 @@
     <canvas id="graphs-canvas"></canvas>
   </section>
 
-  <div id="status-toast" class="glass hidden"></div>
+  <div id="status-toast" class="glass-lite hidden"></div>
 
   <!-- Help Modal -->
   <div id="help-modal" class="modal-backdrop hidden">

@@ -3,19 +3,19 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0d121a" />
+  <meta name="theme-color" content="#0b070a" />
   <title>Rusted Physics — 2D Physics Studio (Web, Android, Linux)</title>
   <link rel="icon" type="image/png" href="./rusted-physics.png" />
   <style>
     :root {
-      --bg: #0d121a;
-      --bg-card: #141d2b;
-      --border: #243247;
-      --ink: #eaf1fa;
-      --muted: #93a8c4;
-      --accent: #38bdf8;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
+      --bg: #0b070a;
+      --bg-card: #160e14;
+      --border: #3a2224;
+      --ink: #fff7f2;
+      --muted: #d6b6a8;
+      --accent: #ff8a4c;
+      --primary: #ea580c;
+      --primary-hover: #c2410c;
       --green: #16a34a;
       --green-hover: #15803d;
       --amber: #f59e0b;
@@ -24,7 +24,7 @@
     body {
       margin: 0;
       min-height: 100vh;
-      background: radial-gradient(circle at 20% 0%, #172740 0%, var(--bg) 52%);
+      background: radial-gradient(circle at 20% 0%, #241219 0%, var(--bg) 52%);
       color: var(--ink);
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       line-height: 1.55;
@@ -214,12 +214,12 @@
         <img src="./rusted-physics.png" alt="Rusted Physics icon" />
         <div>
           <span class="brand-name">Rusted Physics</span>
-          <span class="badge">v0.14.0</span>
+          <span class="badge">v0.14.1</span>
         </div>
       </div>
       <nav>
         <a href="./studio.html">Web Studio</a>
-        <a href="./downloads/Rusted_Physics-0.14.0-universal.apk" download>Android APK</a>
+        <a href="./downloads/Rusted_Physics-0.14.1-universal.apk" download>Android APK</a>
         <a href="https://github.com/polychroms/rusted-physics" target="_blank" rel="noopener">GitHub</a>
         <a href="https://gitlab.com/polychroms/rusted-physics" target="_blank" rel="noopener">GitLab</a>
       </nav>
@@ -234,7 +234,7 @@
       </p>
       <div class="actions">
         <a class="btn btn-primary" href="./studio.html">▶ Launch Web Studio</a>
-        <a class="btn btn-apk" href="./downloads/Rusted_Physics-0.14.0-universal.apk" download>📱 Download Android APK</a>
+        <a class="btn btn-apk" href="./downloads/Rusted_Physics-0.14.1-universal.apk" download>📱 Download Android APK</a>
         <a class="btn btn-ghost" href="https://github.com/polychroms/rusted-physics/releases/latest" target="_blank" rel="noopener">💻 Desktop Releases</a>
       </div>
       <div class="meta-row">
@@ -268,7 +268,7 @@
         <h3>Install APK on Phone or Tablet</h3>
         <ol>
           <li>Tap <strong>Download Android APK</strong> above on your Android phone or tablet.</li>
-          <li>Open the downloaded <code>Rusted_Physics-0.14.0-universal.apk</code> file.</li>
+          <li>Open the downloaded <code>Rusted_Physics-0.14.1-universal.apk</code> file.</li>
           <li>If prompted, enable <em>Install unknown apps</em> for your browser, then tap <strong>Install</strong>.</li>
           <li>Launch <strong>Rusted Physics</strong> — works offline with built-in GitHub auto-updates.</li>
         </ol>
@@ -285,12 +285,12 @@
     </section>
 
     <footer>
-      <span>Rusted Physics v0.14.0 · MIT License · PolyChroms</span>
+      <span>Rusted Physics v0.14.1 · MIT License · PolyChroms</span>
       <span>Hosted on nasulica · <a href="./studio.html">Open Studio →</a></span>
     </footer>
   </div>
   <script>
-    fetch("./downloads/Rusted_Physics-0.14.0-universal.apk", { method: "HEAD" })
+    fetch("./downloads/Rusted_Physics-0.14.1-universal.apk", { method: "HEAD" })
       .then((r) => {
         const len = Number(r.headers.get("content-length") || 0);
         if (len > 0) {

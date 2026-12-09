@@ -1,7 +1,7 @@
 import { drawPhysicsStage, screenToWorld } from './canvas.js';
 import { CircuitLabController } from './circuit.js';
 import { drawTelemetryPlot } from './plots.js';
-import { esc, invoke, mountLiquidSelect, setupCanvasDpr, TOOLS } from './utils.js';
+import { esc, invoke, mountLiquidSelect, refreshThemePalette, setupCanvasDpr, TOOLS } from './utils.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -18,7 +18,10 @@ const view = {
 };
 
 let snap = null;
+let bodyById = new Map();
+let trailMap = new Map();
 let cam = { cx: 0, cy: 1.5, ppm: 55 };
+let simRect = { left: 0, top: 0, w: window.innerWidth, h: window.innerHeight };
 let workspace = 'physics';
 let activeTool = 'Select';
 let rightTab = 'inspector';
@@ -36,13 +39,27 @@ const toolOpts = {
 
 let draft = null;
 let dragAction = null;
+let pendingDragMove = null;
+let dragInFlight = false;
+let simStepInFlight = false;
 let measure = null;
 let statusTimer = null;
-let toastMsg = '';
 let clab = null;
 
+let loopActive = false;
+let dirtyDraw = true;
+let lastHudUpdateMs = 0;
+let lastGraphMs = 0;
+
+function wakeLoop() {
+  dirtyDraw = true;
+  if (!loopActive) {
+    loopActive = true;
+    requestAnimationFrame(frameLoop);
+  }
+}
+
 function showToast(msg) {
-  toastMsg = msg;
   const el = $('status-toast');
   el.textContent = msg;
   el.classList.remove('hidden');
@@ -52,6 +69,136 @@ function showToast(msg) {
 
 function snapCoord(v) {
   return view.snap_to_grid ? Math.round(v * 2) * 0.5 : v;
+}
+
+function rebuildLookupMaps() {
+  bodyById = new Map();
+  for (const b of snap?.bodies || []) {
+    bodyById.set(b.id, b);
+  }
+}
+
+function resetTrailsFromSnap() {
+  trailMap = new Map();
+  for (const b of snap?.bodies || []) {
+    if (b.trail && b.trail.length) {
+      trailMap.set(b.id, b.trail.slice());
+    } else if (!b.is_static) {
+      trailMap.set(b.id, [[b.pos[0], b.pos[1]]]);
+    }
+  }
+}
+
+function pushTrailPoint(id, x, y) {
+  let arr = trailMap.get(id);
+  if (!arr) {
+    arr = [[x, y]];
+    trailMap.set(id, arr);
+    return;
+  }
+  const last = arr[arr.length - 1];
+  const dx = x - last[0];
+  const dy = y - last[1];
+  if (dx * dx + dy * dy > 0.0012) {
+    if (arr.length >= 300) arr.shift();
+    arr.push([x, y]);
+  }
+}
+
+function applyFrameDelta(delta) {
+  if (!snap || !delta) return;
+  snap.sim_time = delta.sim_time;
+  snap.energy = delta.energy;
+
+  for (const db of delta.bodies || []) {
+    const b = bodyById.get(db.id);
+    if (!b) continue;
+    b.pos = db.pos;
+    b.angle = db.angle;
+    b.pulley_spin = db.pulley_spin;
+    b.vel = db.vel;
+    b.telem = db.telem;
+    b.weight_decomp = db.weight_decomp;
+    if (!b.is_static) pushTrailPoint(db.id, db.pos[0], db.pos[1]);
+  }
+
+  if (delta.springs?.length && snap.springs?.length) {
+    const m = new Map(delta.springs.map((s) => [s[0], s]));
+    for (const s of snap.springs) {
+      const u = m.get(s.id);
+      if (u) { s.a_world = u[1]; s.b_world = u[2]; }
+    }
+  }
+  if (delta.cables?.length && snap.cables?.length) {
+    const m = new Map(delta.cables.map((c) => [c[0], c]));
+    for (const c of snap.cables) {
+      const u = m.get(c.id);
+      if (u) { c.path_points = u[1]; c.is_taut = u[2]; }
+    }
+  }
+  if (delta.belts?.length && snap.belts?.length) {
+    const m = new Map(delta.belts.map((b) => [b[0], b[1]]));
+    for (const b of snap.belts) {
+      const pts = m.get(b.id);
+      if (pts) b.path_points = pts;
+    }
+  }
+  if (delta.rods?.length && snap.rods?.length) {
+    const m = new Map(delta.rods.map((r) => [r[0], r]));
+    for (const r of snap.rods) {
+      const u = m.get(r.id);
+      if (u) { r.a_world = u[1]; r.b_world = u[2]; }
+    }
+  }
+  if (delta.belt_connectors?.length && snap.belt_connectors?.length) {
+    const m = new Map(delta.belt_connectors.map((c) => [c[0], c[1]]));
+    for (const c of snap.belt_connectors) {
+      const p = m.get(c.id);
+      if (p) c.pos = p;
+    }
+  }
+  if (delta.pins?.length && snap.pins?.length) {
+    const m = new Map(delta.pins.map((p) => [p[0], p[1]]));
+    for (const p of snap.pins) {
+      const wp = m.get(p.id);
+      if (wp) p.world_pos = wp;
+    }
+  }
+  if (delta.forces?.length && snap.forces?.length) {
+    const m = new Map(delta.forces.map((f) => [f[0], f]));
+    for (const f of snap.forces) {
+      const u = m.get(f.id);
+      if (u) { f.start_world = u[1]; f.vec_world = u[2]; }
+    }
+  }
+  if (delta.circuits?.length) {
+    snap.circuits = delta.circuits;
+  }
+  if (delta.electric_devices?.length && snap.electric_devices?.length) {
+    const m = new Map(delta.electric_devices.map((d) => [d[0], d]));
+    for (const d of snap.electric_devices) {
+      const u = m.get(d.id);
+      if (u) { d.world_pos = u[1]; d.power = u[2]; }
+    }
+  }
+
+  if (historyData) {
+    historyData.energies.push({
+      t: delta.sim_time,
+      ek: delta.energy.ek,
+      ep: delta.energy.ep_grav,
+      ee: delta.energy.ep_elastic,
+      etot: delta.energy.total,
+    });
+    if (historyData.energies.length > 600) historyData.energies.shift();
+    if (delta.graph_body_id && delta.graph_sample) {
+      const k = String(delta.graph_body_id);
+      if (!historyData.bodies[k]) historyData.bodies[k] = [];
+      const arr = historyData.bodies[k];
+      arr.push(delta.graph_sample);
+      if (arr.length > 900) arr.shift();
+    }
+  }
 }
 
 function fitCamera() {
@@ -83,13 +230,16 @@ function fitCamera() {
   const spanX = Math.max(4, maxX - minX + 2.4);
   const spanY = Math.max(3, maxY - minY + 2.0);
   cam.ppm = Math.max(18, Math.min(140, Math.min(availW / spanX, availH / spanY)));
+  wakeLoop();
 }
 
 function applyTheme(slug, persist = true) {
   document.documentElement.setAttribute('data-theme', slug);
+  refreshThemePalette();
   $('sel-theme').value = slug;
   if (persist) localStorage.setItem('rusted_physics_theme', slug);
   invoke('set_theme_cmd', { theme: slug }).catch(() => {});
+  wakeLoop();
 }
 
 function renderDock() {
@@ -111,6 +261,7 @@ function setTool(id) {
   draft = null;
   renderDock();
   renderDraftPill();
+  wakeLoop();
 }
 
 function renderDraftPill() {
@@ -178,7 +329,7 @@ function renderDraftPill() {
   if (polySel) {
     polySel.value = toolOpts.polyMode;
     mountLiquidSelect(polySel);
-    polySel.addEventListener('change', () => { toolOpts.polyMode = polySel.value; draft = null; });
+    polySel.addEventListener('change', () => { toolOpts.polyMode = polySel.value; draft = null; wakeLoop(); });
   }
   const polySt = $('opt-poly-static');
   if (polySt) {
@@ -221,19 +372,16 @@ function renderDraftPill() {
     elecSel.addEventListener('change', () => { toolOpts.electricMode = elecSel.value; });
   }
   const finChain = $('btn-finish-chain');
-  if (finChain) {
-    finChain.addEventListener('click', () => finalizeChainDraft());
-  }
+  if (finChain) finChain.addEventListener('click', () => finalizeChainDraft());
   const canChain = $('btn-cancel-chain');
-  if (canChain) {
-    canChain.addEventListener('click', () => { draft = null; renderDraftPill(); });
-  }
+  if (canChain) canChain.addEventListener('click', () => { draft = null; renderDraftPill(); wakeLoop(); });
 }
 
 async function finalizeChainDraft() {
   if (!draft || draft.pts.length < 2) {
     draft = null;
     renderDraftPill();
+    wakeLoop();
     return;
   }
   snap = await invoke('create_link_cmd', {
@@ -247,6 +395,95 @@ async function finalizeChainDraft() {
   draft = null;
   renderDraftPill();
   syncUiFromSnap();
+}
+
+function updateLiveReadouts(force = false) {
+  if (!snap) return;
+  const now = performance.now();
+  if (!force && now - lastHudUpdateMs < 90) return;
+  lastHudUpdateMs = now;
+
+  $('hud-stats').textContent = `t = ${snap.sim_time.toFixed(2)} s · Etot = ${snap.energy.total.toFixed(2)} J · ${snap.bodies.length} bodies`;
+
+  if (rightTab === 'formulas') {
+    const box = $('live-form-energy');
+    if (box) {
+      const e = snap.energy;
+      box.innerHTML =
+        `Ek = ½mv² + ½Iω² = ${e.ek.toFixed(3)} J<br/>` +
+        `Ep = mgy         = ${e.ep_grav.toFixed(3)} J<br/>` +
+        `Ee = ½k(Δx)²     = ${e.ep_elastic.toFixed(3)} J<br/>` +
+        `Etot             = ${e.total.toFixed(3)} J<br/>` +
+        `W_nc = E − E0    = ${e.w_nc >= 0 ? '+' : ''}${e.w_nc.toFixed(3)} J`;
+    }
+    const selB = snap.selection?.kind === 'Body' ? bodyById.get(snap.selection.id) : null;
+    const fBody = $('live-form-body');
+    const fWdTitle = $('live-form-wd-title');
+    const fWdBox = $('live-form-wd');
+    if (selB && fBody) {
+      const g = snap.settings.gravity;
+      const gMag = selB.mass * g;
+      const spd = Math.hypot(selB.vel[0], selB.vel[1]);
+      fBody.innerHTML =
+        `Weight   G = mg   = ${gMag.toFixed(3)} N<br/>` +
+        `Area     A        = ${selB.area.toFixed(3)} m²<br/>` +
+        `Density  ρ = m/A  = ${selB.density.toFixed(3)} kg/m²<br/>` +
+        `Inertia  I        = ${selB.inertia.toFixed(4)} kg·m²<br/>` +
+        `Momentum |p| = mv = ${(selB.mass * spd).toFixed(3)} kg·m/s`;
+      if (!selB.is_static && fWdTitle && fWdBox) {
+        if (selB.weight_decomp) {
+          const wd = selB.weight_decomp;
+          const gn = Math.hypot(wd.normal[0], wd.normal[1]);
+          const gt = Math.hypot(wd.tangential[0], wd.tangential[1]);
+          fWdTitle.textContent = `Weight Decomposition (α = ${wd.alpha_deg.toFixed(1)}°)`;
+          fWdBox.innerHTML =
+            `G = Gn + Gt  (G² = Gn² + Gt²)<br/>` +
+            `Gt = mg sin α = ${gt.toFixed(2)} N<br/>` +
+            `Gn = mg cos α = ${gn.toFixed(2)} N<br/>` +
+            `Ff,max = μs Gn = ${(selB.mu_s * gn).toFixed(2)} N`;
+        } else {
+          fWdTitle.textContent = 'Weight Decomposition (α = 0.0°)';
+          fWdBox.innerHTML = `Gt = mg sin 0° = 0.00 N<br/>Gn = mg cos 0° = ${gMag.toFixed(2)} N`;
+        }
+      }
+    }
+    return;
+  }
+
+  if (rightTab === 'inspector' && snap.selection?.kind === 'Body') {
+    const b = bodyById.get(snap.selection.id);
+    if (!b) return;
+    const mag = (v) => Math.hypot(v[0], v[1]).toFixed(2);
+    const vEl = $('live-v');
+    if (vEl) vEl.textContent = `${Math.hypot(b.vel[0], b.vel[1]).toFixed(3)} m/s`;
+    const aEl = $('live-a');
+    if (aEl) aEl.textContent = `${Math.hypot(b.telem.accel[0], b.telem.accel[1]).toFixed(3)} m/s²`;
+    const gEl = $('live-g');
+    if (gEl) gEl.textContent = `${mag(b.telem.gravity)} N`;
+    const nftEl = $('live-nft');
+    if (nftEl) nftEl.textContent = `${mag(b.telem.normal)} / ${mag(b.telem.friction)} / ${mag(b.telem.tension)} N`;
+    const fnetEl = $('live-fnet');
+    if (fnetEl) fnetEl.textContent = `${mag(b.telem.net)} N`;
+
+    const gtLbl = $('live-gt-lbl');
+    const gtVal = $('live-gt-val');
+    const gnRow = $('live-gn-row');
+    const gnLbl = $('live-gn-lbl');
+    const gnVal = $('live-gn-val');
+    if (gtLbl && gtVal && gnRow && gnLbl && gnVal) {
+      if (b.weight_decomp) {
+        gtLbl.textContent = `Gt (sin ${b.weight_decomp.alpha_deg.toFixed(1)}°)`;
+        gtVal.textContent = `${mag(b.weight_decomp.tangential)} N`;
+        gnRow.classList.remove('hidden');
+        gnLbl.textContent = `Gn (cos ${b.weight_decomp.alpha_deg.toFixed(1)}°)`;
+        gnVal.textContent = `${mag(b.weight_decomp.normal)} N`;
+      } else {
+        gtLbl.textContent = 'Gt / Gn (α = 0°)';
+        gtVal.textContent = `0.00 / ${mag(b.telem.gravity)} N`;
+        gnRow.classList.add('hidden');
+      }
+    }
+  }
 }
 
 function renderRightDrawer() {
@@ -305,68 +542,31 @@ function renderRightDrawer() {
   }
 
   if (rightTab === 'formulas') {
-    const e = snap.energy;
+    const selB = snap.selection?.kind === 'Body' ? bodyById.get(snap.selection.id) : null;
     let html = `
       <div class="card">
         <div class="card-title"><span>Conservation of Energy</span></div>
-        <div class="mono-box">
-          Ek = ½mv² + ½Iω² = ${e.ek.toFixed(3)} J<br/>
-          Ep = mgy         = ${e.ep_grav.toFixed(3)} J<br/>
-          Ee = ½k(Δx)²     = ${e.ep_elastic.toFixed(3)} J<br/>
-          Etot             = ${e.total.toFixed(3)} J<br/>
-          W_nc = E − E0    = ${e.w_nc >= 0 ? '+' : ''}${e.w_nc.toFixed(3)} J
-        </div>
+        <div id="live-form-energy" class="mono-box"></div>
       </div>
     `;
-    const selB = snap.selection?.kind === 'Body'
-      ? snap.bodies.find((b) => b.id === snap.selection.id)
-      : null;
     if (selB) {
-      const g = snap.settings.gravity;
-      const gMag = selB.mass * g;
-      const spd = Math.hypot(selB.vel[0], selB.vel[1]);
       html += `
         <div class="card">
           <div class="card-title"><span>Selected: ${esc(selB.label)}</span></div>
-          <div class="mono-box">
-            Weight   G = mg   = ${gMag.toFixed(3)} N<br/>
-            Area     A        = ${selB.area.toFixed(3)} m²<br/>
-            Density  ρ = m/A  = ${selB.density.toFixed(3)} kg/m²<br/>
-            Inertia  I        = ${selB.inertia.toFixed(4)} kg·m²<br/>
-            Momentum |p| = mv = ${(selB.mass * spd).toFixed(3)} kg·m/s
-          </div>
+          <div id="live-form-body" class="mono-box"></div>
         </div>
       `;
       if (!selB.is_static) {
-        if (selB.weight_decomp) {
-          const wd = selB.weight_decomp;
-          const gn = Math.hypot(wd.normal[0], wd.normal[1]);
-          const gt = Math.hypot(wd.tangential[0], wd.tangential[1]);
-          html += `
-            <div class="card">
-              <div class="card-title"><span>Weight Decomposition (α = ${wd.alpha_deg.toFixed(1)}°)</span></div>
-              <div class="mono-box">
-                G = Gn + Gt  (G² = Gn² + Gt²)<br/>
-                Gt = mg sin α = ${gt.toFixed(2)} N<br/>
-                Gn = mg cos α = ${gn.toFixed(2)} N<br/>
-                Ff,max = μs Gn = ${(selB.mu_s * gn).toFixed(2)} N
-              </div>
-            </div>
-          `;
-        } else if (gMag > 1e-4) {
-          html += `
-            <div class="card">
-              <div class="card-title"><span>Weight Decomposition (α = 0.0°)</span></div>
-              <div class="mono-box">
-                Gt = mg sin 0° = 0.00 N<br/>
-                Gn = mg cos 0° = ${gMag.toFixed(2)} N
-              </div>
-            </div>
-          `;
-        }
+        html += `
+          <div class="card">
+            <div class="card-title"><span id="live-form-wd-title">Weight Decomposition</span></div>
+            <div id="live-form-wd" class="mono-box"></div>
+          </div>
+        `;
       }
     }
     body.innerHTML = html;
+    updateLiveReadouts(true);
     return;
   }
 
@@ -417,10 +617,10 @@ function renderRightDrawer() {
     }).then((ns) => { snap = ns; syncUiFromSnap(); });
     ['w-grav', 'w-drag', 'w-sub', 'w-rho', 'w-spd'].forEach((id) => $(id).addEventListener('change', pushWorld));
     body.querySelectorAll('[data-g]').forEach((b) => b.addEventListener('click', () => { $('w-grav').value = b.dataset.g; pushWorld(); }));
-    $('w-wd').addEventListener('change', () => { view.decompose_gravity = $('w-wd').checked; syncViewButtons(); });
-    $('w-fbd').addEventListener('change', () => { view.show_fbd = $('w-fbd').checked; syncViewButtons(); });
-    $('w-lbl').addEventListener('change', () => { view.show_fbd_labels = $('w-lbl').checked; syncViewButtons(); });
-    $('w-clear').addEventListener('click', async () => { snap = await invoke('clear_scene_cmd'); syncUiFromSnap(); fitCamera(); });
+    $('w-wd').addEventListener('change', () => { view.decompose_gravity = $('w-wd').checked; syncViewButtons(); wakeLoop(); });
+    $('w-fbd').addEventListener('change', () => { view.show_fbd = $('w-fbd').checked; syncViewButtons(); wakeLoop(); });
+    $('w-lbl').addEventListener('change', () => { view.show_fbd_labels = $('w-lbl').checked; syncViewButtons(); wakeLoop(); });
+    $('w-clear').addEventListener('click', async () => { snap = await invoke('clear_scene_cmd'); resetTrailsFromSnap(); syncUiFromSnap(); fitCamera(); });
     $('w-update-check').addEventListener('click', () => checkUpdates(true));
     return;
   }
@@ -428,9 +628,8 @@ function renderRightDrawer() {
   // Selected Item Inspector.
   const sel = snap.selection;
   if (sel.kind === 'Body') {
-    const b = snap.bodies.find((x) => x.id === sel.id);
+    const b = bodyById.get(sel.id);
     if (!b) return;
-    const mag = (v) => Math.hypot(v[0], v[1]).toFixed(2);
     let shapeControls = '';
     if (b.shape_kind === 'Cogwheel') {
       shapeControls = `<div class="prop-row"><label>Cog Teeth</label><div class="bar-group"><button id="b-tdec" class="gbtn">−</button><span class="prop-val">${b.shape_params.teeth}</span><button id="b-tinc" class="gbtn">+</button></div></div>`;
@@ -439,10 +638,6 @@ function renderRightDrawer() {
     } else if (b.shape_kind === 'Pulley') {
       shapeControls = `<div class="bar-group"><button id="b-pul-mot" class="gbtn btn-rust">⚙ Add / Edit Motor</button><button id="b-pul-belt" class="gbtn">➰ Connect Belt</button></div>`;
     }
-    const wdRows = b.weight_decomp
-      ? `<div class="prop-row"><label>Gt (sin ${b.weight_decomp.alpha_deg.toFixed(1)}°)</label><span class="prop-val">${mag(b.weight_decomp.tangential)} N</span></div>
-         <div class="prop-row"><label>Gn (cos ${b.weight_decomp.alpha_deg.toFixed(1)}°)</label><span class="prop-val">${mag(b.weight_decomp.normal)} N</span></div>`
-      : (!b.is_static ? `<div class="prop-row"><label>Gt / Gn (α = 0°)</label><span class="prop-val">0.00 / ${mag(b.telem.gravity)} N</span></div>` : '');
 
     body.innerHTML = `
       <div class="card">
@@ -459,15 +654,19 @@ function renderRightDrawer() {
       </div>
       <div class="card">
         <div class="card-title"><span>Live Forces & Kinematics</span></div>
-        <div class="prop-row"><label>|v|</label><span class="prop-val">${Math.hypot(b.vel[0], b.vel[1]).toFixed(3)} m/s</span></div>
-        <div class="prop-row"><label>|a|</label><span class="prop-val">${Math.hypot(b.telem.accel[0], b.telem.accel[1]).toFixed(3)} m/s²</span></div>
-        <div class="prop-row"><label>G (Weight)</label><span class="prop-val">${mag(b.telem.gravity)} N</span></div>
-        ${wdRows}
-        <div class="prop-row"><label>N / Ff / T</label><span class="prop-val">${mag(b.telem.normal)} / ${mag(b.telem.friction)} / ${mag(b.telem.tension)} N</span></div>
-        <div class="prop-row"><label>F_net</label><span class="prop-val">${mag(b.telem.net)} N</span></div>
+        <div class="prop-row"><label>|v|</label><span id="live-v" class="prop-val"></span></div>
+        <div class="prop-row"><label>|a|</label><span id="live-a" class="prop-val"></span></div>
+        <div class="prop-row"><label>G (Weight)</label><span id="live-g" class="prop-val"></span></div>
+        ${!b.is_static ? `
+          <div class="prop-row"><label id="live-gt-lbl">Gt</label><span id="live-gt-val" class="prop-val"></span></div>
+          <div id="live-gn-row" class="prop-row"><label id="live-gn-lbl">Gn</label><span id="live-gn-val" class="prop-val"></span></div>
+        ` : ''}
+        <div class="prop-row"><label>N / Ff / T</label><span id="live-nft" class="prop-val"></span></div>
+        <div class="prop-row"><label>F_net</label><span id="live-fnet" class="prop-val"></span></div>
         ${!b.is_static ? `<label class="prop-row"><span style="color:var(--text-sec)">Show Weight Decomposition (Gt / Gn)</span><input id="b-wd-chk" type="checkbox" ${view.decompose_gravity ? 'checked' : ''}/></label>` : ''}
       </div>
     `;
+    updateLiveReadouts(true);
     const patchBody = (patch) => invoke('update_selected_cmd', { patch }).then((ns) => { snap = ns; syncUiFromSnap(); });
     $('b-lbl').addEventListener('change', () => patchBody({ label: $('b-lbl').value }));
     $('b-static').addEventListener('change', () => patchBody({ is_static: $('b-static').checked }));
@@ -478,9 +677,9 @@ function renderRightDrawer() {
     $('b-mus').addEventListener('change', () => patchBody({ mu_s: Number($('b-mus').value) }));
     $('b-muk').addEventListener('change', () => patchBody({ mu_k: Number($('b-muk').value) }));
     $('b-rest').addEventListener('change', () => patchBody({ restitution: Number($('b-rest').value) }));
-    $('b-dup').addEventListener('click', () => invoke('duplicate_selected_cmd').then((ns) => { snap = ns; syncUiFromSnap(); }));
+    $('b-dup').addEventListener('click', () => invoke('duplicate_selected_cmd').then((ns) => { snap = ns; resetTrailsFromSnap(); syncUiFromSnap(); }));
     $('b-del').addEventListener('click', () => deleteSelected());
-    $('b-wd-chk')?.addEventListener('change', () => { view.decompose_gravity = $('b-wd-chk').checked; syncViewButtons(); });
+    $('b-wd-chk')?.addEventListener('change', () => { view.decompose_gravity = $('b-wd-chk').checked; syncViewButtons(); wakeLoop(); });
     $('b-tdec')?.addEventListener('click', () => patchBody({ teeth: Math.max(4, b.shape_params.teeth - 1) }));
     $('b-tinc')?.addEventListener('click', () => patchBody({ teeth: Math.min(64, b.shape_params.teeth + 1) }));
     $('b-grip')?.addEventListener('change', () => patchBody({ grip: Number($('b-grip').value) }));
@@ -491,7 +690,6 @@ function renderRightDrawer() {
     return;
   }
 
-  // Generic property cards for Pin / Spring / Force / Fluid / Cable / Belt / Circuit / ElectricDevice.
   const patchSel = (patch) => invoke('update_selected_cmd', { patch }).then((ns) => { snap = ns; syncUiFromSnap(); });
   if (sel.kind === 'Pin') {
     const p = snap.pins.find((x) => x.id === sel.id);
@@ -570,26 +768,30 @@ function syncViewButtons() {
 
 function syncUiFromSnap() {
   if (!snap) return;
+  rebuildLookupMaps();
   const playBtn = $('btn-play');
   playBtn.textContent = snap.playing ? '⏸ Pause' : '▶ Play';
   playBtn.classList.toggle('btn-emerald', !snap.playing);
   playBtn.classList.toggle('btn-rust', snap.playing);
   $('btn-undo').disabled = !snap.can_undo;
   $('btn-redo').disabled = !snap.can_redo;
-  $('hud-stats').textContent = `t = ${snap.sim_time.toFixed(2)} s · Etot = ${snap.energy.total.toFixed(2)} J · ${snap.bodies.length} bodies`;
   renderRightDrawer();
+  updateLiveReadouts(true);
+  wakeLoop();
 }
 
 function setWorkspace(ws) {
   workspace = ws;
   document.querySelectorAll('#seg-workspace button').forEach((b) => b.classList.toggle('active', b.dataset.ws === ws));
   const isClab = ws === 'circuit';
+  clab.active = isClab;
   $('circuit-stage').classList.toggle('hidden', !isClab);
   $('left-dock').classList.toggle('hidden', isClab);
   $('right-drawer').classList.toggle('hidden', isClab);
   $('view-pill').classList.toggle('hidden', isClab);
   $('hud-stats').classList.toggle('hidden', isClab);
-  if (isClab) clab.refresh();
+  if (isClab) clab.refresh().then(wakeLoop);
+  else wakeLoop();
 }
 
 async function checkUpdates(manual = false) {
@@ -605,40 +807,47 @@ async function checkUpdates(manual = false) {
         await invoke('install_update_cmd');
       };
     } else if (manual) {
-      showToast(`Up to date (${snap?.version || '0.14.0'})`);
+      showToast(`Up to date (${snap?.version || '0.14.1'})`);
     }
   } catch (err) {
     if (manual) showToast(String(err));
   }
 }
 
+function updateCanvasRect() {
+  const r = $('sim-canvas').getBoundingClientRect();
+  simRect = { left: r.left, top: r.top, w: Math.max(100, r.width), h: Math.max(100, r.height) };
+}
+
 function bindCanvasEvents() {
   const canvas = $('sim-canvas');
+  updateCanvasRect();
+  window.addEventListener('resize', () => { updateCanvasRect(); wakeLoop(); });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    const [wx0, wy0] = screenToWorld(sx, sy, cam, rect.width, rect.height);
+    const sx = e.clientX - simRect.left;
+    const sy = e.clientY - simRect.top;
+    const [wx0, wy0] = screenToWorld(sx, sy, cam, simRect.w, simRect.h);
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
     cam.ppm = Math.max(12, Math.min(240, cam.ppm * factor));
-    const [wx1, wy1] = screenToWorld(sx, sy, cam, rect.width, rect.height);
+    const [wx1, wy1] = screenToWorld(sx, sy, cam, simRect.w, simRect.h);
     cam.cx += wx0 - wx1;
     cam.cy += wy0 - wy1;
+    wakeLoop();
   }, { passive: false });
 
   canvas.addEventListener('mousedown', async (e) => {
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    const [wx, wy] = screenToWorld(sx, sy, cam, rect.width, rect.height);
+    const sx = e.clientX - simRect.left;
+    const sy = e.clientY - simRect.top;
+    const [wx, wy] = screenToWorld(sx, sy, cam, simRect.w, simRect.h);
     const swx = snapCoord(wx);
     const swy = snapCoord(wy);
 
     if (e.button === 1 || e.button === 2) {
       dragAction = { kind: 'pan', x: e.clientX, y: e.clientY, cx: cam.cx, cy: cam.cy };
+      wakeLoop();
       return;
     }
 
@@ -647,7 +856,7 @@ function bindCanvasEvents() {
       snap = await invoke('select_item_cmd', { selection: hit });
       syncUiFromSnap();
       if (hit?.kind === 'Body') {
-        const b = snap.bodies.find((x) => x.id === hit.id);
+        const b = bodyById.get(hit.id);
         if (b) dragAction = { kind: 'moveBody', id: b.id, dx: b.pos[0] - wx, dy: b.pos[1] - wy, committed: false };
       } else if (hit?.kind === 'Fluid') {
         const f = snap.fluids.find((x) => x.id === hit.id);
@@ -655,12 +864,14 @@ function bindCanvasEvents() {
       } else {
         dragAction = { kind: 'pan', x: e.clientX, y: e.clientY, cx: cam.cx, cy: cam.cy };
       }
+      wakeLoop();
       return;
     }
 
     if (activeTool === 'Measure') {
       measure = { a: [wx, wy], b: [wx, wy] };
       dragAction = { kind: 'measure' };
+      wakeLoop();
       return;
     }
 
@@ -677,6 +888,7 @@ function bindCanvasEvents() {
         }
       }
       renderDraftPill();
+      wakeLoop();
       return;
     }
 
@@ -684,6 +896,7 @@ function bindCanvasEvents() {
       if (!draft || draft.kind !== 'poly') draft = { kind: 'poly', pts: [[swx, swy]], cursor: [swx, swy] };
       else draft.pts.push([swx, swy]);
       renderDraftPill();
+      wakeLoop();
       return;
     }
 
@@ -709,37 +922,49 @@ function bindCanvasEvents() {
       draft = { kind: 'line', x0: swx, y0: swy, x1: swx, y1: swy };
       dragAction = { kind: 'draftLine' };
     }
+    wakeLoop();
   });
 
-  window.addEventListener('mousemove', async (e) => {
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    const [wx, wy] = screenToWorld(sx, sy, cam, rect.width, rect.height);
+  window.addEventListener('mousemove', (e) => {
+    if (workspace !== 'physics') return;
+    if (!dragAction && draft?.kind !== 'poly') return;
+
+    const sx = e.clientX - simRect.left;
+    const sy = e.clientY - simRect.top;
+    const [wx, wy] = screenToWorld(sx, sy, cam, simRect.w, simRect.h);
     const swx = snapCoord(wx);
     const swy = snapCoord(wy);
 
-    if (draft?.kind === 'poly') draft.cursor = [swx, swy];
-
+    if (draft?.kind === 'poly') {
+      draft.cursor = [swx, swy];
+      wakeLoop();
+    }
     if (!dragAction) return;
+
     if (dragAction.kind === 'pan') {
       cam.cx = dragAction.cx - (e.clientX - dragAction.x) / cam.ppm;
       cam.cy = dragAction.cy + (e.clientY - dragAction.y) / cam.ppm;
+      wakeLoop();
     } else if (dragAction.kind === 'moveBody') {
       const commitUndo = !dragAction.committed;
       dragAction.committed = true;
-      snap = await invoke('move_body_cmd', { id: dragAction.id, x: wx + dragAction.dx, y: wy + dragAction.dy, commitUndo });
+      pendingDragMove = { cmd: 'move_body_cmd', args: { id: dragAction.id, x: wx + dragAction.dx, y: wy + dragAction.dy, commitUndo } };
+      wakeLoop();
     } else if (dragAction.kind === 'moveFluid') {
       const commitUndo = !dragAction.committed;
       dragAction.committed = true;
-      snap = await invoke('move_fluid_cmd', { id: dragAction.id, x: wx + dragAction.dx, y: wy + dragAction.dy, commitUndo });
+      pendingDragMove = { cmd: 'move_fluid_cmd', args: { id: dragAction.id, x: wx + dragAction.dx, y: wy + dragAction.dy, commitUndo } };
+      wakeLoop();
     } else if (dragAction.kind === 'measure') {
       measure.b = [wx, wy];
+      wakeLoop();
     } else if (dragAction.kind === 'draftCircle') {
       draft.radius = Math.max(0.25, Math.hypot(swx - draft.cx, swy - draft.cy));
+      wakeLoop();
     } else if (dragAction.kind === 'draftRect' || dragAction.kind === 'draftLine') {
       draft.x1 = swx;
       draft.y1 = swy;
+      wakeLoop();
     }
   });
 
@@ -768,39 +993,95 @@ function bindCanvasEvents() {
       draft = null;
       syncUiFromSnap();
     }
+    wakeLoop();
   });
 }
 
-async function frameLoop() {
-  if (workspace === 'circuit') {
-    await clab.tickAndDraw();
-  } else {
-    if (snap?.playing) {
-      snap = await invoke('step_simulation_cmd', { steps: 1 });
-      syncUiFromSnap();
-      if (graphsOpen) historyData = await invoke('get_telemetry_history_cmd');
-    }
-    const canvas = $('sim-canvas');
-    const { ctx, w, h } = setupCanvasDpr(canvas);
-    drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure);
-    if (graphsOpen) {
-      const gc = setupCanvasDpr($('graphs-canvas'), 120);
-      const selB = snap?.selection?.kind === 'Body' ? snap.selection.id : snap?.bodies?.find((b) => !b.is_static)?.id;
-      drawTelemetryPlot(gc.ctx, gc.w, gc.h, historyData, graphChan, selB);
-    }
+async function flushDragMove() {
+  if (!pendingDragMove || dragInFlight) return false;
+  const msg = pendingDragMove;
+  pendingDragMove = null;
+  dragInFlight = true;
+  try {
+    snap = await invoke(msg.cmd, msg.args);
+    rebuildLookupMaps();
+  } finally {
+    dragInFlight = false;
   }
-  requestAnimationFrame(frameLoop);
+  return true;
+}
+
+async function stepPhysicsFrame() {
+  if (!snap?.playing || simStepInFlight) return false;
+  simStepInFlight = true;
+  try {
+    const delta = await invoke('step_frame_cmd', { steps: 1 });
+    applyFrameDelta(delta);
+  } finally {
+    simStepInFlight = false;
+  }
+  return true;
+}
+
+async function frameLoop(now) {
+  try {
+    if (workspace === 'circuit') {
+      await clab.tickAndDraw(now);
+      if (clab.state?.live_running || clab.dragPan || clab.dragCompId || dirtyDraw) {
+        dirtyDraw = false;
+        requestAnimationFrame(frameLoop);
+      } else {
+        loopActive = false;
+      }
+      return;
+    }
+
+    const dragged = await flushDragMove();
+    const stepped = await stepPhysicsFrame();
+    const wasDirty = dirtyDraw;
+    if (dragged || stepped || wasDirty) {
+      dirtyDraw = false;
+      const canvas = $('sim-canvas');
+      const { ctx, w, h } = setupCanvasDpr(canvas);
+      drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure, trailMap);
+      if (stepped || dragged) updateLiveReadouts(false);
+      if (graphsOpen && (wasDirty || now - lastGraphMs >= 66)) {
+        lastGraphMs = now;
+        const gc = setupCanvasDpr($('graphs-canvas'), 120);
+        const selB = snap?.selection?.kind === 'Body' ? snap.selection.id : snap?.bodies?.find((b) => !b.is_static)?.id;
+        drawTelemetryPlot(gc.ctx, gc.w, gc.h, historyData, graphChan, selB);
+      }
+    }
+
+    if (snap?.playing || dirtyDraw || pendingDragMove || dragAction?.kind === 'pan' || dragAction?.kind === 'measure') {
+      requestAnimationFrame(frameLoop);
+    } else {
+      loopActive = false;
+    }
+  } catch (err) {
+    console.error('frameLoop error:', err);
+    loopActive = false;
+  }
 }
 
 async function boot() {
   clab = new CircuitLabController({
     canvas: $('circuit-canvas'),
     onToast: showToast,
-    onImported: (ns) => { snap = ns; setWorkspace('physics'); syncUiFromSnap(); fitCamera(); showToast('Circuit Box imported to scene'); },
+    onWake: wakeLoop,
+    onImported: (ns) => {
+      snap = ns;
+      resetTrailsFromSnap();
+      setWorkspace('physics');
+      syncUiFromSnap();
+      fitCamera();
+      showToast('Circuit Box imported to scene');
+    },
   });
 
   const init = await invoke('init_studio_cmd');
   snap = init.snap;
+  resetTrailsFromSnap();
   $('brand-ver').textContent = `v${init.version}`;
   const theme = localStorage.getItem('rusted_physics_theme') || init.theme || 'liquid-rust';
   applyTheme(theme, false);
@@ -819,19 +1100,41 @@ async function boot() {
 
   presetSel.addEventListener('change', async () => {
     snap = await invoke('load_preset_cmd', { slug: presetSel.value });
-    historyData = null;
+    historyData = graphsOpen ? await invoke('get_telemetry_history_cmd') : null;
     draft = null;
     measure = null;
-    fitCamera();
+    resetTrailsFromSnap();
     syncUiFromSnap();
+    fitCamera();
     showToast(`Loaded: ${snap.scene_name}`);
   });
   $('sel-theme').addEventListener('change', () => applyTheme($('sel-theme').value, true));
-  $('btn-play').addEventListener('click', async () => { snap = await invoke('set_playing_cmd', { playing: !snap.playing }); syncUiFromSnap(); });
-  $('btn-step').addEventListener('click', async () => { snap = await invoke('step_simulation_cmd', { steps: 1 }); if (graphsOpen) historyData = await invoke('get_telemetry_history_cmd'); syncUiFromSnap(); });
-  $('btn-reset').addEventListener('click', async () => { snap = await invoke('reset_scene_cmd'); historyData = null; syncUiFromSnap(); });
-  $('btn-undo').addEventListener('click', async () => { snap = await invoke('undo_cmd'); syncUiFromSnap(); });
-  $('btn-redo').addEventListener('click', async () => { snap = await invoke('redo_cmd'); syncUiFromSnap(); });
+  $('btn-play').addEventListener('click', async () => {
+    snap = await invoke('set_playing_cmd', { playing: !snap.playing });
+    syncUiFromSnap();
+  });
+  $('btn-step').addEventListener('click', async () => {
+    const delta = await invoke('step_frame_cmd', { steps: 1 });
+    applyFrameDelta(delta);
+    updateLiveReadouts(true);
+    wakeLoop();
+  });
+  $('btn-reset').addEventListener('click', async () => {
+    snap = await invoke('reset_scene_cmd');
+    historyData = graphsOpen ? await invoke('get_telemetry_history_cmd') : null;
+    resetTrailsFromSnap();
+    syncUiFromSnap();
+  });
+  $('btn-undo').addEventListener('click', async () => {
+    snap = await invoke('undo_cmd');
+    resetTrailsFromSnap();
+    syncUiFromSnap();
+  });
+  $('btn-redo').addEventListener('click', async () => {
+    snap = await invoke('redo_cmd');
+    resetTrailsFromSnap();
+    syncUiFromSnap();
+  });
   $('btn-fit').addEventListener('click', fitCamera);
   $('btn-dock').addEventListener('click', () => { $('left-dock').classList.toggle('hidden'); $('btn-dock').classList.toggle('active'); });
   $('btn-inspector').addEventListener('click', () => { $('right-drawer').classList.toggle('hidden'); $('btn-inspector').classList.toggle('active'); });
@@ -849,22 +1152,35 @@ async function boot() {
     const k = b.dataset.view;
     view[k] = !view[k];
     syncViewButtons();
+    wakeLoop();
   }));
   $('btn-graphs').addEventListener('click', async () => {
     graphsOpen = !graphsOpen;
     $('graphs-drawer').classList.toggle('hidden', !graphsOpen);
     $('btn-graphs').classList.toggle('active', graphsOpen);
     if (graphsOpen) historyData = await invoke('get_telemetry_history_cmd');
+    wakeLoop();
   });
-  $('btn-close-graphs').addEventListener('click', () => { graphsOpen = false; $('graphs-drawer').classList.add('hidden'); $('btn-graphs').classList.remove('active'); });
+  $('btn-close-graphs').addEventListener('click', () => {
+    graphsOpen = false;
+    $('graphs-drawer').classList.add('hidden');
+    $('btn-graphs').classList.remove('active');
+  });
   document.querySelectorAll('#seg-graph-chan button').forEach((b) => b.addEventListener('click', () => {
     graphChan = b.dataset.gchan;
     document.querySelectorAll('#seg-graph-chan button').forEach((x) => x.classList.toggle('active', x.dataset.gchan === graphChan));
+    wakeLoop();
   }));
 
   $('btn-open').addEventListener('click', async () => {
     const res = await invoke('open_scene_dialog_cmd');
-    if (res) { snap = res; fitCamera(); syncUiFromSnap(); showToast(`Opened ${snap.scene_name}`); }
+    if (res) {
+      snap = res;
+      resetTrailsFromSnap();
+      syncUiFromSnap();
+      fitCamera();
+      showToast(`Opened ${snap.scene_name}`);
+    }
   });
   $('btn-save').addEventListener('click', async () => { const msg = await invoke('save_scene_dialog_cmd'); if (msg) showToast(msg); });
   $('btn-svg').addEventListener('click', async () => { const msg = await invoke('export_svg_dialog_cmd', { showFbd: view.show_fbd, decomposeGravity: view.decompose_gravity }); if (msg) showToast(msg); });
@@ -875,10 +1191,10 @@ async function boot() {
     if (e.code === 'Space') { e.preventDefault(); snap = await invoke('set_playing_cmd', { playing: !snap.playing }); syncUiFromSnap(); }
     else if (e.key === 'f' || e.key === 'F' || e.key === '0') fitCamera();
     else if (e.key === 'Delete' || e.key === 'Backspace') deleteSelected();
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); snap = await invoke('undo_cmd'); syncUiFromSnap(); }
-    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); snap = await invoke('redo_cmd'); syncUiFromSnap(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); snap = await invoke('undo_cmd'); resetTrailsFromSnap(); syncUiFromSnap(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); snap = await invoke('redo_cmd'); resetTrailsFromSnap(); syncUiFromSnap(); }
     else if (e.key === 'Enter' && (activeTool === 'Cable' || activeTool === 'Belt')) finalizeChainDraft();
-    else if (e.key === 'Escape') { draft = null; measure = null; renderDraftPill(); }
+    else if (e.key === 'Escape') { draft = null; measure = null; renderDraftPill(); wakeLoop(); }
     else if (!e.ctrlKey && !e.metaKey) {
       const m = TOOLS.find((t) => t.key.toLowerCase() === e.key.toLowerCase());
       if (m) setTool(m.id);
@@ -888,10 +1204,9 @@ async function boot() {
   renderDock();
   syncViewButtons();
   bindCanvasEvents();
-  fitCamera();
   syncUiFromSnap();
+  fitCamera();
   checkUpdates(false);
-  requestAnimationFrame(frameLoop);
 }
 
 boot().catch((e) => {

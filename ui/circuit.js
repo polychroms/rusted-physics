@@ -15,10 +15,14 @@ const CLAB_ITEMS = [
 ];
 
 export class CircuitLabController {
-  constructor({ canvas, onToast, onImported }) {
+  constructor({ canvas, onToast, onImported, onWake }) {
     this.canvas = canvas;
     this.onToast = onToast;
     this.onImported = onImported;
+    this.onWake = onWake || (() => {});
+    this.active = false;
+    this.lastStepMs = 0;
+    this.stepInFlight = false;
     this.tool = 'select';
     this.placeKindIdx = 4;
     this.placeRot = 0;
@@ -155,6 +159,7 @@ export class CircuitLabController {
       e.preventDefault();
       const f = e.deltaY < 0 ? 1.1 : 0.91;
       this.cam.cellPx = Math.max(16, Math.min(72, this.cam.cellPx * f));
+      this.onWake();
     }, { passive: false });
 
     this.canvas.addEventListener('mousedown', async (e) => {
@@ -205,19 +210,26 @@ export class CircuitLabController {
         this.state = await invoke('circuit_erase_at_cmd', { gx, gy });
         this.renderInspector();
       }
+      this.onWake();
     });
 
     window.addEventListener('mousemove', async (e) => {
+      if (!this.active) return;
+      const info = setupCanvasDpr(this.canvas);
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
-      this.hoverGrid = this.screenToGrid(sx, sy, rect.width, rect.height);
+      this.hoverGrid = this.screenToGrid(sx, sy, info.w, info.h);
       if (this.dragPan) {
         this.cam.cx = this.dragPan.cx - (e.clientX - this.dragPan.x) / this.cam.cellPx;
         this.cam.cy = this.dragPan.cy + (e.clientY - this.dragPan.y) / this.cam.cellPx;
+        this.onWake();
       } else if (this.dragCompId) {
         const [gx, gy] = this.hoverGrid;
         this.state = await invoke('circuit_move_component_cmd', { id: this.dragCompId, gx, gy });
+        this.onWake();
+      } else if (this.wireStart) {
+        this.onWake();
       }
     });
 
@@ -260,9 +272,15 @@ export class CircuitLabController {
     });
   }
 
-  async tickAndDraw() {
-    if (this.state?.live_running) {
-      this.state = await invoke('circuit_step_cmd');
+  async tickAndDraw(now = performance.now()) {
+    if (this.state?.live_running && !this.stepInFlight && now - this.lastStepMs >= 60) {
+      this.lastStepMs = now;
+      this.stepInFlight = true;
+      try {
+        this.state = await invoke('circuit_step_cmd');
+      } finally {
+        this.stepInFlight = false;
+      }
     }
     const { ctx, w, h } = setupCanvasDpr(this.canvas);
     ctx.clearRect(0, 0, w, h);
