@@ -807,7 +807,7 @@ async function checkUpdates(manual = false) {
         await invoke('install_update_cmd');
       };
     } else if (manual) {
-      showToast(`Up to date (${snap?.version || '0.14.1'})`);
+      showToast(`Up to date (${snap?.version || '0.14.2'})`);
     }
   } catch (err) {
     if (manual) showToast(String(err));

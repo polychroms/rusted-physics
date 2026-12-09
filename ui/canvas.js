@@ -182,7 +182,7 @@ export function drawPhysicsStage(ctx, w, h, snap, cam, view, draft, measure, tra
       ctx.stroke();
     }
   }
-  if (view.show_projectiles) {
+  if (view.show_projectiles && snap.sim_time === 0) {
     ctx.save();
     ctx.setLineDash([5, 4]);
     for (const b of snap.bodies || []) {

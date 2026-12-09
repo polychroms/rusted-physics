@@ -2455,4 +2455,53 @@ mod tests {
         let clab = session.circuit_snapshot();
         assert!(!clab.components.is_empty());
     }
+
+    #[test]
+    fn ui_stylesheet_has_balanced_delimiters_and_rules() {
+        let css = include_str!("../ui/style.css");
+        let bytes = css.as_bytes();
+        let mut stack = Vec::new();
+        let mut i = 0;
+        let mut in_comment = false;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            if in_comment {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(q) = in_quote {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    in_quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                in_comment = true;
+                i += 2;
+                continue;
+            }
+            match bytes[i] {
+                b'"' | b'\'' => in_quote = Some(bytes[i]),
+                b'(' | b'{' | b'[' => stack.push(bytes[i]),
+                b')' => assert_eq!(stack.pop(), Some(b'('), "unmatched ) in ui/style.css at byte {i}"),
+                b'}' => assert_eq!(stack.pop(), Some(b'{'), "unmatched }} in ui/style.css at byte {i}"),
+                b']' => assert_eq!(stack.pop(), Some(b'['), "unmatched ] in ui/style.css at byte {i}"),
+                _ => {}
+            }
+            i += 1;
+        }
+        assert!(stack.is_empty(), "unclosed delimiter(s) in ui/style.css: {stack:?}");
+        assert!(css.contains(":root[data-theme=\"slate-dark\"]"));
+        assert!(css.contains(".hidden {\n  display: none !important;\n}"));
+    }
 }

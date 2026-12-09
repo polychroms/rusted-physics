@@ -50,23 +50,26 @@ const canvasCache = new WeakMap();
 export function setupCanvasDpr(canvas, minH = 60) {
   let info = canvasCache.get(canvas);
   if (!info) {
-    info = { w: 0, h: 0, dpr: 1, ctx: canvas.getContext('2d') };
+    info = { w: 0, h: 0, dpr: 1, dirty: true, ctx: canvas.getContext('2d') };
     const measure = () => {
       const rect = canvas.getBoundingClientRect();
       info.dpr = Math.max(window.devicePixelRatio || 1, 1);
       info.w = Math.max(Math.floor(rect.width), 100);
       info.h = Math.max(Math.floor(rect.height), minH);
+      info.dirty = false;
     };
     measure();
     if (typeof ResizeObserver !== 'undefined') {
       new ResizeObserver(measure).observe(canvas);
     }
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', () => { info.dirty = true; });
     canvasCache.set(canvas, info);
-  } else if (info.w <= 100 && canvas.clientWidth > 100) {
+  } else if (info.dirty || (info.w <= 100 && canvas.clientWidth > 100)) {
     const rect = canvas.getBoundingClientRect();
+    info.dpr = Math.max(window.devicePixelRatio || 1, 1);
     info.w = Math.max(Math.floor(rect.width), 100);
     info.h = Math.max(Math.floor(rect.height), minH);
+    info.dirty = false;
   }
   const tw = Math.floor(info.w * info.dpr);
   const th = Math.floor(info.h * info.dpr);

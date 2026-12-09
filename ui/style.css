@@ -83,6 +83,10 @@
     rgba(7, 11, 20, 0.96) 100%
   );
   --glass-menu-bg: linear-gradient(
+    158deg,
+    rgba(24, 36, 58, 0.94) 0%,
+    rgba(10, 16, 28, 0.96) 100%
+  );
   --glass-stroke: rgba(190, 222, 255, 0.24);
   --glass-stroke-soft: rgba(190, 222, 255, 0.12);
   --glass-shadow:
