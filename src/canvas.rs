@@ -48,7 +48,7 @@ pub struct ViewOptions {
 impl Default for ViewOptions {
     fn default() -> Self {
         Self {
-            theme: StudioTheme::SlateDark,
+            theme: StudioTheme::LiquidRust,
             show_grid: true,
             snap_to_grid: true,
             grid_step: 0.5,
@@ -172,6 +172,17 @@ pub struct Palette {
 
 pub fn palette(theme: StudioTheme) -> Palette {
     match theme {
+        StudioTheme::LiquidRust => Palette {
+            bg: Color32::from_rgb(11, 7, 10),
+            grid_minor: Color32::from_rgb(30, 18, 23),
+            grid_major: Color32::from_rgb(56, 32, 34),
+            axis: Color32::from_rgb(138, 76, 52),
+            ink: Color32::from_rgb(255, 247, 242),
+            ink_muted: Color32::from_rgb(214, 182, 168),
+            hatch: Color32::from_rgb(228, 164, 132),
+            selection: Color32::from_rgb(255, 138, 76),
+            label_bg: Color32::from_rgba_unmultiplied(21, 12, 16, 228),
+        },
         StudioTheme::SlateDark => Palette {
             bg: Color32::from_rgb(13, 18, 26),
             grid_minor: Color32::from_rgb(22, 30, 42),

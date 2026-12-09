@@ -1,6 +1,7 @@
 /target
 /AppDir
 /dist
+/gen
 *.AppImage
 __pycache__/
 *.pyc

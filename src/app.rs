@@ -58,7 +58,7 @@ impl Default for AppLaunchOptions {
         Self {
             initial_scene: None,
             auto_play: false,
-            theme: StudioTheme::SlateDark,
+            theme: StudioTheme::LiquidRust,
         }
     }
 }
@@ -1561,7 +1561,7 @@ impl RustedPhysicsApp {
 
                     if ui
                         .button(self.view.theme.label())
-                        .on_hover_text("Cycle studio color theme (Slate Dark / Paper Light / Blueprint)")
+                        .on_hover_text("Cycle studio color theme (Liquid Rust / Slate Dark / Blueprint / Paper Light)")
                         .clicked()
                     {
                         self.view.theme = self.view.theme.next();
@@ -8120,7 +8120,7 @@ mod tests {
             camera: Camera::default(),
             need_fit: true,
             view: ViewOptions::default(),
-            applied_theme: Some(StudioTheme::SlateDark),
+            applied_theme: Some(StudioTheme::LiquidRust),
             right_tab: RightTab::Inspector,
             phone_panel_open: false,
             phone_view_open: false,

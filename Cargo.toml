@@ -1,6 +1,6 @@
 [package]
 name = "rusted-physics"
-version = "0.13.4"
+version = "0.14.0"
 edition = "2021"
 authors = ["PolyChroms"]
 description = "Rusted Physics — Modern 2D school physics simulation studio and CLI (forces, bodies, springs, cables, pulleys, inclined planes, motors, buoyancy)"
@@ -27,7 +27,11 @@ eframe = { version = "0.31.1", default-features = false, features = ["wayland", 
 flate2 = "1.0"
 rfd = "0.15.4"
 tar = "0.4"
+tauri = { version = "2", features = ["image-png"] }
 ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"

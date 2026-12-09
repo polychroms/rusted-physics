@@ -577,28 +577,35 @@ impl CircuitLabState {
         let resp = ui.allocate_rect(avail, Sense::click_and_drag());
         let painter = ui.painter_at(avail);
 
-        let (bg, grid_col, axis_col, txt_col) = if theme.is_dark() {
-            (
-                Color32::from_rgb(13, 19, 29),
-                Color32::from_rgba_unmultiplied(71, 85, 105, 70),
-                Color32::from_rgba_unmultiplied(100, 116, 139, 110),
-                Color32::from_rgb(226, 232, 240),
-            )
-        } else {
-            (
+        let (bg, grid_col, axis_col, txt_col) = match theme {
+            StudioTheme::LiquidRust => (
+                Color32::from_rgb(15, 9, 13),
+                Color32::from_rgba_unmultiplied(128, 72, 54, 72),
+                Color32::from_rgba_unmultiplied(210, 118, 76, 110),
+                Color32::from_rgb(255, 245, 238),
+            ),
+            StudioTheme::PaperLight => (
                 Color32::from_rgb(246, 249, 253),
                 Color32::from_rgba_unmultiplied(148, 163, 184, 70),
                 Color32::from_rgba_unmultiplied(100, 116, 139, 120),
                 Color32::from_rgb(15, 23, 42),
-            )
+            ),
+            StudioTheme::SlateDark | StudioTheme::Blueprint => (
+                Color32::from_rgb(13, 19, 29),
+                Color32::from_rgba_unmultiplied(71, 85, 105, 70),
+                Color32::from_rgba_unmultiplied(100, 116, 139, 110),
+                Color32::from_rgb(226, 232, 240),
+            ),
         };
         painter.rect_filled(avail, 0.0, bg);
 
         // Floating zoom/fit pill (rendered first in Foreground so touches on it don't place parts).
-        let pill_bg = if theme.is_dark() {
-            Color32::from_rgba_unmultiplied(15, 22, 33, 215)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 225)
+        let pill_bg = match theme {
+            StudioTheme::LiquidRust => Color32::from_rgba_unmultiplied(26, 15, 20, 220),
+            StudioTheme::PaperLight => Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+            StudioTheme::SlateDark | StudioTheme::Blueprint => {
+                Color32::from_rgba_unmultiplied(15, 22, 33, 215)
+            }
         };
         let zoom_pill = egui::Area::new(egui::Id::new("circuit_zoom_pill"))
             .fixed_pos(Pos2::new((avail.max.x - 104.0).max(avail.min.x + 8.0), avail.min.y + 8.0))

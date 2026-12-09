@@ -1,8 +1,10 @@
 use eframe::egui::{self, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StudioTheme {
+    #[default]
+    LiquidRust,
     SlateDark,
     PaperLight,
     Blueprint,
@@ -10,13 +12,24 @@ pub enum StudioTheme {
 
 impl StudioTheme {
     pub const ALL: &'static [StudioTheme] = &[
+        StudioTheme::LiquidRust,
         StudioTheme::SlateDark,
-        StudioTheme::PaperLight,
         StudioTheme::Blueprint,
+        StudioTheme::PaperLight,
     ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::LiquidRust => "liquid-rust",
+            Self::SlateDark => "slate-dark",
+            Self::Blueprint => "blueprint",
+            Self::PaperLight => "paper-light",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::LiquidRust => "Liquid Rust",
             Self::SlateDark => "Slate Dark",
             Self::PaperLight => "Paper Light",
             Self::Blueprint => "Blueprint",
@@ -25,9 +38,10 @@ impl StudioTheme {
 
     pub fn next(self) -> Self {
         match self {
-            Self::SlateDark => Self::PaperLight,
-            Self::PaperLight => Self::Blueprint,
-            Self::Blueprint => Self::SlateDark,
+            Self::LiquidRust => Self::SlateDark,
+            Self::SlateDark => Self::Blueprint,
+            Self::Blueprint => Self::PaperLight,
+            Self::PaperLight => Self::LiquidRust,
         }
     }
 
@@ -37,7 +51,8 @@ impl StudioTheme {
 
     pub fn from_slug(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "dark" | "slate" | "slate-dark" => Some(Self::SlateDark),
+            "rust" | "liquid" | "liquid-rust" | "liquidrust" => Some(Self::LiquidRust),
+            "dark" | "obsidian" | "slate" | "slate-dark" => Some(Self::SlateDark),
             "light" | "paper" | "paper-light" => Some(Self::PaperLight),
             "blueprint" | "navy" => Some(Self::Blueprint),
             _ => None,
@@ -66,6 +81,24 @@ pub fn apply_studio_theme(ctx: &egui::Context, theme: StudioTheme) {
     visuals.window_corner_radius = CornerRadius::same(10);
 
     match theme {
+        StudioTheme::LiquidRust => {
+            visuals.panel_fill = Color32::from_rgb(20, 12, 16);
+            visuals.window_fill = Color32::from_rgb(24, 14, 19);
+            visuals.extreme_bg_color = Color32::from_rgb(11, 7, 10);
+            visuals.faint_bg_color = Color32::from_rgb(30, 18, 22);
+            visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(34, 20, 25);
+            visuals.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(92, 52, 42));
+            visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 24, 29);
+            visuals.widgets.inactive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(112, 64, 48));
+            visuals.widgets.hovered.bg_fill = Color32::from_rgb(66, 36, 38);
+            visuals.widgets.hovered.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(255, 166, 118));
+            visuals.widgets.active.bg_fill = Color32::from_rgb(255, 138, 76);
+            visuals.selection.bg_fill = Color32::from_rgb(194, 78, 30);
+            visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(255, 232, 216));
+        }
         StudioTheme::SlateDark => {
             visuals.panel_fill = Color32::from_rgb(15, 20, 28);
             visuals.window_fill = Color32::from_rgb(19, 25, 35);

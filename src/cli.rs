@@ -45,9 +45,13 @@ pub struct Cli {
     #[arg(long)]
     pub play: bool,
 
-    /// Studio color theme: `dark` (default), `light`, or `blueprint`
+    /// Studio color theme: `liquid-rust` (default), `dark`, `light`, or `blueprint`
     #[arg(long, value_name = "THEME")]
     pub theme: Option<String>,
+
+    /// Launch classic eframe/egui GUI instead of the Tauri LiquidRust desktop studio
+    #[arg(long, alias = "eframe")]
+    pub classic_gui: bool,
 
     /// Override downward gravitational acceleration g (m/s²)
     #[arg(short, long, value_name = "G")]
@@ -627,9 +631,9 @@ pub fn run_entry() -> Result<(), String> {
 
     let theme = match cli.theme.as_deref() {
         Some(t) => StudioTheme::from_slug(t).ok_or_else(|| {
-            format!("Unknown theme '{t}'. Expected: dark, light, or blueprint")
+            format!("Unknown theme '{t}'. Expected: liquid-rust, dark, light, or blueprint")
         })?,
-        None => StudioTheme::SlateDark,
+        None => StudioTheme::LiquidRust,
     };
 
     let launch_opts = AppLaunchOptions {
@@ -637,6 +641,10 @@ pub fn run_entry() -> Result<(), String> {
         auto_play: cli.play,
         theme,
     };
+
+    if !cli.classic_gui {
+        return crate::tauri_app::run_tauri_gui(launch_opts);
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("rusted-physics")
@@ -764,5 +772,21 @@ mod tests {
         assert_eq!(loaded.name, "Atwood Machine");
         assert!((loaded.settings.gravity - 10.0).abs() < 1e-9);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cli_supports_classic_gui_flag_and_liquid_rust_theme() {
+        let cli = Cli::try_parse_from([
+            "rusted-physics",
+            "--classic-gui",
+            "--theme",
+            "liquid-rust",
+        ])
+        .unwrap();
+        assert!(cli.classic_gui);
+        assert_eq!(
+            StudioTheme::from_slug(cli.theme.as_deref().unwrap()),
+            Some(StudioTheme::LiquidRust)
+        );
     }
 }

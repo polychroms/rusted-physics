@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="liquid-rust">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rusted Physics — LiquidRust Studio</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Full-bleed Physics Viewport -->
+  <div id="stage">
+    <canvas id="sim-canvas"></canvas>
+  </div>
+
+  <!-- Full-bleed Circuit Lab Viewport -->
+  <div id="circuit-stage" class="hidden">
+    <canvas id="circuit-canvas"></canvas>
+    <div id="circuit-bar" class="glass">
+      <div class="seg" id="clab-tool-seg">
+        <button data-cltool="select" class="active">Select</button>
+        <button data-cltool="wire">Wire (W)</button>
+        <button data-cltool="erase">Erase</button>
+      </div>
+      <div class="bar-sep"></div>
+      <div class="bar-group" id="clab-palette"></div>
+      <div class="bar-sep"></div>
+      <button id="clab-rotate" class="gbtn" title="Rotate component 90° (R)">↻ Rot</button>
+      <select id="clab-template" class="sm"></select>
+      <div class="bar-spacer"></div>
+      <button id="clab-run" class="gbtn btn-emerald">Live</button>
+      <button id="clab-import" class="gbtn btn-rust">▶ Import I/O Box</button>
+      <button id="clab-back" class="gbtn">← Physics</button>
+    </div>
+    <div id="circuit-inspector" class="glass-deep hidden"></div>
+  </div>
+
+  <!-- Floating Top Command Capsule -->
+  <header id="top-bar" class="glass">
+    <div class="bar-group">
+      <button id="btn-dock" class="gbtn active" title="Toggle Tool Dock">Tools</button>
+      <div class="brand">
+        <span class="brand-name">Rusted Physics</span>
+        <span id="brand-ver" class="pill">v0.14.0</span>
+      </div>
+      <div class="seg" id="seg-workspace">
+        <button data-ws="physics" class="active">Physics</button>
+        <button data-ws="circuit">⚡ Circuit Lab</button>
+      </div>
+    </div>
+
+    <div class="bar-sep"></div>
+
+    <div class="bar-group">
+      <button id="btn-play" class="gbtn btn-emerald" title="Run / Pause (Space)">▶ Play</button>
+      <button id="btn-step" class="gbtn" title="Step 1 frame (S)">⏭ Step</button>
+      <button id="btn-reset" class="gbtn" title="Reset to initial snapshot (R)">↺ Reset</button>
+      <button id="btn-undo" class="gbtn" title="Undo (Ctrl+Z)" disabled>↩</button>
+      <button id="btn-redo" class="gbtn" title="Redo (Ctrl+Y)" disabled>↪</button>
+      <button id="btn-fit" class="gbtn" title="Fit scene (F)">⌖ Fit</button>
+    </div>
+
+    <div class="bar-sep"></div>
+
+    <div class="bar-group">
+      <select id="sel-preset" title="Load built-in physics preset"></select>
+      <select id="sel-theme" class="sm" title="Switch UI & Canvas theme">
+        <option value="liquid-rust">🔥 Liquid Rust</option>
+        <option value="slate-dark">🌑 Slate Dark</option>
+        <option value="blueprint">📐 Blueprint</option>
+        <option value="paper-light">☀ Paper Light</option>
+      </select>
+    </div>
+
+    <div class="bar-spacer"></div>
+
+    <div class="bar-group">
+      <button id="btn-open" class="gbtn" title="Open .rphys / .json">Open</button>
+      <button id="btn-save" class="gbtn" title="Save .rphys / .json">Save</button>
+      <button id="btn-svg" class="gbtn" title="Export textbook FBD SVG">SVG</button>
+      <button id="btn-csv" class="gbtn" title="Export telemetry CSV">CSV</button>
+      <button id="btn-update" class="gbtn hidden"></button>
+      <button id="btn-inspector" class="gbtn active" title="Toggle Inspector Panel (Tab)">Inspector</button>
+      <button id="btn-help" class="gbtn" title="Controls & Keyboard Shortcuts (F1)">?</button>
+    </div>
+  </header>
+
+  <!-- Left Tool Dock -->
+  <aside id="left-dock" class="glass"></aside>
+
+  <!-- Contextual Tool Sub-Options Bar -->
+  <div id="draft-pill" class="glass-deep hidden"></div>
+
+  <!-- Live Telemetry Badge -->
+  <div id="hud-stats" class="glass telemetry-hud">t = 0.00 s · E = 0.00 J</div>
+
+  <!-- Bottom Floating View Toggles -->
+  <div id="view-pill" class="glass">
+    <button data-view="show_fbd" class="gbtn active" title="Free-Body Diagram vectors">FBD</button>
+    <button data-view="decompose_gravity" class="gbtn" title="Decompose weight G = Gn + Gt">Weight Gt/Gn</button>
+    <button data-view="show_vel_acc" class="gbtn" title="Velocity & Acceleration vectors">v / a</button>
+    <button data-view="show_projectiles" class="gbtn active" title="Projectile arcs">Arcs</button>
+    <button data-view="show_trails" class="gbtn active" title="Body trails">Trails</button>
+    <button data-view="show_fbd_labels" class="gbtn active" title="Force Newton badges">Labels</button>
+    <button data-view="show_grid" class="gbtn active" title="Coordinate grid">Grid</button>
+    <button data-view="snap_to_grid" class="gbtn active" title="Snap drafting to grid">Snap</button>
+    <div class="bar-sep"></div>
+    <button id="btn-graphs" class="gbtn" title="Live Telemetry & Phase Plots">📈 Graphs</button>
+  </div>
+
+  <!-- Right Floating Liquid Glass Inspector Drawer -->
+  <aside id="right-drawer" class="glass">
+    <div class="drawer-head">
+      <div class="seg" id="seg-right-tab">
+        <button data-rtab="inspector" class="active">Inspector</button>
+        <button data-rtab="outliner">Outliner</button>
+        <button data-rtab="formulas">Formulas</button>
+        <button data-rtab="world">World</button>
+      </div>
+    </div>
+    <div id="drawer-body"></div>
+  </aside>
+
+  <!-- Collapsible Bottom Telemetry Graphs Drawer -->
+  <section id="graphs-drawer" class="glass-deep hidden">
+    <div class="bar-group">
+      <strong style="font-size:11.5px;color:var(--rust)">LIVE TELEMETRY</strong>
+      <div class="seg" id="seg-graph-chan">
+        <button data-gchan="energy" class="active">Energy</button>
+        <button data-gchan="kinematics">v(t) / a(t)</button>
+        <button data-gchan="position">y(t)</button>
+        <button data-gchan="phase">Phase x–vx</button>
+      </div>
+      <div class="bar-spacer"></div>
+      <button id="btn-close-graphs" class="gbtn">✕</button>
+    </div>
+    <canvas id="graphs-canvas"></canvas>
+  </section>
+
+  <div id="status-toast" class="glass hidden"></div>
+
+  <!-- Help Modal -->
+  <div id="help-modal" class="modal-backdrop hidden">
+    <div class="modal-card glass-menu">
+      <div class="prop-row">
+        <strong style="font-size:14px;color:var(--rust)">Rusted Physics — LiquidRust Tauri Studio</strong>
+        <button id="btn-close-help" class="gbtn">✕</button>
+      </div>
+      <div class="mono-box">
+Space .......... Play / Pause simulation
+S .............. Step single physics frame
+R .............. Reset scene to initial state
+F / 0 .......... Fit entire scene to viewport
+Ctrl+Z / Ctrl+Y  Undo / Redo edit
+Delete / Backspace Delete selected object
+Right-drag / Empty-drag Pan camera · Wheel Zoom cursor
+Click body + drag Move body (while paused or playing)
+Classic eframe UI Run binary with `--classic-gui`
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Rusted Physics",
+  "version": "0.14.0",
+  "identifier": "io.github.polychroms.rustedphysics",
+  "build": {
+    "frontendDist": "./ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Rusted Physics — LiquidRust 2D Physics & Circuit Studio",
+        "width": 1480,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 620,
+        "resizable": true,
+        "decorations": true,
+        "backgroundColor": "#0b070a"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' 'unsafe-inline' blob: data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; img-src 'self' blob: data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "assets/tauri-icons/32x32.png",
+      "assets/tauri-icons/128x128.png",
+      "assets/tauri-icons/128x128@2x.png",
+      "assets/tauri-icons/icon.icns",
+      "assets/tauri-icons/icon.ico"
+    ]
+  }
+}
