@@ -48,7 +48,7 @@ pub struct ViewOptions {
 impl Default for ViewOptions {
     fn default() -> Self {
         Self {
-            theme: StudioTheme::LiquidRust,
+            theme: StudioTheme::SlateDark,
             show_grid: true,
             snap_to_grid: true,
             grid_step: 0.5,
@@ -172,49 +172,38 @@ pub struct Palette {
 
 pub fn palette(theme: StudioTheme) -> Palette {
     match theme {
-        StudioTheme::LiquidRust => Palette {
-            bg: Color32::from_rgb(11, 7, 10),
-            grid_minor: Color32::from_rgb(30, 18, 23),
-            grid_major: Color32::from_rgb(56, 32, 34),
-            axis: Color32::from_rgb(138, 76, 52),
-            ink: Color32::from_rgb(255, 247, 242),
-            ink_muted: Color32::from_rgb(214, 182, 168),
-            hatch: Color32::from_rgb(228, 164, 132),
-            selection: Color32::from_rgb(255, 138, 76),
-            label_bg: Color32::from_rgba_unmultiplied(21, 12, 16, 228),
-        },
         StudioTheme::SlateDark => Palette {
-            bg: Color32::from_rgb(13, 18, 26),
-            grid_minor: Color32::from_rgb(22, 30, 42),
-            grid_major: Color32::from_rgb(33, 46, 64),
-            axis: Color32::from_rgb(72, 98, 130),
-            ink: Color32::from_rgb(232, 239, 248),
-            ink_muted: Color32::from_rgb(142, 160, 184),
-            hatch: Color32::from_rgb(156, 174, 196),
-            selection: Color32::from_rgb(251, 191, 36),
-            label_bg: Color32::from_rgba_unmultiplied(15, 21, 31, 224),
+            bg: Color32::from_rgb(12, 16, 23),
+            grid_minor: Color32::from_rgb(20, 27, 38),
+            grid_major: Color32::from_rgb(32, 43, 60),
+            axis: Color32::from_rgb(66, 92, 126),
+            ink: Color32::from_rgb(232, 238, 246),
+            ink_muted: Color32::from_rgb(138, 152, 174),
+            hatch: Color32::from_rgb(148, 166, 190),
+            selection: Color32::from_rgb(96, 165, 250),
+            label_bg: Color32::from_rgb(18, 24, 34),
         },
         StudioTheme::Blueprint => Palette {
-            bg: Color32::from_rgb(9, 22, 42),
-            grid_minor: Color32::from_rgb(16, 38, 68),
-            grid_major: Color32::from_rgb(26, 58, 102),
-            axis: Color32::from_rgb(64, 128, 196),
-            ink: Color32::from_rgb(228, 242, 255),
-            ink_muted: Color32::from_rgb(136, 178, 224),
-            hatch: Color32::from_rgb(148, 194, 240),
+            bg: Color32::from_rgb(8, 19, 38),
+            grid_minor: Color32::from_rgb(14, 34, 62),
+            grid_major: Color32::from_rgb(24, 54, 96),
+            axis: Color32::from_rgb(56, 118, 186),
+            ink: Color32::from_rgb(228, 241, 255),
+            ink_muted: Color32::from_rgb(132, 172, 218),
+            hatch: Color32::from_rgb(142, 188, 236),
             selection: Color32::from_rgb(56, 189, 248),
-            label_bg: Color32::from_rgba_unmultiplied(10, 25, 48, 226),
+            label_bg: Color32::from_rgb(11, 26, 50),
         },
         StudioTheme::PaperLight => Palette {
-            bg: Color32::from_rgb(248, 250, 252),
-            grid_minor: Color32::from_rgb(233, 238, 245),
-            grid_major: Color32::from_rgb(210, 220, 232),
-            axis: Color32::from_rgb(138, 154, 176),
-            ink: Color32::from_rgb(24, 33, 47),
+            bg: Color32::from_rgb(247, 249, 252),
+            grid_minor: Color32::from_rgb(233, 238, 246),
+            grid_major: Color32::from_rgb(209, 219, 232),
+            axis: Color32::from_rgb(132, 148, 172),
+            ink: Color32::from_rgb(18, 27, 42),
             ink_muted: Color32::from_rgb(94, 108, 128),
             hatch: Color32::from_rgb(78, 92, 110),
-            selection: Color32::from_rgb(234, 88, 12),
-            label_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+            selection: Color32::from_rgb(37, 99, 235),
+            label_bg: Color32::from_rgb(255, 255, 255),
         },
     }
 }
@@ -722,27 +711,6 @@ pub fn draw_scale_bar(
     };
     let bar_px = (bar_m * cam.ppm) as f32;
 
-    let right = rect.right() - 14.0;
-    let bottom = rect.bottom() - 22.0;
-    let left = right - bar_px;
-    let bg = Rect::from_min_max(
-        Pos2::new(left - 10.0, bottom - 22.0),
-        Pos2::new(right + 8.0, bottom + 14.0),
-    );
-    painter.rect_filled(bg, 6.0_f32, pal.label_bg);
-    painter.line_segment(
-        [Pos2::new(left, bottom), Pos2::new(right, bottom)],
-        Stroke::new(2.0_f32, pal.ink),
-    );
-    painter.line_segment(
-        [Pos2::new(left, bottom - 4.0), Pos2::new(left, bottom + 4.0)],
-        Stroke::new(1.8_f32, pal.ink),
-    );
-    painter.line_segment(
-        [Pos2::new(right, bottom - 4.0), Pos2::new(right, bottom + 4.0)],
-        Stroke::new(1.8_f32, pal.ink),
-    );
-
     let unit_lbl = if bar_m >= 1.0 {
         format!("{bar_m:.0} m")
     } else {
@@ -753,13 +721,40 @@ pub fn draw_scale_bar(
     } else {
         unit_lbl
     };
-    painter.text(
-        Pos2::new((left + right) * 0.5, bottom - 6.0),
-        Align2::CENTER_BOTTOM,
-        info,
-        FontId::monospace(10.0),
-        pal.ink_muted,
+    let galley = painter.layout_no_wrap(info, FontId::monospace(10.0), pal.ink_muted);
+    let inner_w = bar_px.max(galley.size().x);
+    let bg_right = rect.right() - 10.0;
+    let bg_bottom = rect.bottom() - 10.0;
+    let bg = Rect::from_min_max(
+        Pos2::new((bg_right - inner_w - 18.0).max(rect.left() + 8.0), bg_bottom - 34.0),
+        Pos2::new(bg_right, bg_bottom),
     );
+    painter.rect(
+        bg,
+        5.0_f32,
+        pal.label_bg,
+        Stroke::new(1.0_f32, pal.grid_major),
+        egui::StrokeKind::Inside,
+    );
+
+    let bar_y = bg.bottom() - 8.0;
+    let bar_left = bg.center().x - bar_px * 0.5;
+    let bar_right = bg.center().x + bar_px * 0.5;
+    painter.line_segment(
+        [Pos2::new(bar_left, bar_y), Pos2::new(bar_right, bar_y)],
+        Stroke::new(1.8_f32, pal.ink),
+    );
+    painter.line_segment(
+        [Pos2::new(bar_left, bar_y - 3.5), Pos2::new(bar_left, bar_y + 3.5)],
+        Stroke::new(1.6_f32, pal.ink),
+    );
+    painter.line_segment(
+        [Pos2::new(bar_right, bar_y - 3.5), Pos2::new(bar_right, bar_y + 3.5)],
+        Stroke::new(1.6_f32, pal.ink),
+    );
+
+    let text_pos = Pos2::new(bg.center().x - galley.size().x * 0.5, bg.top() + 5.0);
+    painter.galley(text_pos, galley, pal.ink_muted);
 }
 
 fn draw_fluid_zone(
@@ -1948,12 +1943,19 @@ pub fn draw_arrow(
 }
 
 pub fn draw_badge(painter: &Painter, pos: Pos2, text: &str, col: Color32, pal: &Palette) {
-    let font = FontId::proportional(10.5);
+    let font = FontId::monospace(10.2);
     let galley = painter.layout_no_wrap(text.to_string(), font, col);
     let size = galley.size();
-    let bg_rect = Rect::from_center_size(pos, size + EguiVec2::new(7.0, 3.5));
-    painter.rect_filled(bg_rect, 4.0_f32, pal.label_bg);
-    painter.galley(bg_rect.min + EguiVec2::new(3.5, 1.75), galley, col);
+    let bg_rect = Rect::from_center_size(pos, size + EguiVec2::new(9.0, 4.0));
+    let border = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 105);
+    painter.rect(
+        bg_rect,
+        4.0_f32,
+        pal.label_bg,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(bg_rect.min + EguiVec2::new(4.5, 2.0), galley, col);
 }
 
 /// Preview helper for an in-progress cable being routed over pulleys.

@@ -45,13 +45,9 @@ pub struct Cli {
     #[arg(long)]
     pub play: bool,
 
-    /// Studio color theme: `liquid-rust` (default), `dark`, `light`, or `blueprint`
+    /// Studio color theme: `dark` (default), `blueprint`, or `light`
     #[arg(long, value_name = "THEME")]
     pub theme: Option<String>,
-
-    /// Launch classic eframe/egui GUI instead of the Tauri LiquidRust desktop studio
-    #[arg(long, alias = "eframe")]
-    pub classic_gui: bool,
 
     /// Override downward gravitational acceleration g (m/s²)
     #[arg(short, long, value_name = "G")]
@@ -631,9 +627,9 @@ pub fn run_entry() -> Result<(), String> {
 
     let theme = match cli.theme.as_deref() {
         Some(t) => StudioTheme::from_slug(t).ok_or_else(|| {
-            format!("Unknown theme '{t}'. Expected: liquid-rust, dark, light, or blueprint")
+            format!("Unknown theme '{t}'. Expected: dark, blueprint, or light")
         })?,
-        None => StudioTheme::LiquidRust,
+        None => StudioTheme::SlateDark,
     };
 
     let launch_opts = AppLaunchOptions {
@@ -642,15 +638,11 @@ pub fn run_entry() -> Result<(), String> {
         theme,
     };
 
-    if !cli.classic_gui {
-        return crate::tauri_app::run_tauri_gui(launch_opts);
-    }
-
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("rusted-physics")
-        .with_title("Rusted Physics — 2D Physics Simulation Studio")
-        .with_inner_size([1320.0, 820.0])
-        .with_min_inner_size([880.0, 560.0]);
+        .with_title("Rusted Physics — 2D Physics & Circuit Studio")
+        .with_inner_size([1440.0, 880.0])
+        .with_min_inner_size([960.0, 600.0]);
 
     if let Ok(icon) =
         eframe::icon_data::from_png_bytes(include_bytes!("../assets/rusted-physics.png"))
@@ -775,18 +767,13 @@ mod tests {
     }
 
     #[test]
-    fn cli_supports_classic_gui_flag_and_liquid_rust_theme() {
-        let cli = Cli::try_parse_from([
-            "rusted-physics",
-            "--classic-gui",
-            "--theme",
-            "liquid-rust",
-        ])
-        .unwrap();
-        assert!(cli.classic_gui);
+    fn cli_parses_studio_theme_flag() {
+        let cli = Cli::try_parse_from(["rusted-physics", "--theme", "blueprint"]).unwrap();
         assert_eq!(
             StudioTheme::from_slug(cli.theme.as_deref().unwrap()),
-            Some(StudioTheme::LiquidRust)
+            Some(StudioTheme::Blueprint)
         );
+        assert_eq!(StudioTheme::from_slug("dark"), Some(StudioTheme::SlateDark));
+        assert_eq!(StudioTheme::from_slug("light"), Some(StudioTheme::PaperLight));
     }
 }

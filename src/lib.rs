@@ -12,8 +12,6 @@ pub mod mcp;
 pub mod model;
 pub mod physics;
 pub mod presets;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod tauri_app;
 pub mod theme;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod updater;

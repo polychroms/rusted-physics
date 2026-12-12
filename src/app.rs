@@ -29,7 +29,11 @@ use crate::physics::{
     compute_static_telemetry, default_belt_wrap_side, step_scene,
 };
 use crate::presets::{build_preset, PresetId};
-use crate::theme::{apply_studio_theme, paint_tool_icon, StudioTheme, ToolIconKind};
+use crate::theme::{
+    apply_studio_theme, chip_button, color_tag_badge, mono_badge, paint_tool_icon, section_card,
+    section_card_with_header, segmented_group, theme_tokens, toolbar_divider, StudioTheme,
+    ToolIconKind,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::updater::{
     relaunch, spawn_check, spawn_install, UpdateEvent, UpdateStatus, CURRENT_VERSION, GITHUB_REPO,
@@ -58,7 +62,7 @@ impl Default for AppLaunchOptions {
         Self {
             initial_scene: None,
             auto_play: false,
-            theme: StudioTheme::LiquidRust,
+            theme: StudioTheme::SlateDark,
         }
     }
 }
@@ -1370,20 +1374,35 @@ impl RustedPhysicsApp {
     }
 
     fn ui_top_bar(&mut self, ctx: &egui::Context) {
+        let t = theme_tokens(self.view.theme);
         egui::TopBottomPanel::top("studio_header")
+            .exact_height(42.0)
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
+                egui::Frame::NONE
+                    .fill(t.bg_panel)
                     .inner_margin(Margin::symmetric(10, 6)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // Brand badge.
+                // Crisp bottom hairline across the full top command bar.
+                let bar_rect = ui.max_rect().expand2(EguiVec2::new(10.0, 6.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5),
+                        Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, t.border_subtle),
+                );
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Brand mark & version.
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if let Some(tex) = &self.logo_tex {
                             if ui
                                 .add(
-                                    egui::Image::new((tex.id(), EguiVec2::new(24.0, 24.0)))
+                                    egui::Image::new((tex.id(), EguiVec2::new(22.0, 22.0)))
                                         .corner_radius(5.0)
                                         .sense(Sense::click()),
                                 )
@@ -1395,44 +1414,54 @@ impl RustedPhysicsApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Rusted Physics").strong().size(14.0),
+                                    RichText::new("Rusted Physics")
+                                        .strong()
+                                        .size(13.5)
+                                        .color(t.text_primary),
                                 )
                                 .frame(false),
                             )
                             .on_hover_text(format!(
-                                "Rusted Physics v{CURRENT_VERSION} — Click for About & GitHub Updater"
+                                "Rusted Physics v{CURRENT_VERSION} — About & GitHub Updater"
                             ))
                             .clicked()
                         {
                             self.show_about = true;
                         }
-                        ui.label(
-                            RichText::new(format!("v{CURRENT_VERSION}"))
-                                .monospace()
-                                .size(10.5)
-                                .weak(),
-                        );
+                        mono_badge(ui, self.view.theme, &format!("v{CURRENT_VERSION}"));
                     });
 
-                    ui.separator();
+                    toolbar_divider(ui, self.view.theme);
 
-                    // Workspace tab switcher (Physics Studio | Circuit Lab).
-                    ui.selectable_value(
-                        &mut self.workspace_tab,
-                        WorkspaceTab::Physics,
-                        "⚙ Physics Studio",
-                    );
-                    ui.selectable_value(
-                        &mut self.workspace_tab,
-                        WorkspaceTab::CircuitLab,
-                        "⚡ Circuit Lab",
-                    );
+                    // Segmented workspace switcher (Physics | Circuit Lab).
+                    segmented_group(ui, self.view.theme, |ui| {
+                        if chip_button(
+                            ui,
+                            self.view.theme,
+                            self.workspace_tab == WorkspaceTab::Physics,
+                            "Physics",
+                        )
+                        .clicked()
+                        {
+                            self.workspace_tab = WorkspaceTab::Physics;
+                        }
+                        if chip_button(
+                            ui,
+                            self.view.theme,
+                            self.workspace_tab == WorkspaceTab::CircuitLab,
+                            "Circuit Lab",
+                        )
+                        .clicked()
+                        {
+                            self.workspace_tab = WorkspaceTab::CircuitLab;
+                        }
+                    });
 
-                    ui.separator();
+                    toolbar_divider(ui, self.view.theme);
 
-                    // Preset selector (all 15 presets with summary tooltips).
+                    // Preset selector.
                     egui::ComboBox::from_id_salt("preset_combo")
-                        .width(225.0)
+                        .width(196.0)
                         .selected_text(&self.scene.name)
                         .show_ui(ui, |ui| {
                             for &preset in PresetId::ALL {
@@ -1452,19 +1481,19 @@ impl RustedPhysicsApp {
                             }
                         });
 
-                    ui.separator();
+                    toolbar_divider(ui, self.view.theme);
 
-                    // Transport pod.
-                    let play_fill = if self.running {
-                        Color32::from_rgb(217, 119, 6)
-                    } else {
-                        Color32::from_rgb(22, 163, 74)
-                    };
+                    // Transport controls.
+                    let play_fill = if self.running { t.warning } else { t.success };
                     let play_txt = if self.running { "⏸ Pause" } else { "▶ Play" };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(play_txt).color(Color32::WHITE).strong())
-                                .fill(play_fill),
+                            egui::Button::new(
+                                RichText::new(play_txt).color(Color32::WHITE).strong().size(11.8),
+                            )
+                            .fill(play_fill)
+                            .stroke(Stroke::NONE)
+                            .min_size(EguiVec2::new(66.0, 24.0)),
                         )
                         .on_hover_text("Start / Pause simulation (Space)")
                         .clicked()
@@ -1475,7 +1504,7 @@ impl RustedPhysicsApp {
                         self.running = !self.running;
                     }
                     if ui
-                        .button("⏭ Step")
+                        .button("Step")
                         .on_hover_text("Advance 1/60 s (.)")
                         .clicked()
                     {
@@ -1486,7 +1515,7 @@ impl RustedPhysicsApp {
                         step_scene(&mut self.scene, &mut self.telemetry, 1.0 / 60.0);
                     }
                     if ui
-                        .button("⏮ Reset")
+                        .button("Reset")
                         .on_hover_text("Restore initial drawn state (Ctrl+R)")
                         .clicked()
                     {
@@ -1494,169 +1523,49 @@ impl RustedPhysicsApp {
                     }
 
                     egui::ComboBox::from_id_salt("speed_combo")
-                        .width(56.0)
+                        .width(50.0)
                         .selected_text(format!("{}x", self.time_scale))
                         .show_ui(ui, |ui| {
                             for &spd in &[0.1, 0.25, 0.5, 1.0, 2.0, 4.0] {
                                 ui.selectable_value(&mut self.time_scale, spd, format!("{spd}x"));
                             }
                         });
-                    ui.monospace(format!("t={:.2}s", self.telemetry.sim_time));
+                    mono_badge(ui, self.view.theme, &format!("t = {:.2} s", self.telemetry.sim_time));
 
-                    ui.separator();
+                    // Right-aligned utilities (single row, flush right).
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
 
-                    // File & Export actions.
-                    if ui
-                        .button("New")
-                        .on_hover_text("Clear to blank canvas with ground")
-                        .clicked()
-                    {
-                        self.load_scene(build_preset(PresetId::BlankCanvas));
-                    }
-                    if ui
-                        .button("Open")
-                        .on_hover_text("Open saved preset (.rphys / .json) (Ctrl+O)")
-                        .clicked()
-                    {
-                        self.load_dialog();
-                    }
-                    if ui
-                        .button("Save")
-                        .on_hover_text("Save current scene as a .rphys preset (Ctrl+S)")
-                        .clicked()
-                    {
-                        self.save_dialog();
-                    }
-                    if ui
-                        .button("SVG")
-                        .on_hover_text("Export textbook vector diagram (.svg)")
-                        .clicked()
-                    {
-                        self.export_svg_dialog();
-                    }
-                    if ui
-                        .button("CSV")
-                        .on_hover_text("Export recorded telemetry spreadsheet (.csv)")
-                        .clicked()
-                    {
-                        self.export_csv_dialog();
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
-                        .on_hover_text("Undo (Ctrl+Z)")
-                        .clicked()
-                    {
-                        self.undo();
-                    }
-                    if ui
-                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
-                        .on_hover_text("Redo (Ctrl+Y)")
-                        .clicked()
-                    {
-                        self.redo();
-                    }
-
-                    if ui
-                        .button(self.view.theme.label())
-                        .on_hover_text("Cycle studio color theme (Liquid Rust / Slate Dark / Blueprint / Paper Light)")
-                        .clicked()
-                    {
-                        self.view.theme = self.view.theme.next();
-                    }
-
-                    if ui
-                        .button("?")
-                        .on_hover_text("Keyboard shortcuts & mouse reference (F1 / ?)")
-                        .clicked()
-                    {
-                        self.show_shortcuts = !self.show_shortcuts;
-                    }
-
-                    // Auto-updater pill (desktop).
-                    #[cfg(not(target_arch = "wasm32"))]
-                    match &self.update_status {
-                        UpdateStatus::Available(rel) => {
-                            let btn = egui::Button::new(
-                                RichText::new(format!("⬇ Update {}", rel.tag_name))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(234, 88, 12));
-                            if ui.add(btn).clicked() {
-                                self.show_about = true;
-                            }
-                        }
-                        UpdateStatus::Downloading { .. } => {
-                            if ui.button("⬇ Updating...").clicked() {
-                                self.show_about = true;
-                            }
-                        }
-                        UpdateStatus::ReadyToRestart { version, .. } => {
-                            let btn = egui::Button::new(
-                                RichText::new(format!("↻ Restart v{version}"))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(22, 163, 74));
-                            if ui.add(btn).clicked() {
-                                self.show_about = true;
-                            }
-                        }
-                        _ => {
-                            if ui
-                                .button("↻")
-                                .on_hover_text("Check GitHub for Rusted Physics updates")
-                                .clicked()
-                            {
-                                self.show_about = true;
-                                if !matches!(self.update_status, UpdateStatus::Checking) {
-                                    self.update_status = UpdateStatus::Checking;
-                                    self.update_rx = Some(spawn_check());
-                                }
-                            }
-                        }
-                    }
-
-                    // Auto-updater pill (Android APK on tablets).
-                    #[cfg(target_arch = "wasm32")]
-                    if self.has_android_updater {
-                        let st = self
-                            .android_update
-                            .as_ref()
-                            .map(|u| u.state.as_str())
-                            .unwrap_or("idle");
-                        match st {
-                            "available" => {
-                                let tag = self
-                                    .android_update
-                                    .as_ref()
-                                    .map(|u| u.tag_name.as_str())
-                                    .unwrap_or("new");
+                        // Auto-updater indicator (desktop).
+                        #[cfg(not(target_arch = "wasm32"))]
+                        match &self.update_status {
+                            UpdateStatus::Available(rel) => {
                                 let btn = egui::Button::new(
-                                    RichText::new(format!("⬇ Update {tag}"))
+                                    RichText::new(format!("Update {}", rel.tag_name))
                                         .color(Color32::WHITE)
-                                        .strong(),
+                                        .strong()
+                                        .size(11.0),
                                 )
-                                .fill(Color32::from_rgb(234, 88, 12));
+                                .fill(t.warning)
+                                .stroke(Stroke::NONE);
                                 if ui.add(btn).clicked() {
                                     self.show_about = true;
                                 }
                             }
-                            "downloading" => {
-                                if ui.button("⬇ Updating...").clicked() {
+                            UpdateStatus::Downloading { .. } => {
+                                if ui.button("Updating…").clicked() {
                                     self.show_about = true;
                                 }
                             }
-                            "ready" | "need_permission" => {
+                            UpdateStatus::ReadyToRestart { version, .. } => {
                                 let btn = egui::Button::new(
-                                    RichText::new("⬇ Install Update")
+                                    RichText::new(format!("Restart v{version}"))
                                         .color(Color32::WHITE)
-                                        .strong(),
+                                        .strong()
+                                        .size(11.0),
                                 )
-                                .fill(Color32::from_rgb(22, 163, 74));
+                                .fill(t.success)
+                                .stroke(Stroke::NONE);
                                 if ui.add(btn).clicked() {
                                     self.show_about = true;
                                 }
@@ -1664,166 +1573,422 @@ impl RustedPhysicsApp {
                             _ => {
                                 if ui
                                     .button("↻")
-                                    .on_hover_text("Check GitHub for Rusted Physics APK updates")
+                                    .on_hover_text("Check GitHub for Rusted Physics updates")
                                     .clicked()
                                 {
                                     self.show_about = true;
-                                    crate::web::android_check_updates();
+                                    if !matches!(self.update_status, UpdateStatus::Checking) {
+                                        self.update_status = UpdateStatus::Checking;
+                                        self.update_rx = Some(spawn_check());
+                                    }
                                 }
                             }
                         }
-                    }
-                });
-            });
-    }
 
-    fn ui_tool_dock(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("tool_dock")
-            .resizable(false)
-            .exact_width(64.0)
-            .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(Margin::symmetric(6, 8)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        let is_dark = self.view.theme.is_dark();
-
-                        for &(tool, label, key, icon) in Tool::ALL {
-                            if matches!(tool, Tool::Box | Tool::Spring) {
-                                ui.separator();
-                            }
-                            let active = self.tool == tool;
-                            let size = EguiVec2::new(50.0, 42.0);
-                            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                            let hovered = resp.hovered();
-
-                            let bg = if active {
-                                Color32::from_rgb(37, 99, 235)
-                            } else if hovered {
-                                ui.visuals().widgets.hovered.bg_fill
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let stroke = if active {
-                                Stroke::new(1.4_f32, Color32::from_rgb(147, 197, 253))
-                            } else if hovered {
-                                Stroke::new(1.0_f32, ui.visuals().widgets.hovered.bg_stroke.color)
-                            } else {
-                                Stroke::NONE
-                            };
-                            ui.painter().rect(
-                                rect,
-                                CornerRadius::same(7),
-                                bg,
-                                stroke,
-                                egui::StrokeKind::Inside,
-                            );
-
-                            let icon_col = if active {
-                                Color32::WHITE
-                            } else if is_dark {
-                                Color32::from_rgb(214, 226, 242)
-                            } else {
-                                Color32::from_rgb(36, 48, 66)
-                            };
-                            let icon_rect = Rect::from_center_size(
-                                Pos2::new(rect.center().x, rect.top() + 14.0),
-                                EguiVec2::new(22.0, 22.0),
-                            );
-                            paint_tool_icon(ui.painter(), icon_rect, icon, icon_col);
-
-                            ui.painter().text(
-                                Pos2::new(rect.center().x, rect.bottom() - 7.0),
-                                egui::Align2::CENTER_CENTER,
-                                label,
-                                FontId::proportional(9.5),
-                                icon_col,
-                            );
-
-                            if resp
-                                .on_hover_text(format!("{label} ({key})\n{}", tool.hint()))
-                                .clicked()
-                            {
-                                self.tool = tool;
-                                self.drag = DragState::None;
+                        // Auto-updater pill (Android APK on tablets).
+                        #[cfg(target_arch = "wasm32")]
+                        if self.has_android_updater {
+                            let st = self
+                                .android_update
+                                .as_ref()
+                                .map(|u| u.state.as_str())
+                                .unwrap_or("idle");
+                            match st {
+                                "available" => {
+                                    let tag = self
+                                        .android_update
+                                        .as_ref()
+                                        .map(|u| u.tag_name.as_str())
+                                        .unwrap_or("new");
+                                    let btn = egui::Button::new(
+                                        RichText::new(format!("Update {tag}"))
+                                            .color(Color32::WHITE)
+                                            .strong()
+                                            .size(11.0),
+                                    )
+                                    .fill(t.warning)
+                                    .stroke(Stroke::NONE);
+                                    if ui.add(btn).clicked() {
+                                        self.show_about = true;
+                                    }
+                                }
+                                "downloading" => {
+                                    if ui.button("Updating…").clicked() {
+                                        self.show_about = true;
+                                    }
+                                }
+                                "ready" | "need_permission" => {
+                                    let btn = egui::Button::new(
+                                        RichText::new("Install Update")
+                                            .color(Color32::WHITE)
+                                            .strong()
+                                            .size(11.0),
+                                    )
+                                    .fill(t.success)
+                                    .stroke(Stroke::NONE);
+                                    if ui.add(btn).clicked() {
+                                        self.show_about = true;
+                                    }
+                                }
+                                _ => {
+                                    if ui
+                                        .button("↻")
+                                        .on_hover_text("Check GitHub for Rusted Physics APK updates")
+                                        .clicked()
+                                    {
+                                        self.show_about = true;
+                                        crate::web::android_check_updates();
+                                    }
+                                }
                             }
                         }
+
+                        if ui
+                            .button("?")
+                            .on_hover_text("Keyboard shortcuts & mouse reference (F1)")
+                            .clicked()
+                        {
+                            self.show_shortcuts = !self.show_shortcuts;
+                        }
+
+                        // Direct theme menu selector.
+                        ui.menu_button(format!("{} ▾", self.view.theme.label()), |ui| {
+                            ui.set_min_width(132.0);
+                            for &th in StudioTheme::ALL {
+                                if ui
+                                    .selectable_label(self.view.theme == th, th.label())
+                                    .clicked()
+                                {
+                                    self.view.theme = th;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+
+                        toolbar_divider(ui, self.view.theme);
+
+                        if ui
+                            .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↷"))
+                            .on_hover_text("Redo (Ctrl+Y)")
+                            .clicked()
+                        {
+                            self.redo();
+                        }
+                        if ui
+                            .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶"))
+                            .on_hover_text("Undo (Ctrl+Z)")
+                            .clicked()
+                        {
+                            self.undo();
+                        }
+
+                        // Compact File & Export dropdown keeps top bar uncluttered.
+                        ui.menu_button("File ▾", |ui| {
+                            ui.set_min_width(178.0);
+                            if ui.button("New Blank Scene").clicked() {
+                                self.load_scene(build_preset(PresetId::BlankCanvas));
+                                ui.close_menu();
+                            }
+                            if ui.button("Open Preset…   Ctrl+O").clicked() {
+                                self.load_dialog();
+                                ui.close_menu();
+                            }
+                            if ui.button("Save Scene…    Ctrl+S").clicked() {
+                                self.save_dialog();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Export Textbook SVG…").clicked() {
+                                self.export_svg_dialog();
+                                ui.close_menu();
+                            }
+                            if ui.button("Export Telemetry CSV…").clicked() {
+                                self.export_csv_dialog();
+                                ui.close_menu();
+                            }
+                        });
                     });
                 });
             });
     }
 
-    fn ui_status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status_bar")
+    fn ui_tool_dock(&mut self, ctx: &egui::Context) {
+        let t = theme_tokens(self.view.theme);
+        egui::SidePanel::left("tool_dock")
+            .resizable(false)
+            .exact_width(64.0)
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
+                egui::Frame::NONE
+                    .fill(t.bg_panel)
+                    .inner_margin(Margin::symmetric(5, 6)),
+            )
+            .show(ctx, |ui| {
+                // Crisp right edge hairline.
+                let panel_rect = ui.max_rect().expand2(EguiVec2::new(5.0, 6.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(panel_rect.right() - 0.5, panel_rect.top()),
+                        Pos2::new(panel_rect.right() - 0.5, panel_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, t.border_subtle),
+                );
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.5;
+
+                            for &(tool, label, key, icon) in Tool::ALL {
+                                if matches!(tool, Tool::Box | Tool::Spring) {
+                                    ui.add_space(2.0);
+                                    let sep = ui.allocate_space(EguiVec2::new(38.0, 1.0)).1;
+                                    ui.painter().line_segment(
+                                        [sep.left_center(), sep.right_center()],
+                                        Stroke::new(1.0_f32, t.border_subtle),
+                                    );
+                                    ui.add_space(2.0);
+                                }
+                                let active = self.tool == tool;
+                                let size = EguiVec2::new(52.0, 35.0);
+                                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                                let hovered = resp.hovered();
+
+                                let bg = if active {
+                                    t.accent_soft
+                                } else if hovered {
+                                    t.bg_ctrl_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let stroke = if active {
+                                    Stroke::new(1.0_f32, t.accent_stroke)
+                                } else if hovered {
+                                    Stroke::new(1.0_f32, t.border_subtle)
+                                } else {
+                                    Stroke::NONE
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(5),
+                                    bg,
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                // Left 3px workstation indicator bar on active tool.
+                                if active {
+                                    let indicator = Rect::from_min_max(
+                                        Pos2::new(rect.left() + 1.5, rect.top() + 5.0),
+                                        Pos2::new(rect.left() + 4.0, rect.bottom() - 5.0),
+                                    );
+                                    ui.painter().rect_filled(indicator, 1.5, t.accent);
+                                }
+
+                                let icon_col = if active {
+                                    t.accent_text
+                                } else if hovered {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                };
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x + if active { 1.0 } else { 0.0 }, rect.top() + 12.5),
+                                    EguiVec2::new(19.0, 19.0),
+                                );
+                                paint_tool_icon(ui.painter(), icon_rect, icon, icon_col);
+
+                                ui.painter().text(
+                                    Pos2::new(rect.center().x + if active { 1.0 } else { 0.0 }, rect.bottom() - 6.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    label,
+                                    FontId::proportional(9.2),
+                                    icon_col,
+                                );
+
+                                if resp
+                                    .on_hover_text(format!("{label} ({key})\n{}", tool.hint()))
+                                    .clicked()
+                                {
+                                    self.tool = tool;
+                                    self.drag = DragState::None;
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn ui_status_bar(&mut self, ctx: &egui::Context) {
+        let t = theme_tokens(self.view.theme);
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(26.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.bg_panel)
                     .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
+                // Crisp top hairline across status bar.
+                let bar_rect = ui.max_rect().expand2(EguiVec2::new(10.0, 4.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(bar_rect.left(), bar_rect.top() + 0.5),
+                        Pos2::new(bar_rect.right(), bar_rect.top() + 0.5),
+                    ],
+                    Stroke::new(1.0_f32, t.border_subtle),
+                );
+
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
                     if let Some((msg, _)) = &self.status_msg {
-                        ui.colored_label(Color32::from_rgb(245, 158, 11), msg);
-                        ui.separator();
+                        ui.label(
+                            RichText::new(msg)
+                                .size(11.0)
+                                .strong()
+                                .color(t.warning),
+                        );
+                        toolbar_divider(ui, self.view.theme);
                     }
-                    ui.label(RichText::new(self.tool.hint()).size(11.5));
+                    let tool_name = Tool::ALL
+                        .iter()
+                        .find(|x| x.0 == self.tool)
+                        .map(|x| x.1)
+                        .unwrap_or("Tool");
+                    egui::Frame::NONE
+                        .fill(t.accent_soft)
+                        .stroke(Stroke::new(1.0_f32, t.accent_stroke))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(tool_name)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(t.accent_text),
+                            );
+                        });
+                    ui.label(RichText::new(self.tool.hint()).size(11.0).color(t.text_muted));
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let e_tot = self.telemetry.total_energy();
                         let drift = self
                             .telemetry
                             .initial_total_energy
                             .map(|e0| e_tot - e0)
                             .unwrap_or(0.0);
-                        ui.monospace(format!(
-                            "Ek={:.1}J  Ep={:.1}J  Eel={:.1}J  Etot={:.1}J (ΔE={:+.2}J)",
-                            self.telemetry.total_ek,
-                            self.telemetry.total_ep_grav,
-                            self.telemetry.total_ep_elastic,
-                            e_tot,
-                            drift
-                        ));
+                        ui.label(
+                            RichText::new(format!("ΔE {:+.2}J", drift))
+                                .monospace()
+                                .size(10.8)
+                                .color(if drift.abs() > 1.0 { t.warning } else { t.text_muted }),
+                        );
+                        ui.label(
+                            RichText::new(format!("Etot {:.1}J", e_tot))
+                                .monospace()
+                                .size(10.8)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("Eel {:.1}J", self.telemetry.total_ep_elastic))
+                                .monospace()
+                                .size(10.8)
+                                .color(t.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!("Ep {:.1}J", self.telemetry.total_ep_grav))
+                                .monospace()
+                                .size(10.8)
+                                .color(t.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!("Ek {:.1}J", self.telemetry.total_ek))
+                                .monospace()
+                                .size(10.8)
+                                .color(t.text_secondary),
+                        );
                     });
                 });
             });
     }
 
     fn ui_right_panel(&mut self, ctx: &egui::Context) {
+        let t = theme_tokens(self.view.theme);
         egui::SidePanel::right("studio_right")
             .resizable(true)
-            .default_width(305.0)
-            .min_width(250.0)
+            .default_width(316.0)
+            .min_width(270.0)
+            .max_width(440.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.bg_panel)
+                    .inner_margin(Margin::symmetric(10, 8)),
+            )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.right_tab, RightTab::Inspector, "Inspector");
-                    ui.selectable_value(
-                        &mut self.right_tab,
-                        RightTab::Outliner,
-                        format!(
-                            "Outliner ({})",
-                            self.scene.bodies.len()
-                                + self.scene.springs.len()
-                                + self.scene.cables.len()
-                                + self.scene.belts.len()
-                                + self.scene.belt_connectors.len()
-                                + self.scene.rods.len()
-                                + self.scene.pins.len()
-                                + self.scene.forces.len()
-                                + self.scene.fluids.len()
-                                + self.scene.circuits.len()
-                                + self.scene.electric_devices.len()
-                        ),
-                    );
-                    ui.selectable_value(&mut self.right_tab, RightTab::Formulas, "Formulas");
-                });
-                ui.separator();
+                // Crisp left edge hairline.
+                let panel_rect = ui.max_rect().expand2(EguiVec2::new(10.0, 8.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(panel_rect.left() + 0.5, panel_rect.top()),
+                        Pos2::new(panel_rect.left() + 0.5, panel_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, t.border_subtle),
+                );
 
-                egui::ScrollArea::vertical().show(ui, |ui| match self.right_tab {
-                    RightTab::Inspector => self.ui_inspector_tab(ui),
-                    RightTab::Outliner => self.ui_outliner_tab(ui),
-                    RightTab::Formulas => self.ui_formulas_tab(ui),
+                let obj_count = self.scene.bodies.len()
+                    + self.scene.springs.len()
+                    + self.scene.cables.len()
+                    + self.scene.belts.len()
+                    + self.scene.belt_connectors.len()
+                    + self.scene.rods.len()
+                    + self.scene.pins.len()
+                    + self.scene.forces.len()
+                    + self.scene.fluids.len()
+                    + self.scene.circuits.len()
+                    + self.scene.electric_devices.len();
+
+                // Full-width recessed segmented tab bar.
+                let avail_w = ui.available_width();
+                let seg_w = ((avail_w - 10.0) / 3.0).max(74.0);
+                segmented_group(ui, self.view.theme, |ui| {
+                    for (tab, label) in [
+                        (RightTab::Inspector, "Inspector".to_string()),
+                        (RightTab::Outliner, format!("Outliner ({obj_count})")),
+                        (RightTab::Formulas, "Formulas".to_string()),
+                    ] {
+                        let active = self.right_tab == tab;
+                        let fill = if active { t.accent_soft } else { Color32::TRANSPARENT };
+                        let stroke = if active {
+                            Stroke::new(1.0_f32, t.accent_stroke)
+                        } else {
+                            Stroke::NONE
+                        };
+                        let col = if active { t.accent_text } else { t.text_secondary };
+                        if ui
+                            .add_sized(
+                                [seg_w, 24.0],
+                                egui::Button::new(RichText::new(label).size(11.3).color(col))
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            self.right_tab = tab;
+                        }
+                    }
                 });
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.right_tab {
+                        RightTab::Inspector => self.ui_inspector_tab(ui),
+                        RightTab::Outliner => self.ui_outliner_tab(ui),
+                        RightTab::Formulas => self.ui_formulas_tab(ui),
+                    });
             });
     }
 
@@ -2549,6 +2714,8 @@ impl RustedPhysicsApp {
             return;
         };
 
+        let theme = self.view.theme;
+        let t = theme_tokens(theme);
         let mut edited = false;
         let mut want_delete = false;
         let mut want_duplicate = false;
@@ -2565,75 +2732,98 @@ impl RustedPhysicsApp {
                     let prev_rho = b.density();
                     let mut shape_resized = false;
 
-                    ui.horizontal(|ui| {
-                        ui.heading(format!("Body: {}", b.label));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    section_card_with_header(
+                        ui,
+                        theme,
+                        "BODY IDENTITY",
+                        |ui| {
                             if ui
-                                .small_button("⧉ Copy")
+                                .small_button("Duplicate")
                                 .on_hover_text("Duplicate body (Ctrl+D)")
                                 .clicked()
                             {
                                 want_duplicate = true;
                             }
-                        });
-                    });
-                    ui.separator();
-                    edited |= ui.text_edit_singleline(&mut b.label).changed();
-
-                    ui.horizontal_wrapped(|ui| {
-                        edited |= ui.checkbox(&mut b.is_static, "Fixed").changed();
-                        if !b.is_static {
-                            edited |= ui.checkbox(&mut b.lock_rotation, "Lock Rot").changed();
+                        },
+                        |ui| {
                             edited |= ui
-                                .checkbox(&mut b.lock_density, "Keep ρ")
-                                .on_hover_text("Automatically scale mass to keep density constant when resizing shape")
+                                .add(
+                                    egui::TextEdit::singleline(&mut b.label)
+                                        .desired_width(ui.available_width()),
+                                )
                                 .changed();
-                        }
-                        edited |= ui.checkbox(&mut b.collidable, "Collide").changed();
-                    });
-
-                    // 1-Click Material Presets (surface friction, restitution & tint).
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Material:").weak());
-                        for &mat in MaterialPreset::ALL {
-                            let (ms, mk, e, _) = mat.params();
-                            if ui
-                                .small_button(mat.name())
-                                .on_hover_text(format!("Surface: μs={ms:.2}, μk={mk:.2}, e={e:.2}"))
-                                .clicked()
-                            {
-                                b.apply_material(mat);
-                                edited = true;
-                            }
-                        }
-                    });
-
-                    if !b.is_static {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Density ρ:").weak());
-                            for (name, rho) in [
-                                ("Cork", 0.6),
-                                ("Wood", 1.25),
-                                ("Ice", 2.30),
-                                ("Water", 2.50),
-                                ("Brick", 4.50),
-                                ("Steel", 7.80),
-                            ] {
-                                if ui
-                                    .small_button(name)
-                                    .on_hover_text(format!("Set ρ = {rho:.2} kg/m² (mass = ρ × area)"))
-                                    .clicked()
-                                {
-                                    b.set_density(rho);
-                                    edited = true;
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                edited |= ui.checkbox(&mut b.is_static, "Fixed").changed();
+                                if !b.is_static {
+                                    edited |= ui.checkbox(&mut b.lock_rotation, "Lock Rot").changed();
+                                    edited |= ui
+                                        .checkbox(&mut b.lock_density, "Keep ρ")
+                                        .on_hover_text(
+                                            "Automatically scale mass to keep density constant when resizing shape",
+                                        )
+                                        .changed();
                                 }
+                                edited |= ui.checkbox(&mut b.collidable, "Collide").changed();
+                            });
+
+                            ui.add_space(4.0);
+                            // 1-Click Material Presets (surface friction, restitution & tint).
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
+                                ui.label(RichText::new("Material").size(10.8).color(t.text_muted));
+                                for &mat in MaterialPreset::ALL {
+                                    let (ms, mk, e, _) = mat.params();
+                                    let active = (b.mu_s - ms).abs() < 0.02
+                                        && (b.mu_k - mk).abs() < 0.02
+                                        && (b.restitution - e).abs() < 0.02;
+                                    if chip_button(ui, theme, active, mat.name())
+                                        .on_hover_text(format!(
+                                            "Surface: μs={ms:.2}, μk={mk:.2}, e={e:.2}"
+                                        ))
+                                        .clicked()
+                                    {
+                                        b.apply_material(mat);
+                                        edited = true;
+                                    }
+                                }
+                            });
+
+                            if !b.is_static {
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
+                                    ui.label(RichText::new("Density").size(10.8).color(t.text_muted));
+                                    let cur_rho = b.density();
+                                    for (name, rho) in [
+                                        ("Cork", 0.6),
+                                        ("Wood", 1.25),
+                                        ("Ice", 2.30),
+                                        ("Water", 2.50),
+                                        ("Brick", 4.50),
+                                        ("Steel", 7.80),
+                                    ] {
+                                        let active = (cur_rho - rho).abs() < 0.05;
+                                        if chip_button(ui, theme, active, name)
+                                            .on_hover_text(format!(
+                                                "Set ρ = {rho:.2} kg/m² (mass = ρ × area)"
+                                            ))
+                                            .clicked()
+                                        {
+                                            b.set_density(rho);
+                                            edited = true;
+                                        }
+                                    }
+                                });
                             }
-                        });
-                    }
+                        },
+                    );
+                    ui.add_space(8.0);
 
                     egui::Grid::new("body_props")
                         .num_columns(2)
-                        .striped(true)
+                        .spacing([10.0, 5.0])
+                        .min_col_width(114.0)
                         .show(ui, |ui| {
                             if !b.is_static {
                                 ui.label("Mass m (kg)");
@@ -3102,96 +3292,131 @@ impl RustedPhysicsApp {
                     });
 
                     if let Some(bt) = self.telemetry.bodies.get(&id) {
-                        ui.separator();
-                        ui.strong("Live Forces & Kinematics");
+                        ui.add_space(8.0);
                         let speed = b.vel.length();
-                        egui::Grid::new("body_tel")
-                            .num_columns(2)
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.label("|v|");
-                                ui.monospace(format!("{speed:.3} m/s"));
-                                ui.end_row();
-                                ui.label("|a|");
-                                ui.monospace(format!("{:.3} m/s²", bt.accel.length()));
-                                ui.end_row();
-                                ui.label("G (Weight)");
-                                ui.monospace(format!("{:.2} N", bt.gravity.length()));
-                                ui.end_row();
-                                if let Some(wd) = weight_decomp {
-                                    let alpha_deg = wd.alpha_rad.to_degrees();
-                                    ui.label(format!("Gt (sin {alpha_deg:.1}°)"));
-                                    ui.monospace(format!("{:.2} N", wd.tangential.length()));
+                        section_card(ui, theme, "LIVE FORCES & KINEMATICS", |ui| {
+                            egui::Grid::new("body_tel")
+                                .num_columns(2)
+                                .spacing([10.0, 4.0])
+                                .min_col_width(114.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("|v|").color(t.text_secondary));
+                                    ui.monospace(format!("{speed:.3} m/s"));
                                     ui.end_row();
-                                    ui.label(format!("Gn (cos {alpha_deg:.1}°)"));
-                                    ui.monospace(format!("{:.2} N", wd.normal.length()));
+                                    ui.label(RichText::new("|a|").color(t.text_secondary));
+                                    ui.monospace(format!("{:.3} m/s²", bt.accel.length()));
                                     ui.end_row();
-                                } else if !b.is_static && bt.gravity.length() > 1e-4 {
-                                    ui.label("Gt / Gn (α = 0°)");
-                                    ui.monospace(format!("0.00 / {:.2} N", bt.gravity.length()));
+                                    ui.label(RichText::new("G (Weight)").color(t.text_secondary));
+                                    ui.monospace(format!("{:.2} N", bt.gravity.length()));
                                     ui.end_row();
-                                }
-                                ui.label("N (Normal)");
-                                ui.monospace(format!("{:.2} N", bt.normal.length()));
-                                ui.end_row();
-                                ui.label("Ff (Friction)");
-                                ui.monospace(format!("{:.2} N", bt.friction.length()));
-                                ui.end_row();
-                                ui.label("T (Tension)");
-                                ui.monospace(format!("{:.2} N", bt.tension.length()));
-                                ui.end_row();
-                                ui.label("Fe (Spring)");
-                                ui.monospace(format!("{:.2} N", bt.elastic.length()));
-                                ui.end_row();
-                                if bt.buoyancy.length() > 1e-3 {
-                                    ui.label("FA (Buoyancy)");
-                                    ui.monospace(format!("{:.2} N", bt.buoyancy.length()));
+                                    if let Some(wd) = weight_decomp {
+                                        let alpha_deg = wd.alpha_rad.to_degrees();
+                                        ui.label(
+                                            RichText::new(format!("Gt (sin {alpha_deg:.1}°)"))
+                                                .color(t.text_secondary),
+                                        );
+                                        ui.monospace(format!("{:.2} N", wd.tangential.length()));
+                                        ui.end_row();
+                                        ui.label(
+                                            RichText::new(format!("Gn (cos {alpha_deg:.1}°)"))
+                                                .color(t.text_secondary),
+                                        );
+                                        ui.monospace(format!("{:.2} N", wd.normal.length()));
+                                        ui.end_row();
+                                    } else if !b.is_static && bt.gravity.length() > 1e-4 {
+                                        ui.label(
+                                            RichText::new("Gt / Gn (α = 0°)")
+                                                .color(t.text_secondary),
+                                        );
+                                        ui.monospace(format!(
+                                            "0.00 / {:.2} N",
+                                            bt.gravity.length()
+                                        ));
+                                        ui.end_row();
+                                    }
+                                    ui.label(RichText::new("N (Normal)").color(t.text_secondary));
+                                    ui.monospace(format!("{:.2} N", bt.normal.length()));
                                     ui.end_row();
-                                }
-                                ui.label("F (Applied)");
-                                ui.monospace(format!("{:.2} N", bt.applied.length()));
-                                ui.end_row();
-                                ui.label("F_net");
-                                ui.monospace(format!("{:.2} N", bt.net.length()));
-                                ui.end_row();
-                                ui.label("Ek / Ep");
-                                ui.monospace(format!(
-                                    "{:.2} / {:.2} J",
-                                    bt.kinetic_energy, bt.potential_energy
-                                ));
-                                ui.end_row();
-                            });
-                        if !b.is_static {
-                            ui.checkbox(
-                                &mut self.view.decompose_gravity,
-                                "Show Weight Decomposition (Gt / Gn)",
-                            );
-                        }
-                    }
-
-                    if matches!(b.shape, Shape::Pulley { .. }) {
-                        ui.separator();
-                        ui.strong("Elevator / Pulley Drive");
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button("⚙ Add / Edit Motor")
-                                .on_hover_text("Unlock pulley rotation, attach center axle motor, and select it")
-                                .clicked()
-                            {
-                                pulley_add_motor = true;
-                            }
-                            if ui
-                                .button("➰ Connect Belt")
-                                .on_hover_text("Unlock pulley rotation, mount Belt Connector, and start a Belt circuit")
-                                .clicked()
-                            {
-                                pulley_connect_belt = true;
+                                    ui.label(RichText::new("Ff (Friction)").color(t.text_secondary));
+                                    ui.monospace(format!("{:.2} N", bt.friction.length()));
+                                    ui.end_row();
+                                    ui.label(RichText::new("T (Tension)").color(t.text_secondary));
+                                    ui.monospace(format!("{:.2} N", bt.tension.length()));
+                                    ui.end_row();
+                                    ui.label(RichText::new("Fe (Spring)").color(t.text_secondary));
+                                    ui.monospace(format!("{:.2} N", bt.elastic.length()));
+                                    ui.end_row();
+                                    if bt.buoyancy.length() > 1e-3 {
+                                        ui.label(
+                                            RichText::new("FA (Buoyancy)")
+                                                .color(t.text_secondary),
+                                        );
+                                        ui.monospace(format!("{:.2} N", bt.buoyancy.length()));
+                                        ui.end_row();
+                                    }
+                                    ui.label(RichText::new("F (Applied)").color(t.text_secondary));
+                                    ui.monospace(format!("{:.2} N", bt.applied.length()));
+                                    ui.end_row();
+                                    ui.label(RichText::new("F_net").strong());
+                                    ui.label(
+                                        RichText::new(format!("{:.2} N", bt.net.length()))
+                                            .monospace()
+                                            .strong(),
+                                    );
+                                    ui.end_row();
+                                    ui.label(RichText::new("Ek / Ep").color(t.text_secondary));
+                                    ui.monospace(format!(
+                                        "{:.2} / {:.2} J",
+                                        bt.kinetic_energy, bt.potential_energy
+                                    ));
+                                    ui.end_row();
+                                });
+                            if !b.is_static {
+                                ui.add_space(4.0);
+                                ui.checkbox(
+                                    &mut self.view.decompose_gravity,
+                                    "Show Weight Decomposition (Gt / Gn)",
+                                );
                             }
                         });
                     }
 
-                    ui.separator();
-                    if ui.button("🗑 Delete Body").clicked() {
+                    if matches!(b.shape, Shape::Pulley { .. }) {
+                        ui.add_space(8.0);
+                        section_card(ui, theme, "ELEVATOR / PULLEY DRIVE", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button("Add / Edit Motor")
+                                    .on_hover_text(
+                                        "Unlock pulley rotation, attach center axle motor, and select it",
+                                    )
+                                    .clicked()
+                                {
+                                    pulley_add_motor = true;
+                                }
+                                if ui
+                                    .button("Connect Belt")
+                                    .on_hover_text(
+                                        "Unlock pulley rotation, mount Belt Connector, and start a Belt circuit",
+                                    )
+                                    .clicked()
+                                {
+                                    pulley_connect_belt = true;
+                                }
+                            });
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Delete Body").color(t.danger))
+                                .fill(t.danger_soft)
+                                .stroke(Stroke::new(1.0_f32, t.danger_stroke))
+                                .min_size(EguiVec2::new(ui.available_width(), 26.0)),
+                        )
+                        .clicked()
+                    {
                         want_delete = true;
                     }
                 } else {
@@ -4177,131 +4402,163 @@ impl RustedPhysicsApp {
     }
 
     fn ui_world_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.heading("World & Solver");
-        ui.separator();
-
+        let theme = self.view.theme;
+        let t = theme_tokens(theme);
         let mut edited = false;
-        ui.horizontal(|ui| {
-            ui.label("Title");
-            ui.text_edit_singleline(&mut self.scene.name);
-        });
 
-        egui::Grid::new("world_props")
-            .num_columns(2)
-            .striped(true)
-            .show(ui, |ui| {
-                ui.label("Gravity g (m/s²)");
-                edited |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.scene.settings.gravity)
+        section_card(ui, theme, "SCENE & SOLVER", |ui| {
+            egui::Grid::new("world_props")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .min_col_width(116.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Title").color(t.text_secondary));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.scene.name)
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Gravity g (m/s²)").color(t.text_secondary));
+                    edited |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.scene.settings.gravity)
+                                .speed(0.05)
+                                .range(0.0..=30.0),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label(RichText::new("Air drag (1/s)").color(t.text_secondary));
+                    edited |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.scene.settings.air_drag)
+                                .speed(0.01)
+                                .range(0.0..=5.0),
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label(RichText::new("Default ρ0 (kg/m²)").color(t.text_secondary));
+                    edited |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.scene.settings.default_density)
+                                .speed(0.05)
+                                .range(0.02..=2000.0),
+                        )
+                        .on_hover_text(
+                            "Area density assigned to newly drawn dynamic shapes (mass = ρ0 × area)",
+                        )
+                        .changed();
+                    ui.end_row();
+
+                    ui.label(RichText::new("Substeps / frame").color(t.text_secondary));
+                    edited |= ui
+                        .add(egui::DragValue::new(&mut self.scene.settings.substeps).range(8..=128))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label(RichText::new("Solver iters").color(t.text_secondary));
+                    edited |= ui
+                        .add(egui::DragValue::new(&mut self.scene.settings.solver_iters).range(2..=20))
+                        .changed();
+                    ui.end_row();
+
+                    ui.label(RichText::new("Grid snap (m)").color(t.text_secondary));
+                    ui.add(
+                        egui::DragValue::new(&mut self.view.grid_step)
                             .speed(0.05)
-                            .range(0.0..=30.0),
-                    )
-                    .changed();
-                ui.end_row();
+                            .range(0.1..=2.0),
+                    );
+                    ui.end_row();
 
-                ui.label("Air drag (1/s)");
-                edited |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.scene.settings.air_drag)
-                            .speed(0.01)
-                            .range(0.0..=5.0),
-                    )
-                    .changed();
-                ui.end_row();
+                    ui.label(RichText::new("Vector scale").color(t.text_secondary));
+                    ui.add(egui::Slider::new(&mut self.view.force_scale, 0.8..=10.0));
+                    ui.end_row();
+                });
 
-                ui.label("Default ρ0 (kg/m²)");
-                edited |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.scene.settings.default_density)
-                            .speed(0.05)
-                            .range(0.02..=2000.0),
-                    )
-                    .on_hover_text("Area density assigned to newly drawn dynamic shapes (mass = ρ0 × area)")
-                    .changed();
-                ui.end_row();
-
-                ui.label("Substeps / frame");
-                edited |= ui
-                    .add(egui::DragValue::new(&mut self.scene.settings.substeps).range(8..=128))
-                    .changed();
-                ui.end_row();
-
-                ui.label("Solver iters");
-                edited |= ui
-                    .add(egui::DragValue::new(&mut self.scene.settings.solver_iters).range(2..=20))
-                    .changed();
-                ui.end_row();
-
-                ui.label("Grid snap (m)");
-                ui.add(
-                    egui::DragValue::new(&mut self.view.grid_step)
-                        .speed(0.05)
-                        .range(0.1..=2.0),
-                );
-                ui.end_row();
-
-                ui.label("Vector scale");
-                ui.add(egui::Slider::new(&mut self.view.force_scale, 0.8..=10.0));
-                ui.end_row();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
+                ui.label(RichText::new("Gravity").size(10.8).color(t.text_muted));
+                for (lbl, g) in [
+                    ("Earth", 9.81),
+                    ("10", 10.0),
+                    ("Mars", 3.71),
+                    ("Moon", 1.62),
+                    ("0g", 0.0),
+                ] {
+                    let active = (self.scene.settings.gravity - g).abs() < 0.02;
+                    if chip_button(ui, theme, active, lbl)
+                        .on_hover_text(format!("Set g = {g:.2} m/s²"))
+                        .clicked()
+                    {
+                        self.scene.settings.gravity = g;
+                        edited = true;
+                    }
+                }
             });
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Planets:").weak());
-            for (lbl, g) in [
-                ("Earth 9.81", 9.81),
-                ("School 10", 10.0),
-                ("Mars 3.71", 3.71),
-                ("Moon 1.62", 1.62),
-                ("Zero-G", 0.0),
-            ] {
-                if ui.small_button(lbl).clicked() {
-                    self.scene.settings.gravity = g;
-                    edited = true;
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = EguiVec2::new(4.0, 4.0);
+                ui.label(RichText::new("New ρ0").size(10.8).color(t.text_muted));
+                for (lbl, rho) in [
+                    ("Wood", 1.25),
+                    ("Std 2.0", 2.0),
+                    ("Water", 2.5),
+                    ("Steel", 7.8),
+                ] {
+                    let active = (self.scene.settings.default_density - rho).abs() < 0.05;
+                    if chip_button(ui, theme, active, lbl)
+                        .on_hover_text(format!("Set default density ρ0 = {rho:.2} kg/m²"))
+                        .clicked()
+                    {
+                        self.scene.settings.default_density = rho;
+                    }
                 }
-            }
+            });
         });
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("New ρ0:").weak());
-            for (lbl, rho) in [
-                ("Wood 1.25", 1.25),
-                ("Default 2.0", 2.0),
-                ("Water 2.5", 2.5),
-                ("Steel 7.8", 7.8),
-            ] {
-                if ui.small_button(lbl).clicked() {
-                    self.scene.settings.default_density = rho;
-                }
-            }
+        ui.add_space(8.0);
+
+        section_card(ui, theme, "DISPLAY & OVERLAYS", |ui| {
+            ui.checkbox(&mut self.view.show_fbd_labels, "Numeric Force Labels (N)");
+            ui.checkbox(
+                &mut self.view.decompose_gravity,
+                "Weight Decomposition (Gt, Gn)",
+            );
+            ui.checkbox(
+                &mut self.view.show_projectiles,
+                "Projectile Preview Arcs (t = 0)",
+            );
         });
 
-        ui.checkbox(&mut self.view.show_fbd_labels, "Numeric Force Labels (N)");
-        ui.checkbox(
-            &mut self.view.decompose_gravity,
-            "Weight Decomposition (Gt, Gn)",
-        );
-        ui.checkbox(
-            &mut self.view.show_projectiles,
-            "Projectile Preview Arcs (t = 0)",
-        );
+        ui.add_space(8.0);
 
-        ui.separator();
-        ui.strong("Force Vector Legend");
-        let legend = [
-            ("G   Weight (mg)", Color32::from_rgb(239, 68, 68)),
-            ("Gn  Weight normal (mg cos α)", Color32::from_rgb(244, 114, 182)),
-            ("Gt  Weight tangential (mg sin α)", Color32::from_rgb(251, 146, 60)),
-            ("N   Normal contact", Color32::from_rgb(34, 197, 94)),
-            ("Ff  Coulomb friction", Color32::from_rgb(245, 158, 11)),
-            ("T   Cable tension", Color32::from_rgb(168, 85, 247)),
-            ("Fe  Hooke spring", Color32::from_rgb(217, 70, 239)),
-            ("FA  Archimedes buoyancy", Color32::from_rgb(56, 189, 248)),
-            ("R   Pin / Rod reaction", Color32::from_rgb(20, 184, 166)),
-        ];
-        for (txt, col) in legend {
-            ui.colored_label(col, txt);
-        }
+        section_card(ui, theme, "FORCE VECTOR LEGEND", |ui| {
+            let legend = [
+                ("G", "Weight (mg)", Color32::from_rgb(239, 68, 68)),
+                ("Gn", "Weight normal (mg cos α)", Color32::from_rgb(244, 114, 182)),
+                ("Gt", "Weight tangential (mg sin α)", Color32::from_rgb(251, 146, 60)),
+                ("N", "Normal contact", Color32::from_rgb(34, 197, 94)),
+                ("Ff", "Coulomb friction", Color32::from_rgb(245, 158, 11)),
+                ("T", "Cable tension", Color32::from_rgb(168, 85, 247)),
+                ("Fe", "Hooke spring", Color32::from_rgb(217, 70, 239)),
+                ("FA", "Archimedes buoyancy", Color32::from_rgb(56, 189, 248)),
+                ("R", "Pin / Rod reaction", Color32::from_rgb(20, 184, 166)),
+            ];
+            egui::Grid::new("fbd_legend_grid")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    for (sym, desc, col) in legend {
+                        color_tag_badge(ui, sym, col);
+                        ui.label(RichText::new(desc).size(11.3).color(t.text_secondary));
+                        ui.end_row();
+                    }
+                });
+        });
 
         if edited {
             self.commit_edit();
@@ -4594,119 +4851,129 @@ impl RustedPhysicsApp {
     }
 
     fn ui_formulas_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Energy & Equations");
-        ui.separator();
-
+        let theme = self.view.theme;
+        let t = theme_tokens(theme);
         let e_tot = self.telemetry.total_energy();
         let e0 = self.telemetry.initial_total_energy.unwrap_or(e_tot);
         let work_nc = e_tot - e0;
 
-        ui.strong("System Mechanical Energy");
-        egui::Grid::new("sys_energy_grid")
-            .num_columns(2)
-            .striped(true)
-            .show(ui, |ui| {
-                ui.label("Kinetic Ek = Σ(½mv² + ½Iω²)");
-                ui.monospace(format!("{:.3} J", self.telemetry.total_ek));
-                ui.end_row();
-                ui.label("Grav. Potential Ep = Σmgh");
-                ui.monospace(format!("{:.3} J", self.telemetry.total_ep_grav));
-                ui.end_row();
-                ui.label("Spring Elastic Eel = Σ½kΔx²");
-                ui.monospace(format!("{:.3} J", self.telemetry.total_ep_elastic));
-                ui.end_row();
-                ui.label("Total E = Ek + Ep + Eel");
-                ui.monospace(format!("{e_tot:.3} J"));
-                ui.end_row();
-                ui.label("Non-cons. Work W_nc = E − E0");
-                ui.monospace(format!("{work_nc:+.3} J"));
-                ui.end_row();
-            });
+        section_card(ui, theme, "SYSTEM MECHANICAL ENERGY", |ui| {
+            egui::Grid::new("sys_energy_grid")
+                .num_columns(2)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Kinetic Ek = Σ(½mv² + ½Iω²)").color(t.text_secondary));
+                    ui.monospace(format!("{:.3} J", self.telemetry.total_ek));
+                    ui.end_row();
+                    ui.label(RichText::new("Grav. Potential Ep = Σmgh").color(t.text_secondary));
+                    ui.monospace(format!("{:.3} J", self.telemetry.total_ep_grav));
+                    ui.end_row();
+                    ui.label(RichText::new("Spring Elastic Eel = Σ½kΔx²").color(t.text_secondary));
+                    ui.monospace(format!("{:.3} J", self.telemetry.total_ep_elastic));
+                    ui.end_row();
+                    ui.label(RichText::new("Total E = Ek + Ep + Eel").strong());
+                    ui.label(RichText::new(format!("{e_tot:.3} J")).monospace().strong());
+                    ui.end_row();
+                    ui.label(RichText::new("Non-cons. Work W_nc").color(t.text_secondary));
+                    ui.monospace(format!("{work_nc:+.3} J"));
+                    ui.end_row();
+                });
+        });
 
-        ui.separator();
+        ui.add_space(8.0);
         match self.selection {
             Some(Selection::Body(id)) => {
                 if let Some(b) = self.scene.body(id) {
-                    ui.strong(format!("Selected Body: {}", b.label));
                     let g = self.scene.settings.gravity;
                     let inertia = b.inertia();
                     let p_lin = b.mass * b.vel.length();
                     let l_ang = inertia * b.omega;
-                    ui.monospace(format!("Weight      G = mg = {:.3} N", b.mass * g));
-                    ui.monospace(format!("Area (2D)   A = {:.3} m²", b.area()));
-                    ui.monospace(format!("Density     ρ = m/A = {:.3} kg/m²", b.density()));
-                    ui.monospace(format!("Inertia     I = {:.4} kg·m²", inertia));
-                    ui.monospace(format!("Momentum   |p| = mv = {:.3} kg·m/s", p_lin));
-                    ui.monospace(format!("Ang. Mom.   L = Iω = {:+.3} kg·m²/s", l_ang));
-                    if !b.is_static {
-                        if let Some(fz) = self.scene.fluids.first() {
-                            let ratio = b.density() / fz.density.max(1e-9);
-                            if ratio < 1.0 {
-                                ui.monospace(format!(
-                                    "Buoyancy    Floats (~{:.0}% sub in {})",
-                                    ratio * 100.0,
-                                    fz.label
-                                ));
-                            } else {
-                                ui.monospace(format!(
-                                    "Buoyancy    Sinks in {} (ρ_f={:.2})",
-                                    fz.label, fz.density
-                                ));
+                    section_card(ui, theme, &format!("SELECTED BODY · {}", b.label), |ui| {
+                        ui.monospace(format!("Weight      G = mg = {:.3} N", b.mass * g));
+                        ui.monospace(format!("Area (2D)   A = {:.3} m²", b.area()));
+                        ui.monospace(format!("Density     ρ = m/A = {:.3} kg/m²", b.density()));
+                        ui.monospace(format!("Inertia     I = {:.4} kg·m²", inertia));
+                        ui.monospace(format!("Momentum   |p| = mv = {:.3} kg·m/s", p_lin));
+                        ui.monospace(format!("Ang. Mom.   L = Iω = {:+.3} kg·m²/s", l_ang));
+                        if !b.is_static {
+                            if let Some(fz) = self.scene.fluids.first() {
+                                let ratio = b.density() / fz.density.max(1e-9);
+                                if ratio < 1.0 {
+                                    ui.monospace(format!(
+                                        "Buoyancy    Floats (~{:.0}% sub in {})",
+                                        ratio * 100.0,
+                                        fz.label
+                                    ));
+                                } else {
+                                    ui.monospace(format!(
+                                        "Buoyancy    Sinks in {} (ρ_f={:.2})",
+                                        fz.label, fz.density
+                                    ));
+                                }
                             }
                         }
-                    }
+                    });
                     if !b.is_static {
                         if let Some(wd) = body_weight_decomposition(&self.scene, b, &self.telemetry)
                         {
                             let a = wd.alpha_rad;
                             let gt = wd.tangential.length();
                             let gn = wd.normal.length();
-                            ui.separator();
-                            ui.strong(format!("Weight Decomposition (α = {:.1}°)", a.to_degrees()));
-                            ui.monospace("G = Gn + Gt  (G² = Gn² + Gt²)");
-                            ui.monospace(format!("Gt = mg sin α = {gt:.2} N"));
-                            ui.monospace(format!("Gn = mg cos α = {gn:.2} N"));
-                            ui.monospace(format!("Ff,max = μs Gn = {:.2} N", b.mu_s * gn));
+                            ui.add_space(8.0);
+                            section_card(
+                                ui,
+                                theme,
+                                &format!("WEIGHT DECOMPOSITION (α = {:.1}°)", a.to_degrees()),
+                                |ui| {
+                                    ui.monospace("G = Gn + Gt  (G² = Gn² + Gt²)");
+                                    ui.monospace(format!("Gt = mg sin α = {gt:.2} N"));
+                                    ui.monospace(format!("Gn = mg cos α = {gn:.2} N"));
+                                    ui.monospace(format!("Ff,max = μs Gn = {:.2} N", b.mu_s * gn));
+                                },
+                            );
                         } else if b.mass * g > 1e-4 {
-                            ui.separator();
-                            ui.strong("Weight Decomposition (α = 0.0°)");
-                            ui.monospace("Gt = mg sin 0° = 0.00 N");
-                            ui.monospace(format!("Gn = mg cos 0° = {:.2} N", b.mass * g));
+                            ui.add_space(8.0);
+                            section_card(ui, theme, "WEIGHT DECOMPOSITION (α = 0.0°)", |ui| {
+                                ui.monospace("Gt = mg sin 0° = 0.00 N");
+                                ui.monospace(format!("Gn = mg cos 0° = {:.2} N", b.mass * g));
+                            });
                         }
                     }
                 }
             }
             Some(Selection::Spring(id)) => {
                 if let Some(s) = self.scene.springs.iter().find(|x| x.id == id) {
-                    ui.strong(format!("Spring: {}", s.label));
-                    ui.monospace("Hooke's Law: Fe = -k(L - L0) - c·v_rel");
-                    let attached_m = match (s.a, s.b) {
-                        (Anchor::World(_), Anchor::Body { body_id, .. })
-                        | (Anchor::Body { body_id, .. }, Anchor::World(_)) => {
-                            self.scene.body(body_id).filter(|b| !b.is_static).map(|b| b.mass)
+                    section_card(ui, theme, &format!("SPRING · {}", s.label), |ui| {
+                        ui.monospace("Hooke's Law: Fe = -k(L - L0) - c·v_rel");
+                        let attached_m = match (s.a, s.b) {
+                            (Anchor::World(_), Anchor::Body { body_id, .. })
+                            | (Anchor::Body { body_id, .. }, Anchor::World(_)) => {
+                                self.scene.body(body_id).filter(|b| !b.is_static).map(|b| b.mass)
+                            }
+                            _ => None,
+                        };
+                        if let Some(m) = attached_m {
+                            let omega0 = (s.k / m.max(1e-9)).sqrt();
+                            let t0 = std::f64::consts::TAU / omega0.max(1e-9);
+                            let f0 = 1.0 / t0;
+                            ui.monospace(format!("Attached m  = {m:.2} kg"));
+                            ui.monospace(format!("ω0 = √(k/m) = {omega0:.3} rad/s"));
+                            ui.monospace(format!("f0 = ω0/2π  = {f0:.3} Hz"));
+                            ui.monospace(format!("Period T0   = {t0:.3} s"));
                         }
-                        _ => None,
-                    };
-                    if let Some(m) = attached_m {
-                        let omega0 = (s.k / m.max(1e-9)).sqrt();
-                        let t0 = std::f64::consts::TAU / omega0.max(1e-9);
-                        let f0 = 1.0 / t0;
-                        ui.monospace(format!("Attached m  = {m:.2} kg"));
-                        ui.monospace(format!("ω0 = √(k/m) = {omega0:.3} rad/s"));
-                        ui.monospace(format!("f0 = ω0/2π  = {f0:.3} Hz"));
-                        ui.monospace(format!("Period T0   = {t0:.3} s"));
-                    }
+                    });
                 }
             }
             _ => {
-                ui.strong("Core School Physics Reference");
-                ui.monospace("• Newton II:   ΣF = m·a,  Στ = I·α");
-                ui.monospace("• Friction:    |Ff| ≤ μs·N  (slip: μk·N)");
-                ui.monospace("• Atwood:      a = |m2−m1|/(m1+m2) · g");
-                ui.monospace("• Spring SHM:  T = 2π √(m / k)");
-                ui.monospace("• Pendulum:    T ≈ 2π √(L / g)");
-                ui.monospace("• Archimedes:  FA = ρ_fluid · V_sub · g");
-                ui.monospace("• Projectile:  R = v0² sin(2θ) / g");
+                section_card(ui, theme, "REFERENCE EQUATIONS", |ui| {
+                    ui.monospace("Newton II   ΣF = m·a,  Στ = I·α");
+                    ui.monospace("Friction    |Ff| ≤ μs·N  (slip: μk·N)");
+                    ui.monospace("Atwood      a = |m2−m1|/(m1+m2) · g");
+                    ui.monospace("Spring SHM  T = 2π √(m / k)");
+                    ui.monospace("Pendulum    T ≈ 2π √(L / g)");
+                    ui.monospace("Archimedes  FA = ρ_fluid · V_sub · g");
+                    ui.monospace("Projectile  R = v0² sin(2θ) / g");
+                });
             }
         }
     }
@@ -4715,11 +4982,27 @@ impl RustedPhysicsApp {
         if !self.show_graphs {
             return;
         }
+        let theme = self.view.theme;
+        let t = theme_tokens(theme);
         egui::TopBottomPanel::bottom("graphs_panel")
             .resizable(true)
-            .default_height(195.0)
-            .min_height(130.0)
+            .default_height(200.0)
+            .min_height(136.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.bg_panel)
+                    .inner_margin(Margin::symmetric(10, 7)),
+            )
             .show(ctx, |ui| {
+                let panel_rect = ui.max_rect().expand2(EguiVec2::new(10.0, 7.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(panel_rect.left(), panel_rect.top() + 0.5),
+                        Pos2::new(panel_rect.right(), panel_rect.top() + 0.5),
+                    ],
+                    Stroke::new(1.0_f32, t.border_subtle),
+                );
+
                 let body_id = match self.selection {
                     Some(Selection::Body(id)) => Some(id),
                     _ => self.scene.bodies.iter().find(|b| !b.is_static).map(|b| b.id),
@@ -4727,43 +5010,27 @@ impl RustedPhysicsApp {
 
                 let mut trigger_csv = false;
                 let mut trigger_clear = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Telemetry:");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("TELEMETRY").size(10.5).strong().color(t.text_muted));
                     if let Some(id) = body_id {
                         if let Some(b) = self.scene.body(id) {
-                            ui.monospace(format!("[{}]", b.label));
+                            mono_badge(ui, theme, &b.label);
                         }
                     }
-                    ui.selectable_value(
-                        &mut self.graph_channel,
-                        GraphChannel::Position,
-                        "Pos (x,y)",
-                    );
-                    ui.selectable_value(
-                        &mut self.graph_channel,
-                        GraphChannel::Velocity,
-                        "Speed |v|",
-                    );
-                    ui.selectable_value(
-                        &mut self.graph_channel,
-                        GraphChannel::Acceleration,
-                        "Accel |a|",
-                    );
-                    ui.selectable_value(
-                        &mut self.graph_channel,
-                        GraphChannel::Energy,
-                        "Energy (Ek,Ep)",
-                    );
-                    ui.selectable_value(
-                        &mut self.graph_channel,
-                        GraphChannel::Forces,
-                        "Tension / Spring",
-                    );
-                    ui.selectable_value(
-                        &mut self.graph_channel,
-                        GraphChannel::PhaseSpace,
-                        "Phase (vx vs x)",
-                    );
+                    segmented_group(ui, theme, |ui| {
+                        for (ch, lbl) in [
+                            (GraphChannel::Position, "Pos (x,y)"),
+                            (GraphChannel::Velocity, "Speed |v|"),
+                            (GraphChannel::Acceleration, "Accel |a|"),
+                            (GraphChannel::Energy, "Energy"),
+                            (GraphChannel::Forces, "Tension / Spring"),
+                            (GraphChannel::PhaseSpace, "Phase (vx–x)"),
+                        ] {
+                            if chip_button(ui, theme, self.graph_channel == ch, lbl).clicked() {
+                                self.graph_channel = ch;
+                            }
+                        }
+                    });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("✕").clicked() {
@@ -4777,6 +5044,7 @@ impl RustedPhysicsApp {
                         }
                     });
                 });
+                ui.add_space(4.0);
 
                 if trigger_clear {
                     self.telemetry.clear_histories();
@@ -5159,63 +5427,103 @@ impl RustedPhysicsApp {
     }
 
     fn ui_canvas_hud(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
-        let hud_pos = canvas_rect.min + EguiVec2::new(8.0, 8.0);
+        let theme = self.view.theme;
+        let t = theme_tokens(theme);
+        let hud_pos = canvas_rect.min + EguiVec2::new(10.0, 10.0);
         let inner_max_w = (canvas_rect.width() - 36.0).max(140.0);
         egui::Area::new(egui::Id::new("canvas_hud_pills"))
             .fixed_pos(hud_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let bg = if self.view.theme.is_dark() {
-                    Color32::from_rgba_unmultiplied(15, 22, 33, 218)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 228)
+                let hud_frame = || {
+                    egui::Frame::NONE
+                        .fill(t.bg_panel)
+                        .corner_radius(CornerRadius::same(6))
+                        .stroke(Stroke::new(1.0_f32, t.border_strong))
+                        .shadow(egui::Shadow {
+                            offset: [0, 3],
+                            blur: 10,
+                            spread: 0,
+                            color: Color32::from_black_alpha(if theme.is_dark() { 80 } else { 22 }),
+                        })
+                        .inner_margin(Margin::symmetric(6, 4))
                 };
-                egui::Frame::NONE
-                    .fill(bg)
-                    .corner_radius(CornerRadius::same(8))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        ui.visuals().widgets.noninteractive.bg_stroke.color,
-                    ))
-                    .inner_margin(Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.set_max_width(inner_max_w);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.toggle_value(&mut self.view.show_fbd, "FBD")
-                                .on_hover_text("Show Free-Body Diagram force vectors");
-                            ui.toggle_value(&mut self.view.decompose_gravity, "Weight Gt/Gn")
-                                .on_hover_text("Decompose weight G into Gn = mg cos α and Gt = mg sin α");
-                            ui.toggle_value(&mut self.view.show_vel_acc, "v / a")
-                                .on_hover_text("Show velocity and acceleration vectors");
-                            ui.toggle_value(&mut self.view.show_projectiles, "Arcs")
-                                .on_hover_text("Show analytical projectile trajectory preview at t = 0");
-                            ui.toggle_value(&mut self.view.show_trails, "Trails")
-                                .on_hover_text("Show center-of-mass motion trails");
-                            ui.toggle_value(&mut self.view.show_grid, "Grid");
-                            ui.toggle_value(&mut self.view.snap_to_grid, "Snap");
-                            ui.separator();
-                            ui.toggle_value(&mut self.show_graphs, "📈 Graphs")
-                                .on_hover_text("Toggle live telemetry & phase-space drawer (G)");
-                            if ui
-                                .small_button("Fit")
-                                .on_hover_text("Auto-frame entire scene (0 / Home)")
-                                .clicked()
-                            {
-                                self.need_fit = true;
-                            }
-                            if self.measurement.is_some()
-                                && ui
-                                    .small_button("✕ Ruler")
-                                    .on_hover_text("Clear ruler measurement")
-                                    .clicked()
-                            {
-                                self.measurement = None;
-                            }
-                        });
-                    });
 
-                // Sub-bar when Box/Circle/Cogwheel/Wheel/Electric/Polygon tool is active: pick New Density ρ0 and shape options!
+                hud_frame().show(ui, |ui| {
+                    ui.set_max_width(inner_max_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if chip_button(ui, theme, self.view.show_fbd, "FBD")
+                            .on_hover_text("Show Free-Body Diagram force vectors")
+                            .clicked()
+                        {
+                            self.view.show_fbd = !self.view.show_fbd;
+                        }
+                        if chip_button(ui, theme, self.view.decompose_gravity, "Weight Gt/Gn")
+                            .on_hover_text(
+                                "Decompose weight G into Gn = mg cos α and Gt = mg sin α",
+                            )
+                            .clicked()
+                        {
+                            self.view.decompose_gravity = !self.view.decompose_gravity;
+                        }
+                        if chip_button(ui, theme, self.view.show_vel_acc, "v / a")
+                            .on_hover_text("Show velocity and acceleration vectors")
+                            .clicked()
+                        {
+                            self.view.show_vel_acc = !self.view.show_vel_acc;
+                        }
+                        if chip_button(ui, theme, self.view.show_projectiles, "Arcs")
+                            .on_hover_text("Show analytical projectile trajectory preview at t = 0")
+                            .clicked()
+                        {
+                            self.view.show_projectiles = !self.view.show_projectiles;
+                        }
+                        if chip_button(ui, theme, self.view.show_trails, "Trails")
+                            .on_hover_text("Show center-of-mass motion trails")
+                            .clicked()
+                        {
+                            self.view.show_trails = !self.view.show_trails;
+                        }
+                        if chip_button(ui, theme, self.view.show_grid, "Grid").clicked() {
+                            self.view.show_grid = !self.view.show_grid;
+                        }
+                        if chip_button(ui, theme, self.view.snap_to_grid, "Snap").clicked() {
+                            self.view.snap_to_grid = !self.view.snap_to_grid;
+                        }
+                        toolbar_divider(ui, theme);
+                        if chip_button(ui, theme, self.show_graphs, "Graphs")
+                            .on_hover_text("Toggle live telemetry & phase-space drawer (G)")
+                            .clicked()
+                        {
+                            self.show_graphs = !self.show_graphs;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Fit").size(11.3).color(t.text_primary),
+                                )
+                                .fill(t.bg_ctrl)
+                                .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .on_hover_text("Auto-frame entire scene (0 / Home)")
+                            .clicked()
+                        {
+                            self.need_fit = true;
+                        }
+                        if self.measurement.is_some()
+                            && ui
+                                .small_button("✕ Ruler")
+                                .on_hover_text("Clear ruler measurement")
+                                .clicked()
+                        {
+                            self.measurement = None;
+                        }
+                    });
+                });
+
+                // Contextual sub-bar for Polygon, Cogwheel, Wheel, Electric, Belt, and New Density ρ0.
                 let show_density_hud =
                     matches!(self.tool, Tool::Box | Tool::Circle | Tool::Cogwheel | Tool::Wheel)
                         || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
@@ -5224,196 +5532,202 @@ impl RustedPhysicsApp {
                     Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric | Tool::Belt
                 ) || show_density_hud
                 {
-                    ui.add_space(5.0);
-                    egui::Frame::NONE
-                        .fill(bg)
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            ui.visuals().widgets.noninteractive.bg_stroke.color,
-                        ))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.set_max_width(inner_max_w);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if matches!(self.tool, Tool::Belt) {
-                                    ui.label(RichText::new("Mode:").weak().size(11.0));
-                                    for mode in [BeltPlaceMode::BeltLoop, BeltPlaceMode::Connector] {
-                                        if ui
-                                            .selectable_label(self.belt_mode == mode, mode.label())
-                                            .clicked()
-                                        {
-                                            self.belt_mode = mode;
-                                            self.drag = DragState::None;
-                                        }
-                                    }
-                                    let node_count = match &self.drag {
-                                        DragState::CreateBelt { nodes } => nodes.len(),
-                                        _ => 0,
-                                    };
-                                    if node_count > 0 {
-                                        ui.separator();
-                                        ui.monospace(format!("{node_count} conn"));
-                                        if node_count >= 2 && ui.small_button("✓ Close Belt").clicked() {
-                                            if let DragState::CreateBelt { nodes } =
-                                                std::mem::replace(&mut self.drag, DragState::None)
-                                            {
-                                                self.commit_belt_loop(&nodes);
-                                            }
-                                        }
-                                        if ui.small_button("↶ Undo").clicked() {
-                                            if let DragState::CreateBelt { ref mut nodes } = self.drag {
-                                                nodes.pop();
-                                                if nodes.is_empty() {
-                                                    self.drag = DragState::None;
-                                                }
-                                            }
-                                        }
-                                        if ui.small_button("✕").clicked() {
-                                            self.drag = DragState::None;
-                                        }
+                    ui.add_space(6.0);
+                    hud_frame().show(ui, |ui| {
+                        ui.set_max_width(inner_max_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if matches!(self.tool, Tool::Belt) {
+                                ui.label(RichText::new("Mode").size(10.8).color(t.text_muted));
+                                for mode in [BeltPlaceMode::BeltLoop, BeltPlaceMode::Connector] {
+                                    if chip_button(ui, theme, self.belt_mode == mode, mode.label())
+                                        .clicked()
+                                    {
+                                        self.belt_mode = mode;
+                                        self.drag = DragState::None;
                                     }
                                 }
-                                if matches!(self.tool, Tool::Electric) {
-                                    ui.label(RichText::new("Mode:").weak().size(11.0));
-                                    for mode in [
-                                        ElectricPlaceMode::Wire,
-                                        ElectricPlaceMode::Dynamo,
-                                        ElectricPlaceMode::Motor,
-                                        ElectricPlaceMode::Light,
-                                        ElectricPlaceMode::Pump,
-                                        ElectricPlaceMode::Electromagnet,
-                                    ] {
-                                        if ui
-                                            .selectable_label(self.electric_mode == mode, mode.label())
-                                            .clicked()
+                                let node_count = match &self.drag {
+                                    DragState::CreateBelt { nodes } => nodes.len(),
+                                    _ => 0,
+                                };
+                                if node_count > 0 {
+                                    toolbar_divider(ui, theme);
+                                    mono_badge(ui, theme, &format!("{node_count} conn"));
+                                    if node_count >= 2 && ui.small_button("Close Belt").clicked() {
+                                        if let DragState::CreateBelt { nodes } =
+                                            std::mem::replace(&mut self.drag, DragState::None)
                                         {
-                                            self.electric_mode = mode;
-                                            self.drag = DragState::None;
+                                            self.commit_belt_loop(&nodes);
                                         }
                                     }
-                                    ui.separator();
-                                    if ui.small_button("⚡ Open Circuit Lab").clicked() {
-                                        self.workspace_tab = WorkspaceTab::CircuitLab;
+                                    if ui.small_button("Undo").clicked() {
+                                        if let DragState::CreateBelt { ref mut nodes } = self.drag {
+                                            nodes.pop();
+                                            if nodes.is_empty() {
+                                                self.drag = DragState::None;
+                                            }
+                                        }
+                                    }
+                                    if ui.small_button("✕").clicked() {
+                                        self.drag = DragState::None;
                                     }
                                 }
-                                if matches!(self.tool, Tool::Cogwheel) {
-                                    ui.label(RichText::new("Teeth:").weak().size(11.0));
-                                    ui_cogwheel_teeth_stepper(ui, &mut self.cog_teeth);
-                                    ui_cogwheel_teeth_presets(
+                            }
+                            if matches!(self.tool, Tool::Electric) {
+                                ui.label(RichText::new("Mode").size(10.8).color(t.text_muted));
+                                for mode in [
+                                    ElectricPlaceMode::Wire,
+                                    ElectricPlaceMode::Dynamo,
+                                    ElectricPlaceMode::Motor,
+                                    ElectricPlaceMode::Light,
+                                    ElectricPlaceMode::Pump,
+                                    ElectricPlaceMode::Electromagnet,
+                                ] {
+                                    if chip_button(
                                         ui,
-                                        &mut self.cog_teeth,
-                                        COGWHEEL_TEETH_PRESETS,
-                                    );
-                                    ui.separator();
-                                    ui.checkbox(&mut self.cog_auto_mesh_teeth, "Auto-fit T")
-                                        .on_hover_text("Automatically change tooth count to match neighbor gear spacing");
-                                    ui.checkbox(&mut self.cog_pin_axle, "Pin axle")
-                                        .on_hover_text("Automatically attach a fixed center axle pin joint");
-                                    ui.separator();
-                                }
-                                if matches!(self.tool, Tool::Wheel) {
-                                    ui.label(RichText::new("Grip:").weak().size(11.0));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.wheel_grip)
-                                            .speed(0.05)
-                                            .range(0.0..=2.5),
+                                        theme,
+                                        self.electric_mode == mode,
+                                        mode.label(),
                                     )
-                                    .on_hover_text("Tire grip traction coefficient (0 = slick, 1 = road, 2.4 = off-road)");
-                                    for &(lbl, g) in WHEEL_GRIP_PRESETS {
-                                        if ui
-                                            .selectable_label((self.wheel_grip - g).abs() < 0.05, lbl)
-                                            .clicked()
-                                        {
-                                            self.wheel_grip = g;
-                                        }
-                                    }
-                                    ui.separator();
-                                }
-                                if matches!(self.tool, Tool::Polygon) {
-                                    ui.label(RichText::new("Body:").weak().size(11.0));
-                                    ui.selectable_value(&mut self.poly_static, false, "● Dynamic")
-                                        .on_hover_text("Create moving/falling/rotating custom polygon body");
-                                    ui.selectable_value(&mut self.poly_static, true, "⚓ Static (Rigid)")
-                                        .on_hover_text("Create fixed static rigid obstacle, ramp, or bowl");
-                                    ui.separator();
-                                    ui.label(RichText::new("Shape:").weak().size(11.0));
-                                    for (mode, lbl) in [
-                                        (PolyDrawMode::FreeDraw, "Free Draw"),
-                                        (PolyDrawMode::Regular(3), "3-gon"),
-                                        (PolyDrawMode::Regular(5), "5-gon"),
-                                        (PolyDrawMode::Regular(6), "6-gon"),
-                                        (PolyDrawMode::Regular(8), "8-gon"),
-                                        (PolyDrawMode::Star, "Star"),
-                                        (PolyDrawMode::LBracket, "L-Bar"),
-                                    ] {
-                                        if ui
-                                            .selectable_label(self.poly_mode == mode, lbl)
-                                            .clicked()
-                                        {
-                                            self.poly_mode = mode;
-                                            self.drag = DragState::None;
-                                        }
-                                    }
-
-                                    let pt_count = match &self.drag {
-                                        DragState::DrawPolygon { vertices } => vertices.len(),
-                                        _ => 0,
-                                    };
-                                    if pt_count > 0 {
-                                        ui.separator();
-                                        ui.monospace(format!("{pt_count} pts"));
-                                        if pt_count >= 3 && ui.small_button("✓ Finish").clicked() {
-                                            if let DragState::DrawPolygon { vertices } =
-                                                std::mem::replace(&mut self.drag, DragState::None)
-                                            {
-                                                self.commit_custom_polygon(
-                                                    &vertices,
-                                                    self.poly_static,
-                                                );
-                                            }
-                                        }
-                                        if ui.small_button("↶ Undo").clicked() {
-                                            if let DragState::DrawPolygon { ref mut vertices } =
-                                                self.drag
-                                            {
-                                                vertices.pop();
-                                                if vertices.is_empty() {
-                                                    self.drag = DragState::None;
-                                                }
-                                            }
-                                        }
-                                        if ui.small_button("✕").clicked() {
-                                            self.drag = DragState::None;
-                                        }
-                                    }
-                                    if !self.poly_static {
-                                        ui.separator();
+                                    .clicked()
+                                    {
+                                        self.electric_mode = mode;
+                                        self.drag = DragState::None;
                                     }
                                 }
+                                toolbar_divider(ui, theme);
+                                if ui.small_button("Open Circuit Lab").clicked() {
+                                    self.workspace_tab = WorkspaceTab::CircuitLab;
+                                }
+                            }
+                            if matches!(self.tool, Tool::Cogwheel) {
+                                ui.label(RichText::new("Teeth").size(10.8).color(t.text_muted));
+                                ui_cogwheel_teeth_stepper(ui, &mut self.cog_teeth);
+                                ui_cogwheel_teeth_presets(
+                                    ui,
+                                    &mut self.cog_teeth,
+                                    COGWHEEL_TEETH_PRESETS,
+                                );
+                                toolbar_divider(ui, theme);
+                                ui.checkbox(&mut self.cog_auto_mesh_teeth, "Auto-fit T")
+                                    .on_hover_text(
+                                        "Automatically change tooth count to match neighbor gear spacing",
+                                    );
+                                ui.checkbox(&mut self.cog_pin_axle, "Pin axle")
+                                    .on_hover_text("Automatically attach a fixed center axle pin joint");
+                                toolbar_divider(ui, theme);
+                            }
+                            if matches!(self.tool, Tool::Wheel) {
+                                ui.label(RichText::new("Grip").size(10.8).color(t.text_muted));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.wheel_grip)
+                                        .speed(0.05)
+                                        .range(0.0..=2.5),
+                                )
+                                .on_hover_text(
+                                    "Tire grip traction coefficient (0 = slick, 1 = road, 2.4 = off-road)",
+                                );
+                                for &(lbl, g) in WHEEL_GRIP_PRESETS {
+                                    if chip_button(
+                                        ui,
+                                        theme,
+                                        (self.wheel_grip - g).abs() < 0.05,
+                                        lbl,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.wheel_grip = g;
+                                    }
+                                }
+                                toolbar_divider(ui, theme);
+                            }
+                            if matches!(self.tool, Tool::Polygon) {
+                                ui.label(RichText::new("Body").size(10.8).color(t.text_muted));
+                                if chip_button(ui, theme, !self.poly_static, "Dynamic")
+                                    .on_hover_text("Create moving/falling/rotating custom polygon body")
+                                    .clicked()
+                                {
+                                    self.poly_static = false;
+                                }
+                                if chip_button(ui, theme, self.poly_static, "Static")
+                                    .on_hover_text("Create fixed static rigid obstacle, ramp, or bowl")
+                                    .clicked()
+                                {
+                                    self.poly_static = true;
+                                }
+                                toolbar_divider(ui, theme);
+                                ui.label(RichText::new("Shape").size(10.8).color(t.text_muted));
+                                for (mode, lbl) in [
+                                    (PolyDrawMode::FreeDraw, "Free Draw"),
+                                    (PolyDrawMode::Regular(3), "3-gon"),
+                                    (PolyDrawMode::Regular(5), "5-gon"),
+                                    (PolyDrawMode::Regular(6), "6-gon"),
+                                    (PolyDrawMode::Regular(8), "8-gon"),
+                                    (PolyDrawMode::Star, "Star"),
+                                    (PolyDrawMode::LBracket, "L-Bar"),
+                                ] {
+                                    if chip_button(ui, theme, self.poly_mode == mode, lbl).clicked()
+                                    {
+                                        self.poly_mode = mode;
+                                        self.drag = DragState::None;
+                                    }
+                                }
 
-                                if show_density_hud {
-                                    ui.label(RichText::new("New ρ:").weak().size(11.0));
-                                    ui.add(
-                                        egui::DragValue::new(
-                                            &mut self.scene.settings.default_density,
-                                        )
+                                let pt_count = match &self.drag {
+                                    DragState::DrawPolygon { vertices } => vertices.len(),
+                                    _ => 0,
+                                };
+                                if pt_count > 0 {
+                                    toolbar_divider(ui, theme);
+                                    mono_badge(ui, theme, &format!("{pt_count} pts"));
+                                    if pt_count >= 3 && ui.small_button("Finish").clicked() {
+                                        if let DragState::DrawPolygon { vertices } =
+                                            std::mem::replace(&mut self.drag, DragState::None)
+                                        {
+                                            self.commit_custom_polygon(&vertices, self.poly_static);
+                                        }
+                                    }
+                                    if ui.small_button("Undo").clicked() {
+                                        if let DragState::DrawPolygon { ref mut vertices } =
+                                            self.drag
+                                        {
+                                            vertices.pop();
+                                            if vertices.is_empty() {
+                                                self.drag = DragState::None;
+                                            }
+                                        }
+                                    }
+                                    if ui.small_button("✕").clicked() {
+                                        self.drag = DragState::None;
+                                    }
+                                }
+                                if !self.poly_static {
+                                    toolbar_divider(ui, theme);
+                                }
+                            }
+
+                            if show_density_hud {
+                                ui.label(RichText::new("New ρ").size(10.8).color(t.text_muted));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.scene.settings.default_density)
                                         .speed(0.05)
                                         .range(0.02..=2000.0)
                                         .suffix(" kg/m²"),
-                                    )
-                                    .on_hover_text("Density for newly created dynamic shapes");
-                                    for (lbl, rho) in
-                                        [("Wood", 1.25), ("Ice", 2.3), ("Water", 2.5), ("Steel", 7.8)]
-                                    {
-                                        if ui.small_button(lbl).clicked() {
-                                            self.scene.settings.default_density = rho;
-                                        }
+                                )
+                                .on_hover_text("Density for newly created dynamic shapes");
+                                for (lbl, rho) in
+                                    [("Wood", 1.25), ("Ice", 2.3), ("Water", 2.5), ("Steel", 7.8)]
+                                {
+                                    let active =
+                                        (self.scene.settings.default_density - rho).abs() < 0.05;
+                                    if chip_button(ui, theme, active, lbl).clicked() {
+                                        self.scene.settings.default_density = rho;
                                     }
                                 }
-                            });
+                            }
                         });
+                    });
                 }
             });
     }
@@ -8120,7 +8434,7 @@ mod tests {
             camera: Camera::default(),
             need_fit: true,
             view: ViewOptions::default(),
-            applied_theme: Some(StudioTheme::LiquidRust),
+            applied_theme: Some(StudioTheme::SlateDark),
             right_tab: RightTab::Inspector,
             phone_panel_open: false,
             phone_view_open: false,

@@ -2,7 +2,9 @@ use crate::circuit::{
     solve_schematic, CircuitCompKind, CircuitComponent, CircuitEvalTelemetry, CircuitSchematic,
     CircuitTemplate, PortInputMode,
 };
-use crate::theme::StudioTheme;
+use crate::theme::{
+    chip_button, mono_badge, section_card, theme_tokens, toolbar_divider, StudioTheme,
+};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, RichText, Sense, Stroke,
     Vec2 as EguiVec2,
@@ -190,24 +192,28 @@ impl CircuitLabState {
             }
         });
 
+        let t = theme_tokens(theme);
         // Header action strip for Circuit Lab.
         egui::TopBottomPanel::top("circuit_lab_bar")
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(8, 5)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if phone_mode {
-                        ui.strong("⚡");
-                    } else {
-                        ui.strong("⚡ Schematic Name:");
+                ui.horizontal(|ui| {
+                    if !phone_mode {
+                        ui.label(RichText::new("Schematic").size(11.5).color(t.text_muted));
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.schematic.name)
-                            .desired_width(if phone_mode { 102.0 } else { 180.0 }),
+                            .desired_width(if phone_mode { 104.0 } else { 176.0 }),
                     );
 
                     egui::ComboBox::from_id_salt("circuit_tpl_combo")
-                        .width(if phone_mode { 108.0 } else { 180.0 })
-                        .selected_text("Templates ▾")
+                        .width(if phone_mode { 108.0 } else { 168.0 })
+                        .selected_text("Templates")
                         .show_ui(ui, |ui| {
                             for &(tpl, label) in CircuitTemplate::ALL {
                                 if ui.selectable_label(false, label).clicked() {
@@ -216,10 +222,16 @@ impl CircuitLabState {
                             }
                         });
 
-                    let live_lbl = if self.live_running { "● Live" } else { "⏸ Paused" };
-                    ui.toggle_value(&mut self.live_running, live_lbl);
+                    if !phone_mode {
+                        toolbar_divider(ui, theme);
+                    }
 
-                    let rot_lbl = if phone_mode { "↻" } else { "↻ Rotate (R)" };
+                    let live_lbl = if self.live_running { "● Live" } else { "Paused" };
+                    if chip_button(ui, theme, self.live_running, live_lbl).clicked() {
+                        self.live_running = !self.live_running;
+                    }
+
+                    let rot_lbl = if phone_mode { "Rot" } else { "Rotate (R)" };
                     if ui.button(rot_lbl).clicked() {
                         if let Some(cid) = self.selected_comp {
                             if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == cid) {
@@ -232,7 +244,7 @@ impl CircuitLabState {
 
                     if phone_mode {
                         let ov_active = self.phone_overview_open && self.selected_comp.is_none();
-                        if ui.selectable_label(ov_active, "Box I/O").clicked() {
+                        if chip_button(ui, theme, ov_active, "Box I/O").clicked() {
                             self.phone_overview_open = !self.phone_overview_open;
                             if self.phone_overview_open {
                                 self.selected_comp = None;
@@ -240,33 +252,38 @@ impl CircuitLabState {
                         }
                     }
 
-                    ui.monospace(format!(
-                        "IN:{} OUT:{} {:.1}W",
-                        self.schematic.workspace_input_ports().len(),
-                        self.schematic.workspace_output_ports().len(),
-                        self.telemetry.total_power_w
-                    ));
+                    mono_badge(
+                        ui,
+                        theme,
+                        &format!(
+                            "IN:{}  OUT:{}  {:.1}W",
+                            self.schematic.workspace_input_ports().len(),
+                            self.schematic.workspace_output_ports().len(),
+                            self.telemetry.total_power_w
+                        ),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn_lbl = match (phone_mode, self.linked_module_id.is_some()) {
-                            (true, true) => "↻ Update Box",
-                            (true, false) => "📥 Import Box",
-                            (false, true) => "↻ Update Box in Physics",
-                            (false, false) => "📥 Import Box to Physics",
+                            (true, true) => "Update Box",
+                            (true, false) => "Import Box",
+                            (false, true) => "Update Box in Physics",
+                            (false, false) => "Import Box to Physics",
                         };
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(btn_lbl).color(Color32::WHITE).strong(),
                                 )
-                                .fill(Color32::from_rgb(22, 163, 74)),
+                                .fill(t.success)
+                                .stroke(Stroke::NONE),
                             )
                             .clicked()
                         {
                             action = CircuitLabAction::ImportToWorkspace;
                         }
                         if ui
-                            .button(if phone_mode { "← Sim" } else { "← Physics Tab" })
+                            .button(if phone_mode { "← Sim" } else { "← Physics Studio" })
                             .clicked()
                         {
                             action = CircuitLabAction::BackToPhysics;
@@ -278,23 +295,32 @@ impl CircuitLabState {
         // Component palette (left on desktop/tablet, bottom bar on phone).
         if phone_mode {
             egui::TopBottomPanel::bottom("circuit_palette_phone")
-                .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(6, 4)))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(t.bg_panel)
+                        .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                        .inner_margin(Margin::symmetric(6, 5)),
+                )
                 .show(ctx, |ui| {
                     egui::ScrollArea::horizontal().show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            self.palette_buttons(ui, true);
+                            self.palette_buttons(ui, theme, true);
                         });
                     });
                 });
         } else {
             egui::SidePanel::left("circuit_palette_left")
                 .resizable(false)
-                .default_width(136.0)
+                .default_width(148.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(t.bg_panel)
+                        .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                        .inner_margin(Margin::symmetric(8, 8)),
+                )
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.strong("Components");
-                        ui.add_space(4.0);
-                        self.palette_buttons(ui, false);
+                        self.palette_buttons(ui, theme, false);
                     });
                 });
         }
@@ -303,30 +329,48 @@ impl CircuitLabState {
         if !phone_mode || self.selected_comp.is_some() || self.phone_overview_open {
             if phone_mode {
                 egui::TopBottomPanel::bottom("circuit_inspector_phone")
-                    .max_height(210.0)
+                    .max_height(215.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(t.bg_panel)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                            .inner_margin(Margin::symmetric(10, 8)),
+                    )
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            ui.strong(if self.selected_comp.is_some() {
-                                "Component Properties"
-                            } else {
-                                "Box Terminals & Overview"
-                            });
+                            ui.label(
+                                RichText::new(if self.selected_comp.is_some() {
+                                    "COMPONENT PROPERTIES"
+                                } else {
+                                    "BOX TERMINALS & OVERVIEW"
+                                })
+                                .size(10.5)
+                                .strong()
+                                .color(t.text_muted),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("✕ Done").clicked() {
+                                if ui.small_button("Done").clicked() {
                                     self.selected_comp = None;
                                     self.phone_overview_open = false;
                                 }
                             });
                         });
-                        ui.separator();
-                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_inspector(ui));
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_inspector(ui, theme));
                     });
             } else {
                 egui::SidePanel::right("circuit_inspector_right")
                     .resizable(true)
-                    .default_width(275.0)
+                    .default_width(292.0)
+                    .min_width(250.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(t.bg_panel)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                            .inner_margin(Margin::symmetric(10, 10)),
+                    )
                     .show(ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_inspector(ui));
+                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_inspector(ui, theme));
                     });
             }
         }
@@ -341,51 +385,68 @@ impl CircuitLabState {
         action
     }
 
-    fn palette_buttons(&mut self, ui: &mut egui::Ui, compact: bool) {
+    fn palette_buttons(&mut self, ui: &mut egui::Ui, theme: StudioTheme, compact: bool) {
+        let t = theme_tokens(theme);
+        if !compact {
+            ui.label(RichText::new("TOOLS").size(10.0).strong().color(t.text_muted));
+            ui.add_space(3.0);
+        }
         for (tool, label, tip) in [
-            (LabTool::Select, "👆 Select", "Drag components & click switches"),
-            (LabTool::Wire, "➖ Wire", "Click or drag orthogonal copper traces"),
-            (LabTool::Erase, "🗑 Erase", "Click component or wire to remove"),
+            (LabTool::Select, "Select", "Drag components & click switches"),
+            (LabTool::Wire, "Wire", "Click or drag orthogonal copper traces"),
+            (LabTool::Erase, "Erase", "Click component or wire to remove"),
         ] {
             let active = self.tool == tool;
+            let fill = if active { t.accent_soft } else { t.bg_card };
+            let stroke = Stroke::new(1.0_f32, if active { t.accent_stroke } else { t.border_subtle });
+            let txt = if active { t.accent_text } else { t.text_primary };
             let resp = ui
                 .add_sized(
-                    [if compact { 78.0 } else { 120.0 }, 26.0],
-                    egui::Button::new(RichText::new(label).color(if active {
-                        Color32::WHITE
-                    } else {
-                        ui.visuals().text_color()
-                    }))
-                    .fill(if active {
-                        Color32::from_rgb(37, 99, 235)
-                    } else {
-                        ui.visuals().widgets.inactive.bg_fill
-                    }),
+                    [if compact { 68.0 } else { 130.0 }, 26.0],
+                    egui::Button::new(RichText::new(label).size(11.5).color(txt))
+                        .fill(fill)
+                        .stroke(stroke),
                 )
                 .on_hover_text(tip);
+            if active && !compact {
+                let bar = Rect::from_min_max(
+                    Pos2::new(resp.rect.left() + 1.0, resp.rect.top() + 4.0),
+                    Pos2::new(resp.rect.left() + 3.5, resp.rect.bottom() - 4.0),
+                );
+                ui.painter().rect_filled(bar, 1.5, t.accent);
+            }
             if resp.clicked() {
                 self.tool = tool;
                 self.wire_start = None;
             }
         }
-        ui.separator();
+        if compact {
+            toolbar_divider(ui, theme);
+        } else {
+            ui.add_space(8.0);
+            ui.label(RichText::new("COMPONENTS").size(10.0).strong().color(t.text_muted));
+            ui.add_space(3.0);
+        }
         for &(idx, name, tip) in PALETTE_ITEMS {
             let active = self.tool == LabTool::Place(idx);
+            let fill = if active { t.accent_soft } else { t.bg_card };
+            let stroke = Stroke::new(1.0_f32, if active { t.accent_stroke } else { t.border_subtle });
+            let txt = if active { t.accent_text } else { t.text_primary };
             let resp = ui
                 .add_sized(
-                    [if compact { 76.0 } else { 120.0 }, 25.0],
-                    egui::Button::new(RichText::new(name).color(if active {
-                        Color32::WHITE
-                    } else {
-                        ui.visuals().text_color()
-                    }))
-                    .fill(if active {
-                        Color32::from_rgb(14, 116, 144)
-                    } else {
-                        ui.visuals().widgets.inactive.bg_fill
-                    }),
+                    [if compact { 72.0 } else { 130.0 }, 25.0],
+                    egui::Button::new(RichText::new(name).size(11.3).color(txt))
+                        .fill(fill)
+                        .stroke(stroke),
                 )
                 .on_hover_text(tip);
+            if active && !compact {
+                let bar = Rect::from_min_max(
+                    Pos2::new(resp.rect.left() + 1.0, resp.rect.top() + 4.0),
+                    Pos2::new(resp.rect.left() + 3.5, resp.rect.bottom() - 4.0),
+                );
+                ui.painter().rect_filled(bar, 1.5, t.accent);
+            }
             if resp.clicked() {
                 self.tool = LabTool::Place(idx);
                 self.wire_start = None;
@@ -393,137 +454,167 @@ impl CircuitLabState {
         }
     }
 
-    fn ui_inspector(&mut self, ui: &mut egui::Ui) {
+    fn ui_inspector(&mut self, ui: &mut egui::Ui, theme: StudioTheme) {
+        let t = theme_tokens(theme);
         if let Some(cid) = self.selected_comp {
             let reading = self.telemetry.comp_readings.get(&cid).copied();
             let mut want_delete = false;
             if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == cid) {
-                ui.heading(&c.label);
-                ui.horizontal(|ui| {
-                    ui.label("Label:");
-                    ui.text_edit_singleline(&mut c.label);
+                section_card(ui, theme, "COMPONENT", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Label").color(t.text_secondary));
+                        ui.text_edit_singleline(&mut c.label);
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Rotate 90°").clicked() {
+                            c.rot = (c.rot + 1) % 4;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Delete").color(t.danger))
+                                    .fill(t.danger_soft)
+                                    .stroke(Stroke::new(1.0_f32, t.danger_stroke)),
+                            )
+                            .clicked()
+                        {
+                            want_delete = true;
+                        }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("↻ Rotate 90°").clicked() {
-                        c.rot = (c.rot + 1) % 4;
-                    }
-                    if ui.button("✕ Delete").clicked() {
-                        want_delete = true;
-                    }
-                });
-                ui.separator();
-
-                match &mut c.kind {
-                    CircuitCompKind::Battery {
-                        voltage,
-                        r_internal,
-                        capacity_wh,
-                        soc,
-                    } => {
-                        ui.add(egui::Slider::new(voltage, 1.5..=48.0).text("V_nom (V)"));
-                        ui.add(egui::Slider::new(r_internal, 0.05..=5.0).text("R_int (Ω)"));
-                        ui.add(egui::Slider::new(capacity_wh, 1.0..=200.0).text("Cap (Wh)"));
-                        ui.add(egui::Slider::new(soc, 0.0..=1.0).text("Charge SOC"));
-                    }
-                    CircuitCompKind::SolarPanel {
-                        v_oc,
-                        i_sc,
-                        irradiance,
-                    } => {
-                        ui.add(egui::Slider::new(v_oc, 3.0..=36.0).text("V_oc (V)"));
-                        ui.add(egui::Slider::new(i_sc, 0.2..=15.0).text("I_sc (A)"));
-                        ui.add(egui::Slider::new(irradiance, 0.0..=1.5).text("Sun Level"));
-                    }
-                    CircuitCompKind::Dynamo {
-                        k_emf,
-                        r_internal,
-                        manual_omega,
-                    } => {
-                        ui.add(egui::Slider::new(k_emf, 0.2..=10.0).text("k_emf (V·s/rad)"));
-                        ui.add(egui::Slider::new(r_internal, 0.1..=5.0).text("R_int (Ω)"));
-                        ui.add(egui::Slider::new(manual_omega, 0.0..=25.0).text("Lab Test ω"));
-                        ui.small("Becomes a Shaft Input pin when imported.");
-                    }
-                    CircuitCompKind::Resistor { resistance } => {
-                        ui.add(
-                            egui::DragValue::new(resistance)
-                                .speed(0.5)
-                                .range(0.1..=10000.0)
-                                .suffix(" Ω"),
-                        );
-                    }
-                    CircuitCompKind::Potentiometer { r_total, position } => {
-                        ui.add(egui::Slider::new(position, 0.0..=1.0).text("Wiper %"));
-                        ui.add(
-                            egui::DragValue::new(r_total)
-                                .speed(1.0)
-                                .range(1.0..=1000.0)
-                                .prefix("Max ")
-                                .suffix(" Ω"),
-                        );
-                    }
-                    CircuitCompKind::Capacitor {
-                        capacitance,
-                        voltage,
-                    } => {
-                        ui.add(egui::Slider::new(capacitance, 0.001..=1.0).logarithmic(true).text("C (F)"));
-                        ui.monospace(format!("Stored V = {voltage:.2} V"));
-                    }
-                    CircuitCompKind::Diode { v_forward } => {
-                        ui.add(egui::Slider::new(v_forward, 0.2..=3.3).text("V_f (V)"));
-                    }
-                    CircuitCompKind::Switch { closed } => {
-                        ui.checkbox(closed, if *closed { "Closed (ON)" } else { "Open (OFF)" });
-                    }
-                    CircuitCompKind::Lamp { resistance } => {
-                        ui.add(egui::Slider::new(resistance, 1.0..=100.0).text("R_lamp (Ω)"));
-                    }
-                    CircuitCompKind::PortInput {
-                        port_name,
-                        mode,
-                        k_scale,
-                    } => {
-                        ui.horizontal(|ui| {
-                            ui.label("Port Name:");
-                            ui.text_edit_singleline(port_name);
-                        });
-                        egui::ComboBox::from_label("Input Signal")
-                            .selected_text(mode.label())
-                            .show_ui(ui, |ui| {
-                                for m in [
-                                    PortInputMode::Generator,
-                                    PortInputMode::LightSensor,
-                                    PortInputMode::SwitchGate,
-                                ] {
-                                    ui.selectable_value(mode, m, m.label());
-                                }
+                ui.add_space(8.0);
+                section_card(ui, theme, "PARAMETERS", |ui| {
+                    match &mut c.kind {
+                        CircuitCompKind::Battery {
+                            voltage,
+                            r_internal,
+                            capacity_wh,
+                            soc,
+                        } => {
+                            ui.add(egui::Slider::new(voltage, 1.5..=48.0).text("V_nom (V)"));
+                            ui.add(egui::Slider::new(r_internal, 0.05..=5.0).text("R_int (Ω)"));
+                            ui.add(egui::Slider::new(capacity_wh, 1.0..=200.0).text("Cap (Wh)"));
+                            ui.add(egui::Slider::new(soc, 0.0..=1.0).text("Charge SOC"));
+                        }
+                        CircuitCompKind::SolarPanel {
+                            v_oc,
+                            i_sc,
+                            irradiance,
+                        } => {
+                            ui.add(egui::Slider::new(v_oc, 3.0..=36.0).text("V_oc (V)"));
+                            ui.add(egui::Slider::new(i_sc, 0.2..=15.0).text("I_sc (A)"));
+                            ui.add(egui::Slider::new(irradiance, 0.0..=1.5).text("Sun Level"));
+                        }
+                        CircuitCompKind::Dynamo {
+                            k_emf,
+                            r_internal,
+                            manual_omega,
+                        } => {
+                            ui.add(egui::Slider::new(k_emf, 0.2..=10.0).text("k_emf (V·s/rad)"));
+                            ui.add(egui::Slider::new(r_internal, 0.1..=5.0).text("R_int (Ω)"));
+                            ui.add(egui::Slider::new(manual_omega, 0.0..=25.0).text("Lab Test ω"));
+                            ui.label(
+                                RichText::new("Becomes a Shaft Input pin when imported.")
+                                    .size(10.5)
+                                    .color(t.text_muted),
+                            );
+                        }
+                        CircuitCompKind::Resistor { resistance } => {
+                            ui.horizontal(|ui| {
+                                ui.label("Resistance");
+                                ui.add(
+                                    egui::DragValue::new(resistance)
+                                        .speed(0.5)
+                                        .range(0.1..=10000.0)
+                                        .suffix(" Ω"),
+                                );
                             });
-                        ui.add(egui::Slider::new(k_scale, 0.2..=12.0).text("Gain"));
+                        }
+                        CircuitCompKind::Potentiometer { r_total, position } => {
+                            ui.add(egui::Slider::new(position, 0.0..=1.0).text("Wiper %"));
+                            ui.horizontal(|ui| {
+                                ui.label("Total R");
+                                ui.add(
+                                    egui::DragValue::new(r_total)
+                                        .speed(1.0)
+                                        .range(1.0..=1000.0)
+                                        .suffix(" Ω"),
+                                );
+                            });
+                        }
+                        CircuitCompKind::Capacitor {
+                            capacitance,
+                            voltage,
+                        } => {
+                            ui.add(
+                                egui::Slider::new(capacitance, 0.001..=1.0)
+                                    .logarithmic(true)
+                                    .text("C (F)"),
+                            );
+                            ui.monospace(format!("Stored V = {voltage:.2} V"));
+                        }
+                        CircuitCompKind::Diode { v_forward } => {
+                            ui.add(egui::Slider::new(v_forward, 0.2..=3.3).text("V_f (V)"));
+                        }
+                        CircuitCompKind::Switch { closed } => {
+                            ui.checkbox(closed, if *closed { "Closed (ON)" } else { "Open (OFF)" });
+                        }
+                        CircuitCompKind::Lamp { resistance } => {
+                            ui.add(egui::Slider::new(resistance, 1.0..=100.0).text("R_lamp (Ω)"));
+                        }
+                        CircuitCompKind::PortInput {
+                            port_name,
+                            mode,
+                            k_scale,
+                        } => {
+                            ui.horizontal(|ui| {
+                                ui.label("Port Name");
+                                ui.text_edit_singleline(port_name);
+                            });
+                            egui::ComboBox::from_label("Input Signal")
+                                .selected_text(mode.label())
+                                .show_ui(ui, |ui| {
+                                    for m in [
+                                        PortInputMode::Generator,
+                                        PortInputMode::LightSensor,
+                                        PortInputMode::SwitchGate,
+                                    ] {
+                                        ui.selectable_value(mode, m, m.label());
+                                    }
+                                });
+                            ui.add(egui::Slider::new(k_scale, 0.2..=12.0).text("Gain"));
+                        }
+                        CircuitCompKind::PortOutput {
+                            port_name,
+                            test_load_ohms,
+                        } => {
+                            ui.horizontal(|ui| {
+                                ui.label("Port Name");
+                                ui.text_edit_singleline(port_name);
+                            });
+                            ui.add(
+                                egui::Slider::new(test_load_ohms, 0.0..=100.0)
+                                    .text("Lab Test Load (Ω)"),
+                            );
+                            ui.label(
+                                RichText::new("0 Ω = open voltmeter in lab; uses real device R in Physics.")
+                                    .size(10.5)
+                                    .color(t.text_muted),
+                            );
+                        }
+                        CircuitCompKind::Ground => {
+                            ui.label(RichText::new("Reference 0.00 V net.").color(t.text_secondary));
+                        }
                     }
-                    CircuitCompKind::PortOutput {
-                        port_name,
-                        test_load_ohms,
-                    } => {
-                        ui.horizontal(|ui| {
-                            ui.label("Port Name:");
-                            ui.text_edit_singleline(port_name);
-                        });
-                        ui.add(
-                            egui::Slider::new(test_load_ohms, 0.0..=100.0)
-                                .text("Lab Test Load (Ω)"),
-                        );
-                        ui.small("0 Ω = open voltmeter in lab; uses real device R in Physics.");
-                    }
-                    CircuitCompKind::Ground => {
-                        ui.label("Reference 0.00 V net.");
-                    }
-                }
+                });
 
                 if let Some((v, i, p)) = reading {
-                    ui.separator();
-                    ui.monospace(format!("ΔV = {v:+.2} V"));
-                    ui.monospace(format!("I  = {i:+.3} A"));
-                    ui.monospace(format!("P  = {p:.2} W"));
+                    ui.add_space(8.0);
+                    section_card(ui, theme, "LIVE READINGS", |ui| {
+                        ui.monospace(format!("ΔV  =  {v:+.2} V"));
+                        ui.monospace(format!("I   =  {i:+.3} A"));
+                        ui.monospace(format!("P   =  {p:.2} W"));
+                    });
                 }
             }
             if want_delete {
@@ -533,22 +624,43 @@ impl CircuitLabState {
             return;
         }
 
-        ui.strong("Schematic Overview");
-        ui.label("Select any component to edit, or pick a component/wire tool on the left.");
-        ui.small("Tip: Click a Switch directly on the grid to flip ON/OFF. Drag or click two grid points with Wire to route traces.");
-        ui.separator();
-        ui.strong("Workspace Box Terminals");
-        for (_id, name, mode) in self.schematic.workspace_input_ports() {
-            ui.monospace(format!("IN  • {name} ({})", mode.label()));
-        }
-        for o in &self.telemetry.outputs {
-            ui.monospace(format!(
-                "OUT • {} : {:.2}V  {:.2}A  {:.1}W",
-                o.port_name, o.voltage, o.current, o.power
-            ));
-        }
-        ui.separator();
-        if ui.button("🗑 Clear Schematic").clicked() {
+        section_card(ui, theme, "SCHEMATIC OVERVIEW", |ui| {
+            ui.label(
+                RichText::new("Select any component to edit, or choose a tool/part from the left dock.")
+                    .color(t.text_secondary),
+            );
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("Click a Switch on the grid to toggle ON/OFF. Drag or click two points with Wire to route traces.")
+                    .size(11.0)
+                    .color(t.text_muted),
+            );
+        });
+        ui.add_space(8.0);
+        section_card(ui, theme, "WORKSPACE BOX TERMINALS", |ui| {
+            let inputs = self.schematic.workspace_input_ports();
+            if inputs.is_empty() && self.telemetry.outputs.is_empty() {
+                ui.label(RichText::new("No external I/O ports defined.").color(t.text_muted));
+            }
+            for (_id, name, mode) in inputs {
+                ui.monospace(format!("IN   {name} ({})", mode.label()));
+            }
+            for o in &self.telemetry.outputs {
+                ui.monospace(format!(
+                    "OUT  {} : {:.2}V  {:.2}A  {:.1}W",
+                    o.port_name, o.voltage, o.current, o.power
+                ));
+            }
+        });
+        ui.add_space(8.0);
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Clear Schematic").color(t.danger))
+                    .fill(t.danger_soft)
+                    .stroke(Stroke::new(1.0_f32, t.danger_stroke)),
+            )
+            .clicked()
+        {
             self.load_template(CircuitTemplate::Blank);
         }
     }
@@ -577,47 +689,32 @@ impl CircuitLabState {
         let resp = ui.allocate_rect(avail, Sense::click_and_drag());
         let painter = ui.painter_at(avail);
 
+        let t = theme_tokens(theme);
         let (bg, grid_col, axis_col, txt_col) = match theme {
-            StudioTheme::LiquidRust => (
-                Color32::from_rgb(15, 9, 13),
-                Color32::from_rgba_unmultiplied(128, 72, 54, 72),
-                Color32::from_rgba_unmultiplied(210, 118, 76, 110),
-                Color32::from_rgb(255, 245, 238),
-            ),
             StudioTheme::PaperLight => (
-                Color32::from_rgb(246, 249, 253),
+                t.bg_canvas,
                 Color32::from_rgba_unmultiplied(148, 163, 184, 70),
                 Color32::from_rgba_unmultiplied(100, 116, 139, 120),
-                Color32::from_rgb(15, 23, 42),
+                t.text_primary,
             ),
             StudioTheme::SlateDark | StudioTheme::Blueprint => (
-                Color32::from_rgb(13, 19, 29),
-                Color32::from_rgba_unmultiplied(71, 85, 105, 70),
-                Color32::from_rgba_unmultiplied(100, 116, 139, 110),
-                Color32::from_rgb(226, 232, 240),
+                t.bg_canvas,
+                Color32::from_rgba_unmultiplied(71, 85, 105, 65),
+                Color32::from_rgba_unmultiplied(100, 116, 139, 105),
+                t.text_primary,
             ),
         };
         painter.rect_filled(avail, 0.0, bg);
 
-        // Floating zoom/fit pill (rendered first in Foreground so touches on it don't place parts).
-        let pill_bg = match theme {
-            StudioTheme::LiquidRust => Color32::from_rgba_unmultiplied(26, 15, 20, 220),
-            StudioTheme::PaperLight => Color32::from_rgba_unmultiplied(255, 255, 255, 225),
-            StudioTheme::SlateDark | StudioTheme::Blueprint => {
-                Color32::from_rgba_unmultiplied(15, 22, 33, 215)
-            }
-        };
+        // Floating matte zoom/fit pill (rendered first in Foreground so touches on it don't place parts).
         let zoom_pill = egui::Area::new(egui::Id::new("circuit_zoom_pill"))
-            .fixed_pos(Pos2::new((avail.max.x - 104.0).max(avail.min.x + 8.0), avail.min.y + 8.0))
+            .fixed_pos(Pos2::new((avail.max.x - 106.0).max(avail.min.x + 8.0), avail.min.y + 8.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
-                    .fill(pill_bg)
-                    .corner_radius(CornerRadius::same(8))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        ui.visuals().widgets.noninteractive.bg_stroke.color,
-                    ))
+                    .fill(t.bg_panel)
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, t.border_strong))
                     .inner_margin(Margin::symmetric(6, 3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
