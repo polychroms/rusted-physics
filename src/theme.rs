@@ -395,6 +395,7 @@ pub enum ToolIconKind {
     Box,
     Circle,
     Ramp,
+    Seesaw,
     Wall,
     Polygon,
     Cogwheel,
@@ -440,6 +441,21 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, kind: ToolIconKind, color:
                 Pos2::new(r.left(), r.bottom() - 1.0),
             ];
             painter.add(egui::Shape::line(pts, s));
+        }
+        ToolIconKind::Seesaw => {
+            // Triangular fulcrum at bottom-center + tilted beam + pivot dot.
+            let apex = Pos2::new(c.x, c.y + 1.5);
+            let tri = vec![
+                Pos2::new(c.x - 4.0, r.bottom() - 1.0),
+                Pos2::new(c.x + 4.0, r.bottom() - 1.0),
+                apex,
+                Pos2::new(c.x - 4.0, r.bottom() - 1.0),
+            ];
+            painter.add(egui::Shape::line(tri, Stroke::new(1.5_f32, color)));
+            let beam_l = Pos2::new(r.left() + 0.5, c.y - 2.0);
+            let beam_r = Pos2::new(r.right() - 0.5, c.y + 4.5);
+            painter.line_segment([beam_l, beam_r], Stroke::new(2.2_f32, color));
+            painter.circle_filled(apex, 1.8, color);
         }
         ToolIconKind::Polygon => {
             let rad = r.width().min(r.height()) * 0.48;

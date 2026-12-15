@@ -104,6 +104,7 @@ enum Tool {
     Box,
     Circle,
     Ramp,
+    Seesaw,
     Wall,
     Polygon,
     Cogwheel,
@@ -127,6 +128,7 @@ impl Tool {
         (Tool::Box, "Block", "B", ToolIconKind::Box),
         (Tool::Circle, "Ball", "C", ToolIconKind::Circle),
         (Tool::Ramp, "Ramp", "R", ToolIconKind::Ramp),
+        (Tool::Seesaw, "Seesaw", "J", ToolIconKind::Seesaw),
         (Tool::Wall, "Wall", "W", ToolIconKind::Wall),
         (Tool::Polygon, "Polygon", "O", ToolIconKind::Polygon),
         (Tool::Cogwheel, "Cog", "K", ToolIconKind::Cogwheel),
@@ -150,6 +152,7 @@ impl Tool {
             Tool::Box => "Click and drag to draw a dynamic rectangular block",
             Tool::Circle => "Click center and drag outward to draw a dynamic sphere/cylinder",
             Tool::Ramp => "Click and drag to draw an inclined plane (drag left or right to flip slope)",
+            Tool::Seesaw => "Click to place a seesaw, or drag horizontally to size span & lever arm",
             Tool::Wall => "Click and drag to draw a fixed static wall, shelf, or platform",
             Tool::Polygon => "Click vertices then click start / double-click / Enter to close (or pick N-gon/Star/L-Bar + Dynamic/Static in HUD)",
             Tool::Cogwheel => "Click center and drag outward to draw a cogwheel (snaps & meshes automatically near another gear)",
@@ -212,6 +215,9 @@ enum DragState {
         center: Vec2,
     },
     CreateRamp {
+        start: Vec2,
+    },
+    CreateSeesaw {
         start: Vec2,
     },
     CreateLink {
@@ -357,6 +363,8 @@ pub struct RustedPhysicsApp {
     cog_pin_axle: bool,
     cog_auto_mesh_teeth: bool,
     wheel_grip: f64,
+    seesaw_pivot_ratio: f64,
+    seesaw_fulcrum_height: f64,
     workspace_tab: WorkspaceTab,
     circuit_lab: CircuitLabState,
     electric_mode: ElectricPlaceMode,
@@ -495,6 +503,8 @@ impl RustedPhysicsApp {
             cog_pin_axle: true,
             cog_auto_mesh_teeth: false,
             wheel_grip: 1.0,
+            seesaw_pivot_ratio: 0.0,
+            seesaw_fulcrum_height: 1.1,
             workspace_tab: WorkspaceTab::Physics,
             circuit_lab: CircuitLabState::default(),
             electric_mode: ElectricPlaceMode::Wire,
@@ -866,6 +876,9 @@ impl RustedPhysicsApp {
                 }
                 if i.key_pressed(Key::R) {
                     set_tool(Tool::Ramp, &mut self.tool, &mut self.drag);
+                }
+                if i.key_pressed(Key::J) {
+                    set_tool(Tool::Seesaw, &mut self.tool, &mut self.drag);
                 }
                 if i.key_pressed(Key::W) {
                     set_tool(Tool::Wall, &mut self.tool, &mut self.drag);
@@ -1737,7 +1750,7 @@ impl RustedPhysicsApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.5;
+                            ui.spacing_mut().item_spacing.y = 2.0;
 
                             for &(tool, label, key, icon) in Tool::ALL {
                                 if matches!(tool, Tool::Box | Tool::Spring) {
@@ -1750,7 +1763,7 @@ impl RustedPhysicsApp {
                                     ui.add_space(2.0);
                                 }
                                 let active = self.tool == tool;
-                                let size = EguiVec2::new(52.0, 35.0);
+                                let size = EguiVec2::new(52.0, 33.0);
                                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                                 let hovered = resp.hovered();
 
@@ -2204,7 +2217,7 @@ impl RustedPhysicsApp {
                 || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
         if matches!(
             self.tool,
-            Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric | Tool::Belt
+            Tool::Seesaw | Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric | Tool::Belt
         ) || show_density
         {
             egui::TopBottomPanel::bottom("phone_tool_opts")
@@ -2218,6 +2231,27 @@ impl RustedPhysicsApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
+                                if matches!(self.tool, Tool::Seesaw) {
+                                    ui.label(RichText::new("Pivot:").weak().size(11.5));
+                                    for (lbl, ratio) in [
+                                        ("Center 1:1", 0.0_f64),
+                                        ("Lever 2:1", 1.0 / 6.0),
+                                        ("Lever 3:1", 0.25),
+                                    ] {
+                                        let active = (self.seesaw_pivot_ratio - ratio).abs() < 0.01;
+                                        if ui.selectable_label(active, lbl).clicked() {
+                                            self.seesaw_pivot_ratio = ratio;
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(RichText::new("H:").weak().size(11.5));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.seesaw_fulcrum_height)
+                                            .speed(0.05)
+                                            .range(0.35..=4.0)
+                                            .suffix(" m"),
+                                    );
+                                }
                                 if matches!(self.tool, Tool::Belt) {
                                     for mode in [BeltPlaceMode::BeltLoop, BeltPlaceMode::Connector] {
                                         if ui
@@ -4971,6 +5005,7 @@ impl RustedPhysicsApp {
                     ui.monospace("Atwood      a = |m2−m1|/(m1+m2) · g");
                     ui.monospace("Spring SHM  T = 2π √(m / k)");
                     ui.monospace("Pendulum    T ≈ 2π √(L / g)");
+                    ui.monospace("Seesaw      Στ = m1·g·d1 − m2·g·d2 = 0");
                     ui.monospace("Archimedes  FA = ρ_fluid · V_sub · g");
                     ui.monospace("Projectile  R = v0² sin(2θ) / g");
                 });
@@ -5529,7 +5564,7 @@ impl RustedPhysicsApp {
                         || (matches!(self.tool, Tool::Polygon) && !self.poly_static);
                 if matches!(
                     self.tool,
-                    Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric | Tool::Belt
+                    Tool::Seesaw | Tool::Polygon | Tool::Cogwheel | Tool::Wheel | Tool::Electric | Tool::Belt
                 ) || show_density_hud
                 {
                     ui.add_space(6.0);
@@ -5537,6 +5572,27 @@ impl RustedPhysicsApp {
                         ui.set_max_width(inner_max_w);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
+                            if matches!(self.tool, Tool::Seesaw) {
+                                ui.label(RichText::new("Lever Pivot").size(10.8).color(t.text_muted));
+                                for (lbl, ratio) in [
+                                    ("Center 1:1", 0.0_f64),
+                                    ("Lever 2:1", 1.0 / 6.0),
+                                    ("Lever 3:1", 0.25),
+                                ] {
+                                    let active = (self.seesaw_pivot_ratio - ratio).abs() < 0.01;
+                                    if chip_button(ui, theme, active, lbl).clicked() {
+                                        self.seesaw_pivot_ratio = ratio;
+                                    }
+                                }
+                                toolbar_divider(ui, theme);
+                                ui.label(RichText::new("Fulcrum H").size(10.8).color(t.text_muted));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.seesaw_fulcrum_height)
+                                        .speed(0.05)
+                                        .range(0.35..=4.0)
+                                        .suffix(" m"),
+                                );
+                            }
                             if matches!(self.tool, Tool::Belt) {
                                 ui.label(RichText::new("Mode").size(10.8).color(t.text_muted));
                                 for mode in [BeltPlaceMode::BeltLoop, BeltPlaceMode::Connector] {
@@ -5897,7 +5953,7 @@ impl RustedPhysicsApp {
                             ("G", "Toggle telemetry & phase-space drawer"),
                             ("0 / Home", "Auto-fit camera to scene"),
                             ("V / M", "Select & Handles / Ruler & Protractor"),
-                            ("B / C / R / W / O / K / T / P / U / E", "Block / Ball / Ramp / Wall / Poly / Cog / Wheel / Pulley / Water / Electric"),
+                            ("B / C / R / J / W / O / K / T / P / U / E", "Block / Ball / Ramp / Seesaw / Wall / Poly / Cog / Wheel / Pulley / Water / Electric"),
                             ("S / L / N / D / H / F / I", "Spring / Cable / Belt / Rod / Pin / Force / Launch v0"),
                             ("Enter / Backspace (Poly)", "Finish / Undo point while drawing custom polygon"),
                             ("Right-Click Body", "Quick material & body context menu"),
@@ -6783,6 +6839,11 @@ impl RustedPhysicsApp {
                         start: self.snap_point(world_pos),
                     };
                 }
+                Tool::Seesaw => {
+                    self.drag = DragState::CreateSeesaw {
+                        start: self.snap_point(world_pos),
+                    };
+                }
                 Tool::Polygon => match self.poly_mode {
                     PolyDrawMode::FreeDraw => {
                         self.drag = DragState::DrawPolygon {
@@ -7485,6 +7546,30 @@ impl RustedPhysicsApp {
                     self.selection = Some(Selection::Body(id));
                     self.commit_edit();
                 }
+                DragState::CreateSeesaw { start } => {
+                    let end = self.snap_point(world_pos);
+                    let dx = end.x - start.x;
+                    let ratio = self.seesaw_pivot_ratio.clamp(-0.35, 0.35);
+                    let (pivot_x, base_y, len) = if dx.abs() < 0.35 {
+                        (start.x, start.y, 5.0)
+                    } else {
+                        let min_x = start.x.min(end.x);
+                        let max_x = start.x.max(end.x);
+                        let span = (max_x - min_x).clamp(1.6, 18.0);
+                        let cx = 0.5 * (min_x + max_x);
+                        (cx + ratio * span, start.y.min(end.y), span)
+                    };
+                    self.push_undo();
+                    let (_fulc_id, plank_id, _pin_id) = self.scene.add_seesaw(
+                        pivot_x,
+                        base_y,
+                        len,
+                        self.seesaw_fulcrum_height,
+                        ratio,
+                    );
+                    self.selection = Some(Selection::Body(plank_id));
+                    self.commit_edit();
+                }
                 DragState::CreatePolyShape { center, mode } => {
                     let end = self.snap_point(world_pos);
                     let wverts = mode.vertices_around(center, end);
@@ -7834,6 +7919,42 @@ impl RustedPhysicsApp {
                 painter.circle_stroke(sp, r_px, Stroke::new(1.8_f32, pal.selection));
             }
         }
+        if matches!(self.tool, Tool::Seesaw) && matches!(self.drag, DragState::None) {
+            let p = self.snap_point(world_pos);
+            let len = 5.0;
+            let ratio = self.seesaw_pivot_ratio.clamp(-0.35, 0.35);
+            let h_fulc = self.seesaw_fulcrum_height.clamp(0.35, 4.0);
+            let half_base = (h_fulc * 0.65).clamp(0.28, 1.4);
+            let apex = Vec2::new(p.x, p.y + h_fulc);
+            let tri = [
+                self.camera.world_to_screen(Vec2::new(p.x - half_base, p.y), rect),
+                self.camera.world_to_screen(Vec2::new(p.x + half_base, p.y), rect),
+                self.camera.world_to_screen(apex, rect),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                tri.to_vec(),
+                Color32::from_rgba_unmultiplied(100, 116, 139, 55),
+                Stroke::new(1.2_f32, pal.selection),
+            ));
+            let cx = p.x - ratio * len;
+            let thickness = (len * 0.036).clamp(0.14, 0.28);
+            let tl = self.camera.world_to_screen(
+                Vec2::new(cx - len * 0.5, apex.y + thickness * 0.5),
+                rect,
+            );
+            let br = self.camera.world_to_screen(
+                Vec2::new(cx + len * 0.5, apex.y - thickness * 0.5),
+                rect,
+            );
+            painter.rect(
+                Rect::from_two_pos(tl, br),
+                2.0,
+                Color32::from_rgba_unmultiplied(180, 122, 70, 65),
+                Stroke::new(1.4_f32, pal.selection),
+                egui::StrokeKind::Outside,
+            );
+            painter.circle_filled(self.camera.world_to_screen(apex, rect), 3.0, pal.selection);
+        }
 
         match &self.drag {
             DragState::CreateBox { start, is_wall } => {
@@ -8007,6 +8128,60 @@ impl RustedPhysicsApp {
                 ));
                 let ang = height.atan2(base).to_degrees();
                 let txt = format!("α = {ang:.1}° ({base:.2}×{height:.2} m)");
+                draw_badge(
+                    painter,
+                    hover_screen + EguiVec2::new(14.0, -16.0),
+                    &txt,
+                    pal.selection,
+                    &pal,
+                );
+            }
+            DragState::CreateSeesaw { start } => {
+                let end = self.snap_point(world_pos);
+                let dx = end.x - start.x;
+                let ratio = self.seesaw_pivot_ratio.clamp(-0.35, 0.35);
+                let (pivot_x, base_y, len) = if dx.abs() < 0.35 {
+                    (start.x, start.y, 5.0)
+                } else {
+                    let min_x = start.x.min(end.x);
+                    let max_x = start.x.max(end.x);
+                    let span = (max_x - min_x).clamp(1.6, 18.0);
+                    let cx = 0.5 * (min_x + max_x);
+                    (cx + ratio * span, start.y.min(end.y), span)
+                };
+                let h_fulc = self.seesaw_fulcrum_height.clamp(0.35, 4.0);
+                let half_base = (h_fulc * 0.65).clamp(0.28, 1.4);
+                let apex = Vec2::new(pivot_x, base_y + h_fulc);
+                let tri = [
+                    self.camera.world_to_screen(Vec2::new(pivot_x - half_base, base_y), rect),
+                    self.camera.world_to_screen(Vec2::new(pivot_x + half_base, base_y), rect),
+                    self.camera.world_to_screen(apex, rect),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    tri.to_vec(),
+                    Color32::from_rgba_unmultiplied(100, 116, 139, 95),
+                    Stroke::new(1.8_f32, pal.selection),
+                ));
+                let cx = pivot_x - ratio * len;
+                let thickness = (len * 0.036).clamp(0.14, 0.28);
+                let tl = self.camera.world_to_screen(
+                    Vec2::new(cx - len * 0.5, apex.y + thickness * 0.5),
+                    rect,
+                );
+                let br = self.camera.world_to_screen(
+                    Vec2::new(cx + len * 0.5, apex.y - thickness * 0.5),
+                    rect,
+                );
+                painter.rect(
+                    Rect::from_two_pos(tl, br),
+                    2.0,
+                    Color32::from_rgba_unmultiplied(180, 122, 70, 120),
+                    Stroke::new(2.0_f32, pal.selection),
+                    egui::StrokeKind::Outside,
+                );
+                let sapex = self.camera.world_to_screen(apex, rect);
+                painter.circle_filled(sapex, 4.0, pal.selection);
+                let txt = format!("Seesaw {len:.2} m · H={h_fulc:.2} m");
                 draw_badge(
                     painter,
                     hover_screen + EguiVec2::new(14.0, -16.0),
@@ -8421,6 +8596,8 @@ mod tests {
             cog_pin_axle: true,
             cog_auto_mesh_teeth: false,
             wheel_grip: 1.0,
+            seesaw_pivot_ratio: 0.0,
+            seesaw_fulcrum_height: 1.1,
             workspace_tab: WorkspaceTab::Physics,
             circuit_lab: CircuitLabState::default(),
             electric_mode: ElectricPlaceMode::Wire,
@@ -8975,5 +9152,92 @@ mod tests {
             app.scene.bodies.last().unwrap().shape,
             Shape::Circle { .. }
         ));
+    }
+
+    #[test]
+    fn seesaw_tool_drag_and_tap_creates_fulcrum_plank_and_pin() {
+        let mut app = new_test_app();
+        app.view.snap_to_grid = false;
+        app.need_fit = false;
+        app.camera.center = Vec2::new(0.0, 4.0);
+        app.camera.ppm = 40.0;
+        let initial_bodies = app.scene.bodies.len();
+        let initial_pins = app.scene.pins.len();
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(900.0, 600.0));
+        let touch_raw = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(rect),
+            events,
+            ..Default::default()
+        };
+
+        // Initial layout frame so CentralPanel rect is registered.
+        let _ = ctx.run(touch_raw(vec![]), |c| app.ui_canvas(c, false));
+
+        // 1. Tap with Seesaw tool creates a default ~5m seesaw (2 bodies + 1 pin).
+        app.tool = Tool::Seesaw;
+        let tap = Pos2::new(400.0, 350.0);
+        let _ = ctx.run(
+            touch_raw(vec![egui::Event::PointerMoved(tap)]),
+            |c| app.ui_canvas(c, false),
+        );
+        let _ = ctx.run(
+            touch_raw(vec![egui::Event::PointerButton {
+                pos: tap,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |c| app.ui_canvas(c, false),
+        );
+        assert!(
+            matches!(app.drag, DragState::CreateSeesaw { .. }),
+            "expected CreateSeesaw after press, got {:?}",
+            app.drag
+        );
+        let _ = ctx.run(
+            touch_raw(vec![egui::Event::PointerButton {
+                pos: tap,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |c| app.ui_canvas(c, false),
+        );
+        assert_eq!(app.scene.bodies.len(), initial_bodies + 2);
+        assert_eq!(app.scene.pins.len(), initial_pins + 1);
+
+        // 2. Horizontal drag with Seesaw tool creates a custom-span seesaw.
+        let start = Pos2::new(200.0, 350.0);
+        let end = Pos2::new(560.0, 350.0);
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |c| app.ui_canvas(c, false),
+        );
+        let _ = ctx.run(
+            touch_raw(vec![
+                egui::Event::PointerMoved(end),
+                egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |c| app.ui_canvas(c, false),
+        );
+        assert_eq!(app.scene.bodies.len(), initial_bodies + 4);
+        assert_eq!(app.scene.pins.len(), initial_pins + 2);
+        let plank = app.scene.bodies.last().unwrap();
+        assert!(matches!(plank.shape, Shape::Box { width, .. } if width > 5.5));
     }
 }

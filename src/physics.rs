@@ -5074,4 +5074,172 @@ mod tests {
             .expect("angled pendulum bob should decompose along rod");
         assert!(pwd.alpha_rad > 0.1 && ((pwd.normal + pwd.tangential) - pwd.total).length() < 1e-6);
     }
+
+    #[test]
+    fn seesaw_symmetric_equal_masses_stays_level() {
+        let mut scene = Scene::default();
+        let g_id = scene.alloc_id();
+        let mut ground = Body::new(
+            g_id,
+            "Ground",
+            Shape::Box {
+                width: 20.0,
+                height: 0.8,
+            },
+            Vec2::new(0.0, -0.4),
+        );
+        ground.is_static = true;
+        scene.bodies.push(ground);
+
+        let (_fulc_id, plank_id, _pin_id) = scene.add_seesaw(0.0, 0.0, 6.0, 1.2, 0.0);
+        let thickness = (6.0_f64 * 0.036).clamp(0.14, 0.28);
+        let top_y = 1.2 + thickness * 0.5;
+
+        for (lbl, x) in [("L", -2.0), ("R", 2.0)] {
+            let id = scene.alloc_id();
+            let mut b = Body::new(
+                id,
+                lbl,
+                Shape::Box {
+                    width: 0.8,
+                    height: 0.8,
+                },
+                Vec2::new(x, top_y + 0.4),
+            );
+            b.mass = 2.0;
+            b.mu_s = 0.65;
+            b.mu_k = 0.50;
+            scene.bodies.push(b);
+        }
+
+        let mut tel = SimTelemetry::default();
+        for _ in 0..180 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let plank = scene.body(plank_id).unwrap();
+        assert!(
+            plank.angle.abs() < 0.03,
+            "symmetric seesaw should remain level, got angle={} rad",
+            plank.angle
+        );
+    }
+
+    #[test]
+    fn seesaw_asymmetric_2_to_1_torque_equilibrium() {
+        let mut scene = Scene::default();
+        let g_id = scene.alloc_id();
+        let mut ground = Body::new(
+            g_id,
+            "Ground",
+            Shape::Box {
+                width: 20.0,
+                height: 0.8,
+            },
+            Vec2::new(0.0, -0.4),
+        );
+        ground.is_static = true;
+        scene.bodies.push(ground);
+
+        let (_fulc_id, plank_id, _pin_id) = scene.add_seesaw(0.0, 0.0, 6.0, 1.2, -1.0 / 6.0);
+        if let Some(plank) = scene.body_mut(plank_id) {
+            // Light beam so torque balance m1*d1 == m2*d2 holds directly.
+            plank.mass = 0.02;
+        }
+        let thickness = (6.0_f64 * 0.036).clamp(0.14, 0.28);
+        let top_y = 1.2 + thickness * 0.5;
+
+        let id1 = scene.alloc_id();
+        let mut b1 = Body::new(
+            id1,
+            "4kg",
+            Shape::Box {
+                width: 0.7,
+                height: 0.7,
+            },
+            Vec2::new(-1.0, top_y + 0.35),
+        );
+        b1.mass = 4.0;
+        b1.mu_s = 0.65;
+        b1.mu_k = 0.50;
+        scene.bodies.push(b1);
+
+        let id2 = scene.alloc_id();
+        let mut b2 = Body::new(
+            id2,
+            "2kg",
+            Shape::Box {
+                width: 0.6,
+                height: 0.6,
+            },
+            Vec2::new(2.0, top_y + 0.30),
+        );
+        b2.mass = 2.0;
+        b2.mu_s = 0.65;
+        b2.mu_k = 0.50;
+        scene.bodies.push(b2);
+
+        let mut tel = SimTelemetry::default();
+        for _ in 0..120 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let plank = scene.body(plank_id).unwrap();
+        assert!(
+            plank.angle.abs() < 0.05,
+            "2:1 lever with m1*d1 == m2*d2 should stay balanced, got angle={} rad",
+            plank.angle
+        );
+    }
+
+    #[test]
+    fn seesaw_unbalanced_tips_and_rests_stably_on_ground() {
+        let mut scene = Scene::default();
+        let g_id = scene.alloc_id();
+        let mut ground = Body::new(
+            g_id,
+            "Ground",
+            Shape::Box {
+                width: 20.0,
+                height: 0.8,
+            },
+            Vec2::new(0.0, -0.4),
+        );
+        ground.is_static = true;
+        scene.bodies.push(ground);
+
+        let (_fulc_id, plank_id, _pin_id) = scene.add_seesaw(0.0, 0.0, 6.0, 1.0, 0.0);
+        let thickness = (6.0_f64 * 0.036).clamp(0.14, 0.28);
+        let top_y = 1.0 + thickness * 0.5;
+
+        let id = scene.alloc_id();
+        let mut heavy = Body::new(
+            id,
+            "Heavy",
+            Shape::Box {
+                width: 0.8,
+                height: 0.8,
+            },
+            Vec2::new(2.0, top_y + 0.4),
+        );
+        heavy.mass = 5.0;
+        heavy.mu_s = 0.65;
+        heavy.mu_k = 0.50;
+        scene.bodies.push(heavy);
+
+        let mut tel = SimTelemetry::default();
+        for _ in 0..180 {
+            step_scene(&mut scene, &mut tel, 1.0 / 60.0);
+        }
+        let plank = scene.body(plank_id).unwrap();
+        assert!(
+            plank.angle < -0.15 && plank.angle.is_finite(),
+            "unbalanced right mass should tip plank clockwise, got angle={}",
+            plank.angle
+        );
+        assert!(
+            plank.omega.abs() < 2.0 && plank.pos.y > 0.5,
+            "tipped plank should rest stably on ground, got omega={} pos={:?}",
+            plank.omega,
+            plank.pos
+        );
+    }
 }

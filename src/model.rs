@@ -1983,6 +1983,85 @@ impl Scene {
             }
         }
     }
+
+    /// Constructs a physical seesaw (static triangular fulcrum + rotatable plank + pivot PinJoint)
+    /// and returns `(fulcrum_id, plank_id, pin_id)`.
+    pub fn add_seesaw(
+        &mut self,
+        pivot_x: f64,
+        base_y: f64,
+        length: f64,
+        fulcrum_height: f64,
+        pivot_ratio: f64,
+    ) -> (u64, u64, u64) {
+        let len = length.clamp(1.6, 18.0);
+        let h_fulcrum = fulcrum_height.clamp(0.35, 4.0);
+        let ratio = pivot_ratio.clamp(-0.35, 0.35);
+        let thickness = (len * 0.036).clamp(0.14, 0.28);
+        let half_base = (h_fulcrum * 0.65).clamp(0.28, 1.4);
+
+        let apex_world = Vec2::new(pivot_x, base_y + h_fulcrum);
+        let raw_tri = [
+            Vec2::new(pivot_x - half_base, base_y),
+            Vec2::new(pivot_x + half_base, base_y),
+            apex_world,
+        ];
+        let (local_verts, centroid, _area) =
+            normalize_polygon_ccw_and_centroid(&raw_tri).expect("valid seesaw fulcrum");
+        let apex_local = apex_world - centroid;
+
+        let fulcrum_id = self.alloc_id();
+        let mut fulcrum = Body::new(
+            fulcrum_id,
+            format!("Fulcrum {}", self.bodies.len() + 1),
+            Shape::Polygon {
+                vertices: local_verts,
+            },
+            centroid,
+        );
+        fulcrum.is_static = true;
+        fulcrum.lock_rotation = true;
+        fulcrum.color = [100, 116, 139];
+        fulcrum.mu_s = 0.50;
+        fulcrum.mu_k = 0.40;
+        fulcrum.restitution = 0.10;
+        self.bodies.push(fulcrum);
+
+        let pivot_offset_x = ratio * len;
+        let plank_id = self.alloc_id();
+        let mut plank = Body::new(
+            plank_id,
+            format!("Seesaw {}", self.bodies.len() + 1),
+            Shape::Box {
+                width: len,
+                height: thickness,
+            },
+            Vec2::new(pivot_x - pivot_offset_x, apex_world.y),
+        );
+        plank.lock_rotation = false;
+        plank.mass = (len * 0.8).clamp(2.0, 12.0);
+        plank.mu_s = 0.65;
+        plank.mu_k = 0.50;
+        plank.restitution = 0.12;
+        plank.color = [180, 122, 70];
+        self.bodies.push(plank);
+
+        let pin_id = self.alloc_id();
+        self.pins.push(PinJoint::new(
+            pin_id,
+            format!("Pivot {}", self.pins.len() + 1),
+            Anchor::Body {
+                body_id: plank_id,
+                local: Vec2::new(pivot_offset_x, 0.0),
+            },
+            Anchor::Body {
+                body_id: fulcrum_id,
+                local: apex_local,
+            },
+        ));
+
+        (fulcrum_id, plank_id, pin_id)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

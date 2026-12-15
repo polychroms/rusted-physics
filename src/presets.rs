@@ -92,6 +92,7 @@ impl PresetId {
             .find(|p| p.slug() == s || p.title().to_ascii_lowercase() == s)
             .or(match s.as_str() {
                 "incline" | "ramp" => Some(Self::InclinedPlanePulley),
+                "seesaw" | "lever" | "balance" | "teeter-totter" => Some(Self::SeesawLever),
                 "friction" => Some(Self::InclinedPlaneFriction),
                 "pulley" => Some(Self::AtwoodMachine),
                 "spring" | "resort" | "resorts" | "shm" => Some(Self::SpringOscillators),
@@ -1071,47 +1072,12 @@ fn seesaw_lever() -> Scene {
     s.name = PresetId::SeesawLever.title().into();
     add_ground(&mut s, 0.0, 18.0);
 
-    let fulc_id = s.alloc_id();
-    let mut fulc = Body::new(
-        fulc_id,
-        "Fulcrum",
-        Shape::Box {
-            width: 0.6,
-            height: 1.5,
-        },
-        Vec2::new(0.0, 0.75),
-    );
-    fulc.is_static = true;
-    fulc.collidable = false;
-    fulc.color = [100, 116, 139];
-    s.bodies.push(fulc);
-
-    let plank_id = s.alloc_id();
-    let mut plank = Body::new(
-        plank_id,
-        "Lever",
-        Shape::Box {
-            width: 8.0,
-            height: 0.3,
-        },
-        Vec2::new(0.0, 1.8),
-    );
-    plank.mass = 2.0;
-    plank.mu_s = 0.6;
-    plank.mu_k = 0.5;
-    plank.color = [180, 122, 70];
-    s.bodies.push(plank);
-
-    let pin_id = s.alloc_id();
-    s.pins.push(PinJoint::new(
-        pin_id,
-        "Pivot",
-        Anchor::World(Vec2::new(0.0, 1.8)),
-        Anchor::Body {
-            body_id: plank_id,
-            local: Vec2::ZERO,
-        },
-    ));
+    let (_fulc_id, plank_id, _pin_id) = s.add_seesaw(0.0, 0.0, 8.0, 1.4, 0.0);
+    if let Some(plank) = s.body_mut(plank_id) {
+        plank.label = "Lever".into();
+        plank.mass = 2.0;
+    }
+    let plank_top_y = 1.4 + 0.28 * 0.5;
 
     let m1_id = s.alloc_id();
     let mut m1 = Body::new(
@@ -1121,11 +1087,11 @@ fn seesaw_lever() -> Scene {
             width: 1.0,
             height: 1.0,
         },
-        Vec2::new(-1.5, 2.45),
+        Vec2::new(-1.5, plank_top_y + 0.5),
     );
     m1.mass = 4.0;
-    m1.mu_s = 0.6;
-    m1.mu_k = 0.5;
+    m1.mu_s = 0.65;
+    m1.mu_k = 0.50;
     m1.color = [56, 152, 208];
     s.bodies.push(m1);
 
@@ -1137,11 +1103,11 @@ fn seesaw_lever() -> Scene {
             width: 0.85,
             height: 0.85,
         },
-        Vec2::new(3.0, 2.38),
+        Vec2::new(3.0, plank_top_y + 0.425),
     );
     m2.mass = 2.5;
-    m2.mu_s = 0.6;
-    m2.mu_k = 0.5;
+    m2.mu_s = 0.65;
+    m2.mu_k = 0.50;
     m2.color = [234, 112, 52];
     s.bodies.push(m2);
 

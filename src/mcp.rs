@@ -331,6 +331,51 @@ impl McpServer {
 
     fn tool_add_body(&mut self, args: &Value) -> Result<Value, String> {
         let kind = req_str(args, "kind")?.to_ascii_lowercase();
+        if kind == "seesaw" {
+            let pivot_x = opt_f64(args, "x")?.unwrap_or(0.0);
+            let base_y = opt_f64(args, "y")?.unwrap_or(0.0);
+            let length = opt_f64(args, "length")?
+                .or(opt_f64(args, "width")?)
+                .unwrap_or(5.0);
+            let fulcrum_height = opt_f64(args, "fulcrum_height")?
+                .or(opt_f64(args, "height")?)
+                .unwrap_or(1.1);
+            let pivot_ratio = opt_f64(args, "pivot_ratio")?.unwrap_or(0.0);
+            let (fulcrum_id, plank_id, pin_id) =
+                self.scene
+                    .add_seesaw(pivot_x, base_y, length, fulcrum_height, pivot_ratio);
+            if let Some(label) = args
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Some(plank) = self.scene.body_mut(plank_id) {
+                    plank.label = label.trim().to_string();
+                }
+            }
+            if let Some(m) = opt_f64(args, "mass")? {
+                if m <= 0.0 {
+                    return Err("`mass` must be > 0".to_string());
+                }
+                if let Some(plank) = self.scene.body_mut(plank_id) {
+                    plank.mass = m.clamp(0.01, 10000.0);
+                }
+            }
+            self.recompute_after_edit();
+            let plank_summary = body_json(
+                self.scene.body(plank_id).expect("plank exists"),
+                None,
+            );
+            let fulcrum_summary = body_json(
+                self.scene.body(fulcrum_id).expect("fulcrum exists"),
+                None,
+            );
+            return Ok(json!({
+                "body": plank_summary,
+                "fulcrum": fulcrum_summary,
+                "pin_id": pin_id
+            }));
+        }
         let x = opt_f64(args, "x")?.unwrap_or(0.0);
         let y = opt_f64(args, "y")?.unwrap_or(2.0);
         let mut pos = Vec2::new(x, y);
@@ -1375,16 +1420,19 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "add_body",
-            "description": "Add a rigid body to the scene: box, wall, circle, ramp, pulley, cogwheel, wheel, or custom convex/concave polygon.",
+            "description": "Add a rigid body (or compound seesaw) to the scene: box, wall, circle, ramp, seesaw, pulley, cogwheel, wheel, or custom convex/concave polygon.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["box", "wall", "circle", "ramp", "pulley", "cogwheel", "wheel", "polygon"] },
+                    "kind": { "type": "string", "enum": ["box", "wall", "circle", "ramp", "seesaw", "pulley", "cogwheel", "wheel", "polygon"] },
                     "label": { "type": "string" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "width": { "type": "number" },
                     "height": { "type": "number" },
+                    "length": { "type": "number", "description": "Plank span in meters for seesaw (1.6..=18.0, default 5.0)" },
+                    "fulcrum_height": { "type": "number", "description": "Fulcrum triangle height in meters for seesaw (0.35..=4.0, default 1.1)" },
+                    "pivot_ratio": { "type": "number", "description": "Lever pivot offset ratio for seesaw (-0.35..=0.35, 0 = centered 1:1)" },
                     "radius": { "type": "number" },
                     "grip": { "type": "number", "description": "Tire grip coefficient for wheel (0.0..=2.5, default 1.0)" },
                     "teeth": { "type": "integer", "description": "Tooth count for cogwheel (4..=48, default 12)" },
